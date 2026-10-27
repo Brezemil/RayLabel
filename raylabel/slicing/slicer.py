@@ -28,6 +28,31 @@ from raylabel.annotation.sidecar import (
 )
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".tif", ".tiff")
+DERIVED_RASTER_STEMS: tuple[str, ...] = (
+    "ortho",
+    "orthophoto",
+    "orthomosaic",
+    "dsm",
+    "dem",
+    "dtm",
+)
+
+
+def is_derived_geo_raster(path: Path) -> bool:
+    """Return True if path stem matches or starts/ends with a derived raster name."""
+    stem = path.stem.lower()
+    for s in DERIVED_RASTER_STEMS:
+        if stem == s:
+            return True
+        if stem.startswith(f"{s}_") or stem.startswith(f"{s}-"):
+            return True
+        if stem.endswith(f"_{s}") or stem.endswith(f"-{s}"):
+            return True
+        if stem.startswith(s) and (len(stem) == len(s) or not stem[len(s)].isalpha()):
+            return True
+        if stem.endswith(s) and (len(stem) == len(s) or not stem[-len(s) - 1].isalpha()):
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,9 +145,13 @@ def _bbox_xywh(points: np.ndarray[Any, np.dtype[np.float64]]) -> list[float]:
     return [float(mn[0]), float(mn[1]), float(mx[0] - mn[0]), float(mx[1] - mn[1])]
 
 
-def list_images(images_dir: Path) -> list[Path]:
+def list_images(images_dir: Path, include_derived: bool = False) -> list[Path]:
     return sorted(
-        p for p in images_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        p
+        for p in images_dir.iterdir()
+        if p.is_file()
+        and p.suffix.lower() in IMAGE_EXTENSIONS
+        and (include_derived or not is_derived_geo_raster(p))
     )
 
 
@@ -133,8 +162,13 @@ def slice_image(
     config: SliceConfig,
     cocos: dict[int, _Coco],
     stats: SliceStats,
+    allow_orthophoto: bool = False,
 ) -> None:
     """Slice one image into all configured sizes, writing tiles, sidecars and COCO entries."""
+    if not allow_orthophoto and is_derived_geo_raster(image_path):
+        raise ValueError(
+            f"Model training and slicing must use raw UAV input imagery, not orthophoto/DSM rasters: {image_path}"
+        )
     with RasterReader(image_path) as reader:
         polygons = annotations.polygons if annotations is not None else []
         for size in config.sizes:
@@ -197,6 +231,7 @@ def slice_dataset(
     annotations_dir: Path | None,
     output_dir: Path,
     config: SliceConfig,
+    allow_orthophoto: bool = False,
 ) -> SliceStats:
     """Slice every image (and its Labelme sidecar, if present) into overlapping tiles.
 
@@ -209,9 +244,21 @@ def slice_dataset(
     stats = SliceStats()
     cocos: dict[int, _Coco] = {}
     for image_path in images:
+        if not allow_orthophoto and is_derived_geo_raster(image_path):
+            raise ValueError(
+                f"Model training and slicing must use raw UAV input imagery, not orthophoto/DSM rasters: {image_path}"
+            )
         sc_path = sidecar_path(image_path, annotations_dir)
         sc = load_sidecar(sc_path) if sc_path.exists() else None
-        slice_image(image_path, sc, output_dir, config, cocos, stats)
+        slice_image(
+            image_path,
+            sc,
+            output_dir,
+            config,
+            cocos,
+            stats,
+            allow_orthophoto=allow_orthophoto,
+        )
     for size, coco in cocos.items():
         path = output_dir / str(size) / "coco.json"
         path.parent.mkdir(parents=True, exist_ok=True)

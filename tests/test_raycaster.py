@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 
+from raylabel._typed.raster import GeoGrid, GeoTiffWriter, read_geotransform
 from raylabel.annotation.app import launch_app
 from raylabel.annotation.raycaster import (
     PropagationConfig,
@@ -191,3 +193,102 @@ def test_launch_app_headless(tmp_path: Path) -> None:
 
     ret = launch_app(engine=engine, images_dir=images_dir, headless=True)
     assert ret == 0
+
+
+def _create_synthetic_ortho_tif(path: Path) -> Path:
+    grid = GeoGrid(
+        x0=-1.0,
+        y0=1.0,
+        res=0.02,
+        width=100,
+        height=100,
+        epsg=32632,
+    )
+    writer = GeoTiffWriter(path, grid=grid, bands=3, dtype="uint8")
+    writer.write_block(0, 0, np.full((100, 100, 3), 128, dtype=np.uint8))
+    writer.finalize(cog=False)
+    return path
+
+
+def test_propagate_ortho_polygon(tmp_path: Path) -> None:
+    ortho_path = _create_synthetic_ortho_tif(tmp_path / "ortho.tif")
+    gt = read_geotransform(ortho_path)
+    assert gt[0] == -1.0
+    assert np.isclose(gt[1], 0.02)
+
+    scene = MockPlanarScene(diagonal=20.0, plane_z=5.0)
+    views = _create_test_views()
+    config = PropagationConfig(densify_step_px=2.0, min_visible_ratio=0.1)
+    engine = RaycastingEngine(scene=scene, views=views, config=config)
+
+    # Square centered at (50, 50) in ortho (which maps to world (0, 0, 5))
+    square = np.array(
+        [[45.0, 45.0], [55.0, 45.0], [55.0, 55.0], [45.0, 55.0]],
+        dtype=np.float64,
+    )
+    poly = PolygonShape(label="building", points=square)
+    propagated = engine.propagate_ortho_polygon(ortho_path, poly)
+
+    assert "view1.jpg" in propagated
+    assert "view2.jpg" in propagated
+    assert len(propagated["view1.jpg"]) >= 1
+    assert len(propagated["view2.jpg"]) >= 1
+
+    poly1 = propagated["view1.jpg"][0]
+    assert poly1.label == "building"
+    assert poly1.propagated
+    assert poly1.source_image == "ortho.tif"
+    assert poly1.link_id == poly.link_id
+
+    poly2 = propagated["view2.jpg"][0]
+    assert poly2.label == "building"
+    assert poly2.propagated
+    assert poly2.source_image == "ortho.tif"
+    assert poly2.link_id == poly.link_id
+
+    # Nonexistent file raises FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        engine.propagate_ortho_polygon(tmp_path / "nonexistent.tif", poly)
+
+
+def test_propagate_dataset_with_ortho(tmp_path: Path) -> None:
+    scene = MockPlanarScene(diagonal=20.0, plane_z=5.0)
+    views = _create_test_views()
+    config = PropagationConfig(densify_step_px=2.0, min_visible_ratio=0.1)
+    engine = RaycastingEngine(scene=scene, views=views, config=config)
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    (images_dir / "view1.jpg").write_bytes(b"")
+    (images_dir / "view2.jpg").write_bytes(b"")
+
+    ortho_path = _create_synthetic_ortho_tif(images_dir / "ortho.tif")
+    ortho_json = images_dir / "ortho.json"
+
+    square = np.array(
+        [[45.0, 45.0], [55.0, 45.0], [55.0, 55.0], [45.0, 55.0]],
+        dtype=np.float64,
+    )
+    poly = PolygonShape(label="roof", points=square)
+    ortho_sc = Sidecar(image_path="ortho.tif", image_width=100, image_height=100, polygons=[poly])
+    write_sidecar(ortho_json, ortho_sc)
+
+    summary = propagate_dataset(engine, images_dir=images_dir, ortho_path=ortho_path)
+    assert summary["source_polygons"] >= 1
+    assert summary["propagated_shapes"] >= 2
+    assert summary["updated_sidecars"] >= 2
+
+    # Check both raw UAV views got the propagated shape
+    v1_json = images_dir / "view1.json"
+    assert v1_json.exists()
+    sc1 = load_sidecar(v1_json)
+    assert len(sc1.polygons) >= 1
+    assert sc1.polygons[0].propagated
+    assert sc1.polygons[0].source_image == "ortho.tif"
+
+    v2_json = images_dir / "view2.json"
+    assert v2_json.exists()
+    sc2 = load_sidecar(v2_json)
+    assert len(sc2.polygons) >= 1
+    assert sc2.polygons[0].propagated
+    assert sc2.polygons[0].source_image == "ortho.tif"

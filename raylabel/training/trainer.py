@@ -44,6 +44,7 @@ from raylabel._typed.ssl_backends import (
     load_student_backbone,
     update_ema_weights,
 )
+from raylabel.slicing import is_derived_geo_raster
 from raylabel.tiers import GpuTier, resolve_profile
 
 logger = logging.getLogger(__name__)
@@ -88,13 +89,28 @@ class TrainSummary:
 
 
 def find_tile_images(data_dir: Path) -> list[Path]:
-    """Recursively discover tile images in ``data_dir`` or ``data_dir / 'images'``."""
+    """Recursively discover tile images in ``data_dir`` or ``data_dir / 'images'``, excluding derived rasters."""
+    if is_derived_geo_raster(data_dir):
+        raise ValueError(
+            f"All model training must run on raw UAV input imagery, never on orthophotos or DSMs: '{data_dir}'"
+        )
+    if data_dir.is_file():
+        if data_dir.suffix.lower() in IMAGE_EXTENSIONS:
+            return [data_dir]
+        return []
+
     search_dir = data_dir / "images" if (data_dir / "images").is_dir() else data_dir
-    paths: list[Path] = [
+    all_files: list[Path] = [
         p for p in search_dir.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
     ]
-    paths.sort()
-    return paths
+    valid_files: list[Path] = [p for p in all_files if not is_derived_geo_raster(p)]
+    if not valid_files and all_files:
+        raise ValueError(
+            f"All model training must run on raw UAV input imagery, never on orthophotos or DSMs. "
+            f"Found only derived rasters in '{data_dir}'."
+        )
+    valid_files.sort()
+    return valid_files
 
 
 class TileDataset(Dataset[tuple[Any, str]]):

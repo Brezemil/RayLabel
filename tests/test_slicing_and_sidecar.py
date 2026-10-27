@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 
 from raylabel._typed.raster import write_image
 from raylabel.annotation.sidecar import (
@@ -24,9 +25,11 @@ from raylabel.annotation.sidecar import (
 from raylabel.slicing import (
     SliceConfig,
     clip_polygons_to_tile,
+    is_derived_geo_raster,
     list_images,
     slice_dataset,
 )
+from raylabel.training import find_tile_images
 from raylabel.types import Points2D
 
 
@@ -244,7 +247,7 @@ def test_slice_dataset_end_to_end(tmp_path: Path) -> None:
     rgb[:, :, 0] = np.linspace(0, 255, w, dtype=np.uint8)[None, :]
     rgb[:, :, 1] = np.linspace(0, 255, h, dtype=np.uint8)[:, None]
 
-    img_path = images_dir / "drone_ortho.png"
+    img_path = images_dir / "raw_uav_frame_01.png"
     write_image(img_path, rgb)
     assert img_path.exists()
 
@@ -359,3 +362,100 @@ def test_slice_dataset_end_to_end(tmp_path: Path) -> None:
     # Validate categories
     cat_names = {cat["name"] for cat in coco_data["categories"]}
     assert "roof" in cat_names
+
+
+def test_is_derived_geo_raster() -> None:
+    # Derived stems
+    assert is_derived_geo_raster(Path("ortho.tif"))
+    assert is_derived_geo_raster(Path("orthophoto.tif"))
+    assert is_derived_geo_raster(Path("orthomosaic.tif"))
+    assert is_derived_geo_raster(Path("dsm.tif"))
+    assert is_derived_geo_raster(Path("dem.tif"))
+    assert is_derived_geo_raster(Path("dtm.tif"))
+    assert is_derived_geo_raster(Path("site_ortho.tif"))
+    assert is_derived_geo_raster(Path("highres_dsm.tif"))
+    assert is_derived_geo_raster(Path("ortho_01.png"))
+    assert is_derived_geo_raster(Path("dsm-level.tif"))
+
+    # Raw UAV stems
+    assert not is_derived_geo_raster(Path("DJI_0001.JPG"))
+    assert not is_derived_geo_raster(Path("frame_001.png"))
+    assert not is_derived_geo_raster(Path("camera_raw.tif"))
+    assert not is_derived_geo_raster(Path("demonstration.jpg"))
+    assert not is_derived_geo_raster(Path("academic_roof.tif"))
+
+
+def test_list_images_derived_guard(tmp_path: Path) -> None:
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    write_image(images_dir / "DJI_0001.jpg", rgb)
+    write_image(images_dir / "orthophoto.tif", rgb)
+    write_image(images_dir / "dsm.tif", rgb)
+    write_image(images_dir / "site_ortho.tif", rgb)
+
+    # By default, derived rasters must be excluded!
+    raw_images = list_images(images_dir)
+    assert raw_images == [images_dir / "DJI_0001.jpg"]
+
+    # When include_derived=True, all images are returned
+    all_images = list_images(images_dir, include_derived=True)
+    assert len(all_images) == 4
+
+
+def test_slice_dataset_ortho_guard_raises(tmp_path: Path) -> None:
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    out_dir = tmp_path / "slices"
+    rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+
+    ortho_path = images_dir / "orthophoto.tif"
+    write_image(ortho_path, rgb)
+
+    config = SliceConfig(sizes=(32,))
+
+    # Default allow_orthophoto=False must raise ValueError
+    with pytest.raises(
+        ValueError, match="Model training and slicing must use raw UAV input imagery"
+    ):
+        slice_dataset(
+            images=[ortho_path],
+            annotations_dir=None,
+            output_dir=out_dir,
+            config=config,
+        )
+
+    # With allow_orthophoto=True, it succeeds
+    stats = slice_dataset(
+        images=[ortho_path],
+        annotations_dir=None,
+        output_dir=out_dir,
+        config=config,
+        allow_orthophoto=True,
+    )
+    assert stats.images == 1
+
+
+def test_find_tile_images_derived_guard(tmp_path: Path) -> None:
+    data_dir = tmp_path / "dataset"
+    data_dir.mkdir()
+    rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    # 1. Path is directly an ortho raster
+    ortho_file = data_dir / "ortho.tif"
+    write_image(ortho_file, rgb)
+    with pytest.raises(ValueError, match="never on orthophotos or DSMs"):
+        find_tile_images(ortho_file)
+
+    # 2. Directory contains ONLY derived rasters
+    dsm_file = data_dir / "dsm.tif"
+    write_image(dsm_file, rgb)
+    with pytest.raises(ValueError, match="never on orthophotos or DSMs"):
+        find_tile_images(data_dir)
+
+    # 3. Directory contains both raw UAV tiles and ortho rasters
+    raw_tile = data_dir / "raw_tile_001.png"
+    write_image(raw_tile, rgb)
+    discovered = find_tile_images(data_dir)
+    assert discovered == [raw_tile]

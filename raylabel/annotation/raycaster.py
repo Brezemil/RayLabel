@@ -9,6 +9,7 @@ from typing import Any, Protocol, cast
 
 import numpy as np
 
+from raylabel._typed.raster import read_geotransform
 from raylabel._typed.shapes import clip_ring, ring_area, simplify_ring, union_area
 from raylabel.annotation.sidecar import (
     PolygonShape,
@@ -179,33 +180,45 @@ class RaycastingEngine:
 
         return uv, visible, in_front
 
-    def propagate_polygon(
+    def _resolve_scene_z_max(self) -> float:
+        """Determine highest elevation (z_max) from scene bounds or camera positions."""
+        bounds_attr: Any = getattr(self.scene, "bounds", None)
+        if bounds_attr is not None:
+            try:
+                _, max_b = bounds_attr
+                return float(max_b[2])
+            except Exception:
+                pass
+        plane_z_attr: Any = getattr(self.scene, "plane_z", None)
+        if plane_z_attr is not None:
+            try:
+                return float(plane_z_attr)
+            except Exception:
+                pass
+        verts_attr: Any = getattr(self.scene, "vertices", None)
+        if verts_attr is not None:
+            try:
+                verts: Any = np.asarray(verts_attr)
+                if len(verts) > 0:
+                    return float(np.max(verts[:, 2]))
+            except Exception:
+                pass
+        cam_zs = [float(v.center[2]) for v in self.views.values()]
+        return max(cam_zs) if cam_zs else 100.0
+
+    def _propagate_3d_points_to_views(
         self,
-        source_name: str,
+        pts_3d: Points3D,
         polygon: PolygonShape,
+        source_image: str,
+        skip_view: str | None = None,
     ) -> dict[str, list[PolygonShape]]:
-        """Propagate a polygon from source view onto all other views via mesh raycasting."""
-        if source_name not in self.views:
-            raise KeyError(f"Source view {source_name!r} not found in engine views.")
-
-        densified = densify_ring(polygon.points, self.config.densify_step_px)
-        source_view = self.views[source_name]
-
-        points_3d, hit = self.raycast_pixels(source_view, densified)
-        if int(np.count_nonzero(hit)) < 3:
-            return {}
-
-        pts_3d = points_3d[hit]
-
-        link_id = polygon.link_id if polygon.link_id else new_link_id()
-        gid = polygon.group_id if polygon.group_id is not None else group_id_for_link(link_id)
-        polygon.link_id = link_id
-        polygon.group_id = gid
-
+        gid = polygon.group_id
+        link_id = polygon.link_id
         results: dict[str, list[PolygonShape]] = {}
 
         for target_name, target_view in self.views.items():
-            if target_name == source_name:
+            if skip_view is not None and target_name == skip_view:
                 continue
 
             uv_all, visible, in_front = self.project_and_test_visibility(target_view, pts_3d)
@@ -261,7 +274,7 @@ class RaycastingEngine:
                         description=polygon.description,
                         flags=new_flags,
                         link_id=link_id,
-                        source_image=source_name,
+                        source_image=source_image,
                     )
                 )
 
@@ -269,6 +282,99 @@ class RaycastingEngine:
                 results[target_name] = target_polys
 
         return results
+
+    def propagate_polygon(
+        self,
+        source_name: str,
+        polygon: PolygonShape,
+    ) -> dict[str, list[PolygonShape]]:
+        """Propagate a polygon from source view onto all other views via mesh raycasting."""
+        if source_name not in self.views:
+            raise KeyError(f"Source view {source_name!r} not found in engine views.")
+
+        densified = densify_ring(polygon.points, self.config.densify_step_px)
+        source_view = self.views[source_name]
+
+        points_3d, hit = self.raycast_pixels(source_view, densified)
+        if int(np.count_nonzero(hit)) < 3:
+            return {}
+
+        pts_3d = points_3d[hit]
+
+        link_id = polygon.link_id if polygon.link_id else new_link_id()
+        gid = polygon.group_id if polygon.group_id is not None else group_id_for_link(link_id)
+        polygon.link_id = link_id
+        polygon.group_id = gid
+
+        return self._propagate_3d_points_to_views(
+            pts_3d=pts_3d,
+            polygon=polygon,
+            source_image=source_name,
+            skip_view=source_name,
+        )
+
+    def propagate_ortho_polygon(
+        self,
+        ortho_tif: Path,
+        polygon: PolygonShape,
+    ) -> dict[str, list[PolygonShape]]:
+        """Propagate a polygon annotated on an orthophoto onto raw UAV camera views via vertical raycasting.
+
+        1. Reads geotransform (x0, res_x, rot_x, y0, rot_y, res_y).
+        2. Densifies the polygon ring in ortho pixel coordinates.
+        3. Converts ortho pixels (u, v) to world (X, Y) coordinates.
+        4. Casts vertical downward rays (direction [0, 0, -1]) from z_max + 10.0 to find surface hits.
+        5. Projects 3D surface points into each raw UAV view with reverse line-of-sight occlusion culling.
+        """
+        if not ortho_tif.exists():
+            raise FileNotFoundError(f"Orthophoto raster not found at {ortho_tif}")
+
+        x0, res_x, rot_x, y0, rot_y, res_y = read_geotransform(ortho_tif)
+
+        densified = densify_ring(polygon.points, self.config.densify_step_px)
+        if len(densified) < 3:
+            return {}
+
+        u = densified[:, 0]
+        v = densified[:, 1]
+        x_world = x0 + u * res_x + v * rot_x
+        y_world = y0 + u * rot_y + v * res_y
+
+        z_max = self._resolve_scene_z_max()
+        z_start = z_max + 10.0
+
+        origins: Points3D = np.ascontiguousarray(
+            np.column_stack([x_world, y_world, np.full_like(x_world, z_start)]),
+            dtype=np.float64,
+        )
+        directions: Points3D = np.ascontiguousarray(
+            np.tile(np.array([0.0, 0.0, -1.0], dtype=np.float64), (len(x_world), 1)),
+            dtype=np.float64,
+        )
+
+        t_hit = self.scene.cast_rays(origins, directions)
+        t_flat = np.asarray(t_hit, dtype=np.float64).reshape(-1)
+        hit: BoolMask = np.asarray(np.isfinite(t_flat) & (t_flat > 0.0), dtype=np.bool_)
+
+        if int(np.count_nonzero(hit)) < 3:
+            return {}
+
+        pts_3d: Points3D = np.ascontiguousarray(
+            origins[hit] + t_flat[hit, None] * directions[hit],
+            dtype=np.float64,
+        )
+
+        link_id = polygon.link_id if polygon.link_id else new_link_id()
+        gid = polygon.group_id if polygon.group_id is not None else group_id_for_link(link_id)
+        polygon.link_id = link_id
+        polygon.group_id = gid
+
+        return self._propagate_3d_points_to_views(
+            pts_3d=pts_3d,
+            polygon=polygon,
+            source_image=ortho_tif.name,
+            skip_view=None,
+        )
 
 
 def _resolve_view_key(views: Mapping[str, View], json_path: Path, sc: Sidecar) -> str | None:
@@ -294,13 +400,15 @@ def propagate_dataset(
     engine: RaycastingEngine,
     images_dir: Path,
     annotations_dir: Path | None = None,
+    ortho_path: Path | None = None,
 ) -> dict[str, int]:
     """Propagate manual polygon annotations across all views in a dataset.
 
-    Iterates over all existing sidecar .json files, propagates all manual
-    (`not poly.propagated`) polygons across all target views, merges them into
-    target sidecar JSONs via load_or_create_sidecar, merge_propagated, and
-    write_sidecar (and updates the source sidecar with link_id / group_id).
+    Iterates over all existing sidecar .json files (and optionally an orthophoto
+    sidecar), propagates all manual (`not poly.propagated`) polygons across all target
+    views, merges them into target sidecar JSONs via load_or_create_sidecar,
+    merge_propagated, and write_sidecar (and updates the source sidecar with
+    link_id / group_id).
 
     Returns:
         Summary counts `{"source_polygons": ..., "propagated_shapes": ..., "updated_sidecars": ...}`.
@@ -324,6 +432,90 @@ def propagate_dataset(
         if v_key is not None:
             loaded_sidecars[jp] = sc
             sidecars_by_view.append((v_key, jp, sc))
+
+    # Second pass: check for orthophoto annotation if provided or present
+    ortho_tif: Path | None = None
+    ortho_json: Path | None = None
+    if ortho_path is not None:
+        if not ortho_path.exists():
+            raise FileNotFoundError(f"Orthophoto file not found at {ortho_path}")
+        if ortho_path.suffix.lower() == ".json":
+            ortho_json = ortho_path
+            for ext in (".tif", ".tiff"):
+                cand = ortho_path.with_suffix(ext)
+                if cand.exists():
+                    ortho_tif = cand
+                    break
+            if ortho_tif is None:
+                ortho_tif = ortho_path.with_suffix(".tif")
+        else:
+            ortho_tif = ortho_path
+            sc_p = sidecar_path(ortho_tif, annotations_dir=annotations_dir)
+            if sc_p.exists():
+                ortho_json = sc_p
+            elif ortho_tif.with_suffix(".json").exists():
+                ortho_json = ortho_tif.with_suffix(".json")
+            else:
+                ortho_json = sc_p
+    else:
+        # Auto-detect ortho.tif / orthophoto.tif if present
+        for stem in ("ortho", "orthophoto", "orthomosaic"):
+            for ext in (".tif", ".tiff"):
+                cand_tif = images_dir / f"{stem}{ext}"
+                cand_sc = sidecar_path(cand_tif, annotations_dir=annotations_dir)
+                cand_json = cand_sc if cand_sc.exists() else images_dir / f"{stem}.json"
+                if cand_tif.exists() and cand_json.exists():
+                    ortho_tif = cand_tif
+                    ortho_json = cand_json
+                    break
+            if ortho_tif is not None:
+                break
+
+    # Propagate from orthophoto if available
+    if (
+        ortho_tif is not None
+        and ortho_tif.exists()
+        and ortho_json is not None
+        and ortho_json.exists()
+    ):
+        try:
+            ortho_sc = load_sidecar(ortho_json)
+            loaded_sidecars[ortho_json] = ortho_sc
+            ortho_dirty = False
+            for poly in list(ortho_sc.polygons):
+                if poly.propagated:
+                    continue
+                total_source_polygons += 1
+                propagated_by_target = engine.propagate_ortho_polygon(ortho_tif, poly)
+                ortho_dirty = True
+
+                for target_name, target_shapes in propagated_by_target.items():
+                    if not target_shapes:
+                        continue
+                    total_propagated_shapes += len(target_shapes)
+                    target_view = engine.views[target_name]
+                    target_img_p = images_dir / target_name
+                    target_sc_p = sidecar_path(target_img_p, annotations_dir=annotations_dir)
+
+                    if target_sc_p not in loaded_sidecars:
+                        target_sc = load_or_create_sidecar(
+                            target_sc_p,
+                            target_img_p,
+                            width=target_view.width,
+                            height=target_view.height,
+                        )
+                        loaded_sidecars[target_sc_p] = target_sc
+                    else:
+                        target_sc = loaded_sidecars[target_sc_p]
+
+                    assert poly.link_id is not None
+                    merge_propagated(target_sc, poly.link_id, target_shapes)
+                    modified_paths.add(target_sc_p)
+
+            if ortho_dirty:
+                modified_paths.add(ortho_json)
+        except Exception:
+            pass
 
     for source_name, source_jp, source_sc in sidecars_by_view:
         source_dirty = False

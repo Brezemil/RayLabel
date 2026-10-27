@@ -264,3 +264,21 @@ def grid_points(
 def read_band_f32(path: Path) -> Float32Array:
     ds: Any = gdal.Open(str(path), gdal.GA_ReadOnly)
     return np.asarray(ds.GetRasterBand(1).ReadAsArray(), dtype=np.float32)
+
+
+def read_geotransform(path: Path) -> tuple[float, float, float, float, float, float]:
+    """Read 6-element GDAL geotransform tuple (x0, res_x, rot_x, y0, rot_y, res_y)."""
+    ds: Any = gdal.Open(str(path), gdal.GA_ReadOnly)
+    if ds is None:
+        raise FileNotFoundError(path)
+    gt: Any = ds.GetGeoTransform()
+    if gt is None:
+        raise ValueError(f"Raster at {path} does not contain geotransform metadata.")
+    return (
+        float(gt[0]),
+        float(gt[1]),
+        float(gt[2]),
+        float(gt[3]),
+        float(gt[4]),
+        float(gt[5]),
+    )
