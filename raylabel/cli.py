@@ -149,8 +149,27 @@ def fetch_sample(
             help="Generate synthetic drone survey or download ODM sample dataset.",
         ),
     ] = True,
+    mode: Annotated[
+        str | None,
+        typer.Option(
+            "--mode",
+            "-m",
+            help="Sample mode: 'download' (ODM real-world survey) or 'synthetic' (procedural scene).",
+        ),
+    ] = None,
+    max_images: Annotated[
+        int | None,
+        typer.Option(
+            "--max-images",
+            help="Maximum number of survey images to fetch or generate (alias for --num-images).",
+        ),
+    ] = None,
 ) -> None:
     """Download an aerial survey sample dataset or generate synthetic survey data."""
+    if mode is not None:
+        synthetic = mode.strip().lower() not in ("download", "odm")
+    if max_images is not None:
+        num_images = max_images
     console.print(f"[bold]Fetching sample dataset into[/bold] {output_dir}...")
     if synthetic:
         paths = generate_synthetic_drone_dataset(
