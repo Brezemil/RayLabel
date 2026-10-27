@@ -61,15 +61,315 @@ flowchart TD
 
 ---
 
+## Quick Overview: Real-World ODM Aerial Dataset Walkthrough
+
+The following step-by-step walkthrough exercises the complete photogrammetry, 3D raycasting, offline slicing, model distillation, pre-labeling, and active-learning audit lifecycle on a real-world OpenDroneMap (ODM) aerial survey.
+
+```
++-------------------------------------------------------------------------------------------------+
+|                                RAYLABEL ACTIVE-LEARNING LIFECYCLE                               |
+|                                                                                                 |
+|   [Step 0] Fetch ODM Images & Weights                                                           |
+|       │                                                                                         |
+|       ▼                                                                                         |
+|   [Step 1] COLMAP SfM ──► Umeyama UTM Georef ──► Open3D Poisson Mesh ──► True Ortho & DSM       |
+|       │                                                                                         |
+|       ▼                                                                                         |
+|   [Step 2] Seed Labeling (1 view) ──► 3D Reverse LOS Raycast ──► Sidecars on Overlapping Views  |
+|       │                                                                                         |
+|       ▼                                                                                         |
+|   [Step 3] Offline Multi-Scale SAHI Slicing ──► DINOv3 Distillation ──► Model Iteration 1       |
+|       │                                                                                         |
+|       ▼                                                                                         |
+|   [Step 4] Pre-Label Unlabeled Raw Views ──► 3D Consensus Audit (Flag FP/FN) ──► Auto-Correct   |
+|       │                                                                                         |
+|       ▼                                                                                         |
+|   [Step 5] Re-slice Cleaned Survey ──► Model Iteration 2 (Retrain on Full Verified Dataset)    |
++-------------------------------------------------------------------------------------------------+
+```
+
+### Step 0: Download Official DINOv3 Weights & Real-World ODM Sample Dataset
+
+RayLabel integrates official Meta DINOv3 foundation backbones and automated survey fetching:
+
+```bash
+# 1. Download official Meta DINOv3 foundation weights via HF_TOKEN
+pixi run raylabel download-weights
+
+# Or download specific remote sensing or lightweight variants:
+pixi run raylabel download-weights -v sat493m -v convnext-tiny
+
+# 2. Download the real-world OpenDroneMap (ODM) aerial survey sample
+pixi run raylabel fetch-sample --output-dir data/odm_survey --mode download --max-images 20
+```
+
+> [!NOTE]
+> For instant offline testing without internet connectivity, replace `--mode download` with `--mode synthetic` to procedurally synthesize a deterministic 3D terrain mesh and multi-view aerial camera survey.
+
+#### Checkpoint Paths & Downloaded Directory Tree
+
+Downloaded DINOv3 foundation weights are organized under `checkpoints/dinov3/`:
+- `checkpoints/dinov3/vitl16-sat493m/` — Meta DINOv3 satellite foundation model (300M parameters, pre-trained on 493M satellite tiles).
+- `checkpoints/dinov3/vitl16-lvd1689m/` — Meta DINOv3 large vision model (pre-trained on 1.689B curated frames).
+- `checkpoints/dinov3/convnext-tiny/` — Lightweight convolutional backbone for high-FPS edge inference.
+- `checkpoints/dinov3/vits16/` — Compact ViT-S/16 backbone for knowledge distillation on lower-VRAM tiers.
+
+The downloaded aerial survey layout:
+
+```
+data/odm_survey/
+└── images/
+    ├── img_000.jpg          # Raw UAV perspective frame with EXIF GPS tags
+    ├── img_001.jpg          # Oblique perspective frame with pitch and roll
+    ├── img_002.jpg          # Overlapping aerial exposure
+    ├── ...
+    └── img_019.jpg          # High-resolution sensor captures (e.g. 20 MP / 4K)
+```
+
+Each image preserves native EXIF GPS tags (latitude, longitude, altitude) and optical sensor MTF without seamlines or orthorectification warping.
+
+---
+
+### Step 1: 3D Reconstruction, UTM Georeferencing & True Orthophoto / DSM Creation
+
+Transform raw UAV perspective images into calibrated camera poses, a georeferenced metric coordinate frame, a 3D surface mesh, and a true orthophoto:
+
+```bash
+# 1. Incremental Structure-from-Motion and Open3D Poisson Surface Meshing
+pixi run raylabel reconstruct --images-dir data/odm_survey/images --workspace data/odm_survey
+
+# 2. Georeference sparse camera poses into real-world UTM coordinates using EXIF GPS
+pixi run raylabel georef --sparse-dir data/odm_survey/sparse/0 --images-dir data/odm_survey/images --output-dir data/odm_survey/sparse_utm
+
+# 3. Synthesize Digital Surface Model (DSM) and Cloud-Optimized True Orthophoto (COG)
+pixi run raylabel ortho --workspace data/odm_survey --output data/odm_survey/ortho.tif --resolution 0.05
+```
+
+#### Exact Photogrammetric Outputs
+
+- `data/odm_survey/sparse/0/{cameras,images,points3D}.bin`: COLMAP binary models containing calibrated lens intrinsics (pinhole focal length, optical center, radial-tangential distortion parameters) and rigid camera poses ($R \in \mathrm{SO}(3)$, $t \in \mathbb{R}^3$).
+- `data/odm_survey/sparse_utm/`: Metric sparse model aligned to the local UTM coordinate reference system (e.g. EPSG:32632).
+- `data/odm_survey/georef_report.json`: Georeferencing summary recording the resolved UTM EPSG code, the Umeyama 7-DoF similarity transformation (scale $s$, rotation $R$, translation $t$), and the camera position alignment RMSE in meters.
+- `data/odm_survey/mesh.ply`: Watertight 3D Poisson triangle surface mesh capturing roofs, facade slopes, and terrain relief.
+- `data/odm_survey/dsm.tif`: Digital Surface Model raster encoding absolute elevation in meters at 5 cm ground resolution.
+- `data/odm_survey/ortho.tif`: 4-band (RGBA) Cloud-Optimized GeoTIFF true orthophoto generated by casting vertical rays onto the mesh and sampling color from the most-nadir unoccluded camera view.
+
+---
+
+### Step 2: Seed Labeling & 3D Raycast Propagation (segmentation vs. bbox)
+
+Label an object once on a single camera view or directly on the orthophoto. RayLabel projects the polygon into 3D, tests for line-of-sight occlusions, clips against viewports, and generates atomic Labelme JSON sidecars for all overlapping raw UAV views.
+
+```bash
+# Option A: Launch interactive Labelme GUI with real-time 3D raycast propagation
+pixi run raylabel annotate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0
+
+# Option B: Headless propagation with polygon segmentation (default)
+pixi run raylabel propagate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --task-type segmentation
+
+# Option C: Headless propagation with 2-point bounding boxes
+pixi run raylabel propagate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --task-type bbox
+```
+
+#### Labelme Sidecar Output: Polygon Segmentation (`img_001.json`)
+
+When `--task-type segmentation` is selected, RayLabel writes a multi-vertex polygon contour representing the draped 3D geometry:
+
+```json
+{
+  "version": "5.5.0",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "roof",
+      "points": [
+        [412.5, 318.2],
+        [580.1, 312.6],
+        [575.4, 492.0],
+        [408.8, 486.3]
+      ],
+      "group_id": 1,
+      "description": "",
+      "shape_type": "polygon",
+      "flags": {
+        "propagated": true
+      },
+      "mask": null,
+      "raylabel": {
+        "link_id": "3f9a1c8e4b20",
+        "source_image": "img_000.jpg"
+      }
+    }
+  ],
+  "imagePath": "img_001.jpg",
+  "imageData": null,
+  "imageHeight": 1080,
+  "imageWidth": 1920
+}
+```
+
+#### Labelme Sidecar Output: Bounding Box (`img_001.json`)
+
+When `--task-type bbox` is selected, RayLabel wraps the reprojected 3D vertices into an axis-aligned 2-corner rectangle `[[xmin, ymin], [xmax, ymax]]`:
+
+```json
+{
+  "version": "5.5.0",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "roof",
+      "points": [
+        [408.8, 312.6],
+        [580.1, 492.0]
+      ],
+      "group_id": 1,
+      "description": "",
+      "shape_type": "rectangle",
+      "flags": {
+        "propagated": true
+      },
+      "mask": null,
+      "raylabel": {
+        "link_id": "3f9a1c8e4b20",
+        "source_image": "img_000.jpg"
+      }
+    }
+  ],
+  "imagePath": "img_001.jpg",
+  "imageData": null,
+  "imageHeight": 1080,
+  "imageWidth": 1920
+}
+```
+
+Every propagated shape carries `flags.propagated = true`, a shared `group_id`, and a unique `link_id`. Manual human edits are never overwritten.
+
+---
+
+### Step 3: Offline Multi-Scale Slicing & Model Iteration 1 (Strictly on Raw UAV Images)
+
+RayLabel enforces a strict architectural invariant: **all model training occurs exclusively on raw UAV perspective images**. Orthophotos and DSMs are prohibited and rejected automatically.
+
+```bash
+# 1. Pre-slice raw UAV images into multi-scale tile pyramids (512x512 and 1024x1024)
+pixi run raylabel slice --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --output-dir data/slices_v1 --slice-sizes 512 1024 --overlap 0.2 --task-type segmentation
+
+# 2. Self-supervised feature distillation from DINOv3 into lightweight student
+pixi run raylabel train-ssl --data-dir data/slices_v1/512 --output-dir checkpoints/ssl --backbone sat493m --method distill --epochs 10
+
+# 3. Train Supervised Segmentation Model (Iteration 1) on the seed subset
+pixi run raylabel train-model --slices-dir data/slices_v1/512 --output-dir checkpoints/model_v1 --ssl-checkpoint checkpoints/ssl/backbone.pt --epochs 8 --task-type segmentation
+```
+
+#### Exact Slicing and Training Outputs
+
+- `data/slices_v1/512/{images/*.png, annotations/*.json, coco.json}`: Sliced uniform tiles with translated, clipped polygon coordinates and standard COCO dataset manifests. If an orthophoto or DSM is accidentally passed, the slicer throws an immediate guard error.
+- `checkpoints/ssl/backbone.pt` & `checkpoints/ssl/metrics.json`: Distilled student backbone weights and contrastive loss history across epochs.
+- `checkpoints/model_v1/model.pt` & `checkpoints/model_v1/training_summary.json`: Iteration-1 segmentation model weights and validation metrics (mIoU, class precision, recall) trained on the seed labeled tiles.
+
+---
+
+### Step 4: Pre-Labeling Remaining Raw UAV Images + Auditing & Correcting FP/FN Predictions
+
+Active learning leverages the Iteration-1 model to infer annotations across the remaining unlabeled raw UAV images. RayLabel filters predictions using 3D multi-view raycast consensus across overlapping cameras:
+
+```bash
+# 1. Semi-supervised pre-labeling on unlabeled raw UAV frames with 3D consensus
+pixi run raylabel prelabel --images-dir data/odm_survey/images --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --confidence-threshold 0.50 --only-unlabeled
+
+# 2. Audit all annotations (Flag-only mode: inspect candidates without modifying labels)
+pixi run raylabel audit-labels --images-dir data/odm_survey/images --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --fp-threshold 0.35 --fn-threshold 0.60 --flag-only
+
+# 3. Auto-correct: strip unverified FPs and promote high-confidence FNs to verified labels
+pixi run raylabel audit-labels --images-dir data/odm_survey/images --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --auto-correct
+```
+
+#### Auditing Output: `audit_report.json`
+
+The auditing pass generates a structured machine-readable report recording detected anomalies across all raw images:
+
+```json
+{
+  "summary": {
+    "audited_images": 20,
+    "fp_candidates": 3,
+    "fn_candidates": 5,
+    "corrected_shapes": 8
+  },
+  "images": {
+    "img_001.jpg": {
+      "fp_candidates": 1,
+      "fn_candidates": 0,
+      "fp_details": [
+        {
+          "label": "roof",
+          "model_prob": 0.1842,
+          "has_consensus": false,
+          "reason": "low_model_prob (0.18)"
+        }
+      ],
+      "fn_details": []
+    },
+    "img_002.jpg": {
+      "fp_candidates": 0,
+      "fn_candidates": 1,
+      "fp_details": [],
+      "fn_details": [
+        {
+          "label": "roof",
+          "confidence": 0.8421,
+          "source": "model_prediction",
+          "reason": "missed_object_fn"
+        }
+      ]
+    }
+  }
+}
+```
+
+#### Sidecar Flagging & Automated Correction Mechanism
+
+- **False Positive (FP) Candidates:** Low-confidence shapes whose mean foreground probability is below $\tau_{\mathrm{FP}} = 0.35$ **and** which have no overlapping 3D consensus projection from neighbouring views receive `flags: {"audit_fp_candidate": true}`. Under `--auto-correct`, these false positives are automatically purged.
+- **False Negative (FN) Candidates:** High-confidence model predictions ($\ge \tau_{\mathrm{FN}} = 0.60$) or 3D multi-view consensus projections landing on an unlabeled region receive `flags: {"audit_fn_candidate": true}`. Under `--auto-correct`, they are promoted to verified labels with `flags: {"verified": true}`.
+
+---
+
+### Step 5: Retraining on the Full Cleaned Raw UAV Dataset
+
+With false positives purged and false negatives promoted, re-slice the entire cleaned raw UAV dataset and train Model Iteration 2:
+
+```bash
+# 1. Re-slice full cleaned and verified dataset
+pixi run raylabel slice --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --output-dir data/slices_v2 --slice-sizes 512 --overlap 0.2
+
+# 2. Retrain Supervised Model (Iteration 2) on the expanded dataset
+pixi run raylabel train-model --slices-dir data/slices_v2/512 --output-dir checkpoints/model_v2 --ssl-checkpoint checkpoints/ssl/backbone.pt --epochs 12
+
+# 3. Extract L2-normalized feature embeddings from tiles for vector search
+pixi run raylabel embed --slices-dir data/slices_v2/512 --output checkpoints/model_v2/embeddings.pt
+
+# 4. Perform nearest-neighbor cosine similarity retrieval on target query tiles
+pixi run raylabel similar --embeddings checkpoints/model_v2/embeddings.pt --query-image data/slices_v2/512/images/slice_0042.png --top-k 5
+```
+
+#### Final Output Artifacts
+
+- `checkpoints/model_v2/model.pt`: Production-ready segmentation model achieving superior mIoU and boundary sharpness due to multi-view consistency.
+- `checkpoints/model_v2/embeddings.pt`: Tensor of 384-dimensional or 768-dimensional L2-normalized tile embeddings.
+- Nearest-neighbor retrieval results ranking dataset tiles by visual and semantic similarity for rapid curation.
+
+---
+
 ## Core Invariants & Architectural Foundations
 
 ### 1. Core Goal: Label Once, Auto-Label Overlapping Views via 3D Raycasting
-In aerial survey photogrammetry, standard 2D annotation requires human annotators to repeatedly draw identical bounding polygons across dozens of overlapping oblique drone frames. 
+In aerial survey photogrammetry, standard 2D annotation workflows require human annotators to repeatedly draw identical bounding polygons across dozens of overlapping oblique drone frames.
 
-**RayLabel eliminates this redundancy entirely:**
-1. The user annotates a polygon on **a single raw UAV perspective frame** (or directly onto the georeferenced orthophoto).
-2. RayLabel densifies the polygon boundary edges into 3D relief samples and casts rays through the calibrated camera model onto the Open3D triangle mesh / DSM surface.
-3. For every other camera in the survey, RayLabel performs **reverse line-of-sight (LOS) occlusion testing** ($t_{\text{hit}} \ge D - \epsilon$) to ensure hills, walls, or roof ridges do not occlude the geometry.
+RayLabel eliminates this redundancy entirely:
+1. The user annotates a polygon on a single raw UAV perspective frame or directly onto the georeferenced orthophoto.
+2. RayLabel densifies the polygon boundary edges into 3D relief samples and casts rays through the calibrated camera model onto the Open3D triangle mesh or DSM surface.
+3. For every other camera in the survey, RayLabel performs reverse line-of-sight (LOS) occlusion testing against the 3D surface mesh to ensure terrain, walls, or roof ridges do not occlude the geometry.
 4. Unoccluded contours are clipped against camera viewport bounds with Shapely, simplified via Douglas-Peucker ($\tau = 1.0\text{ px}$), and saved as atomic Labelme JSON sidecars (`img_xxx.json`) linked by a shared 3D group ID.
 
 ### 2. Strict Raw-UAV Training Invariant: Why Never Train on Orthophotos?
@@ -82,14 +382,14 @@ All model training, slicing, self-supervised distillation, pre-labeling, and lab
 | **Multi-View Augmentation** | Collapsed into a single flattened synthetic nadir image | **5×–15× natural multi-view data augmentation** per 3D object from different angles and sun azimuths |
 | **Target Task Alignment** | Unusable for real-time onboard drone inference during live flights | Directly matches onboard camera viewpoints and oblique perspectives |
 
-### 3. Closed-Loop Active Learning & FP/FN Auditing
+### 3. Closed-Loop Active Learning & FP/FN Auditing Workflow
 Training high-accuracy segmentation models on aerial surveys is an iterative active-learning workflow:
 - **Seed Annotation & 3D Raycasting:** Annotate a small seed subset (10–20% of raw views or the orthophoto). Raycasting propagates polygons to overlapping camera views.
-- **Iteration-1 Training:** Slicing the labeled raw UAV subset offline into multi-scale tile pyramids and training a DINOv3-distilled model (`train-ssl` $\to$ `train-model`).
-- **Semi-Supervised Pre-Labeling (`prelabel`):** The model runs sliding-window inference across the remaining unlabeled raw UAV images. Crucially, predictions with multi-view 3D raycast consensus across overlapping cameras are accepted with high confidence.
+- **Iteration-1 Training:** Slicing the labeled raw UAV subset offline into multi-scale tile pyramids and training a DINOv3-distilled model (`train-ssl` → `train-model`).
+- **Semi-Supervised Pre-Labeling (`prelabel`):** The model runs sliding-window inference across the remaining unlabeled raw UAV images. Predictions with multi-view 3D raycast consensus across overlapping cameras are accepted with high confidence.
 - **Label Auditing (`audit-labels`):** Audits both human and prelabeled annotations across the raw UAV dataset:
-  - **False Positive (FP) Detection:** Annotations where model foreground probability is below threshold ($\tau_{\text{FP}} = 0.35$) **and** lacking 3D multi-view consensus are flagged as `audit_fp_candidate`.
-  - **False Negative (FN) Detection:** High-confidence model predictions ($\tau_{\text{FN}} = 0.60$) or 3D multi-view consensus projections with no matching existing polygon are flagged as `audit_fn_candidate`.
+  - **False Positive (FP) Detection:** Annotations where model foreground probability is below threshold ($\tau_{\mathrm{FP}} = 0.35$) **and** lacking 3D multi-view consensus are flagged as `audit_fp_candidate`.
+  - **False Negative (FN) Detection:** High-confidence model predictions ($\tau_{\mathrm{FN}} = 0.60$) or 3D multi-view consensus projections with no matching existing polygon are flagged as `audit_fn_candidate`.
 - **Review or Auto-Correction:** Review flagged shapes inside `raylabel annotate` or execute `--auto-correct` to strip FPs and promote FNs to verified labels.
 - **Iteration-2 Retraining:** Re-slice the full dataset and train Model Iteration 2 on the expanded, verified dataset.
 
@@ -111,73 +411,227 @@ A central architectural decision in RayLabel is **pre-computing tile pyramids of
 
 ## Mathematical Foundations
 
-### 1. Camera Projection & Lens Distortion
-RayLabel adopts the COLMAP projective camera conventions. A 3D world coordinate point $X_{\text{world}} \in \mathbb{R}^3$ is mapped into camera frame coordinates $x_{\text{cam}} \in \mathbb{R}^3$ via rotation matrix $R \in SO(3)$ and translation vector $t \in \mathbb{R}^3$:
+### 1. Camera Projection, Rigid Poses & Lens Distortion
 
-$$x_{\text{cam}} = R \cdot X_{\text{world}} + t$$
+RayLabel adopts the COLMAP projective camera conventions. Let $X \in \mathbb{R}^3$ denote a 3D point in world coordinates. The point transforms into the camera coordinate system via an orthonormal rotation matrix $R \in \mathrm{SO}(3)$ and translation vector $t \in \mathbb{R}^3$:
 
-The camera optical center $C \in \mathbb{R}^3$ in world coordinates is:
+$$
+x_{\mathrm{cam}} = R \, X + t
+$$
 
-$$C = -R^T \cdot t$$
+The optical center $C \in \mathbb{R}^3$ in world coordinates corresponds to the null-space of the projection:
 
-For any continuous pixel coordinate $(u, v)$, the unprojected ray direction $d_{\text{cam}} \in \mathbb{R}^3$ is evaluated using `pycolmap` camera models (`cam_from_img`), accounting for non-linear radial and tangential lens distortion. COLMAP pixel centers are defined at $(0.5, 0.5)$. The corresponding ray direction in world coordinates is:
+$$
+C = -R^T \, t
+$$
 
-$$d_{\text{world}} = R^T \cdot d_{\text{cam}}, \quad \|d_{\text{world}}\|_2 = 1$$
+Continuous pixel coordinates $(u, v)$ are defined with the top-left pixel center at $(0.5, 0.5)$. Using calibrated pinhole focal lengths and principal point offsets, continuous image points unproject to normalized ray coordinates $(\tilde{u}, \tilde{v})$:
 
-### 2. Ray-Mesh Intersection & Occlusion Culling
-Given an initial polygon drawn on view $A$, vertices and edge samples are raycast from optical center $C_A$ along $d_{\text{world}}$ onto the 3D surface mesh using Open3D's Embree raycasting engine, yielding hit points $P_{\text{world}} \in \mathbb{R}^3$.
+$$
+\tilde{u} = \frac{u - c_x}{f_x}, \quad \tilde{v} = \frac{v - c_y}{f_y}
+$$
 
-To determine whether $P_{\text{world}}$ is visible from a target camera $B$ (with optical center $C_B$):
-1. Compute the reverse line-of-sight (LOS) ray:
-   $$d_{\text{LOS}} = \frac{P_{\text{world}} - C_B}{\|P_{\text{world}} - C_B\|_2}, \quad \text{distance } D = \|P_{\text{world}} - C_B\|_2$$
-2. Cast a ray from $C_B$ along $d_{\text{LOS}}$ against the mesh, returning first-intersection distance $t_{\text{hit}}$.
-3. $P_{\text{world}}$ is unoccluded if:
-   $$t_{\text{hit}} \ge D - \epsilon$$
-   where $\epsilon = \max(10^{-3}, \text{scene\_diagonal} \times 10^{-3})$ is an adaptive tolerance margin preventing false self-occlusion from numerical triangle-edge discretization.
+Accounting for non-linear radial and tangential lens distortion with radial distance $r = \sqrt{\tilde{u}^2 + \tilde{v}^2}$:
+
+$$
+\delta_r = 1 + k_1 r^2 + k_2 r^4 + k_3 r^6
+$$
+
+$$
+\begin{bmatrix} \tilde{u}_{\mathrm{dist}} \\ \tilde{v}_{\mathrm{dist}} \end{bmatrix} = \delta_r \begin{bmatrix} \tilde{u} \\ \tilde{v} \end{bmatrix} + \begin{bmatrix} 2 p_1 \tilde{u} \tilde{v} + p_2 (r^2 + 2 \tilde{u}^2) \\ p_1 (r^2 + 2 \tilde{v}^2) + 2 p_2 \tilde{u} \tilde{v} \end{bmatrix}
+$$
+
+The normalized ray direction $d_{\mathrm{cam}} = (\tilde{u}, \tilde{v}, 1)^T / \|(\tilde{u}, \tilde{v}, 1)^T\|_2$ transforms into world coordinates:
+
+$$
+d_{\mathrm{world}} = R^T \, d_{\mathrm{cam}}, \quad \|d_{\mathrm{world}}\|_2 = 1
+$$
+
+### 2. Ray-Mesh Intersection & Reverse Line-of-Sight Occlusion Culling
+
+Given an initial polygon drawn on view $A$, vertices and edge samples are raycast from optical center $C_A$ along $d_{\mathrm{world}}$ onto the 3D surface mesh using Open3D's Embree raycasting engine, yielding surface hit points $P \in \mathbb{R}^3$.
+
+To evaluate whether surface point $P$ is visible from a target camera $B$ with optical center $C_B$:
+
+1. Compute the reverse line-of-sight (LOS) unit direction vector and Euclidean separation distance:
+
+$$
+d_{\mathrm{LOS}} = \frac{P - C_B}{\|P - C_B\|_2}, \quad D = \|P - C_B\|_2
+$$
+
+2. Cast a reverse ray from target camera center $C_B$ along $d_{\mathrm{LOS}}$ against the 3D surface mesh, returning the first-intersection distance $t$:
+
+3. The point $P$ is deemed unoccluded if and only if:
+
+$$
+t_{\mathrm{hit}} \ge D - \epsilon
+$$
+
+where the adaptive occlusion margin is defined by:
+
+$$
+\epsilon = \max\left(10^{-3}, L_{\mathrm{scene}} \times 10^{-3}\right)
+$$
+
+with $L_{\mathrm{scene}}$ denoting the 3D bounding box diagonal of the reconstruction mesh (`scene_diagonal`), preventing false self-occlusion from numerical triangle-edge discretization.
 
 ### 3. Edge Densification over 3D Relief & Douglas-Peucker Simplification
-A straight line segment between two 2D vertices in view $A$ does not map to a straight line when draped over non-planar 3D terrain. RayLabel densifies every polygon edge with a maximum spacing step (default 10 px):
 
-$$N_{\text{samples}} = \max\left(1, \left\lceil \frac{\|p_{k+1} - p_k\|_2}{\text{step\_px}} \right\rceil\right)$$
+A straight line segment between two 2D vertices in view $A$ does not map to a straight line when draped over non-planar 3D terrain. RayLabel densifies every polygon edge by introducing intermediate samples spaced at most $\Delta s$ pixels apart (parameter `step_px`, default 10 px):
 
-After reprojecting visible 3D samples into target view $B$, the resulting 2D ring is clipped against target viewport bounds $[0, W] \times [0, H]$ using Shapely, and simplified via Douglas-Peucker with tolerance $\tau = 1.0\text{ px}$. Propagated polygons are retained only if their visible area ratio exceeds 30%:
+$$
+N = \max\left(1, \left\lceil \frac{\|p_{k+1} - p_k\|_2}{\Delta s} \right\rceil\right)
+$$
 
-$$\frac{\text{Area}(\text{Target Polygon})}{\text{Area}(\text{Projected Full Footprint})} \ge 0.30$$
+$$
+p_{k, j} = p_k + \frac{j}{N}(p_{k+1} - p_k), \quad j \in \{0, 1, \dots, N\}
+$$
 
-### 4. Umeyama Similarity Alignment & Orthorectification
-Georeferencing aligns the SfM model to UTM (EPSG coordinate system) by finding the optimal similarity transformation $(s, R, t)$ between camera centers $\{c_i\}$ and WGS84 GPS fixes $\{g_i\}$ projected to UTM coordinates.
+After casting each sample into 3D and reprojecting unoccluded points into target view $B$, the resulting 2D ring is clipped against viewport bounds $[0, W] \times [0, H]$ using Shapely and simplified via the Douglas-Peucker algorithm with perpendicular tolerance $\tau = 1.0\text{ px}$.
 
-Minimizing the mean squared error:
-$$\min_{s, R, t} \frac{1}{N} \sum_{i=1}^N \|g_i - (s R c_i + t)\|^2$$
+Propagated polygons are retained only if their visible area ratio meets the geometric threshold:
 
-Given centered coordinates $X_c = X - \mu_X$ and $Y_c = Y - \mu_Y$, and cross-covariance $\Sigma_{XY} = \frac{1}{N} Y_c^T X_c = U D V^T$:
-$$S = \text{diag}(1, 1, \det(U) \det(V)), \quad R = U S V^T$$
-$$s = \frac{\text{tr}(D S)}{\text{Var}(X)}, \quad t = \mu_Y - s R \mu_X$$
+$$
+\frac{\mathrm{Area}(\mathcal{P}_{\mathrm{visible}})}{\mathrm{Area}(\mathcal{P}_{\mathrm{footprint}})} \ge 0.30
+$$
 
-**True Orthophoto Generation:** Vertical downward rays $(0, 0, -1)$ are cast from an elevated horizontal plane $(x, y, z_{\max} + 10)$ for every pixel grid center. For each hit point $P_{\text{world}}$, the most-nadir unoccluded registered camera view is selected based on nadir cosine:
-$$\cos(\theta_{\text{nadir}}) = \frac{(C_v - P_{\text{world}})_z}{\|C_v - P_{\text{world}}\|_2}$$
-Color values are sampled bilinearly from the winning view and written into a Cloud-Optimized GeoTIFF (COG).
+Target views exhibiting $< 30\%$ visible area are culled as heavily occluded or out-of-frame.
+
+### 4. Umeyama Similarity Georeferencing, Affine GeoTransform Inversion & True Orthophoto Nadir Selection
+
+#### Umeyama 7-DoF Similarity Georeferencing
+Georeferencing aligns the COLMAP reconstruction to the real-world UTM coordinate frame by finding the closed-form least-squares similarity transformation $(s, R, t)$ between camera centers $\{c_i\}_{i=1}^n \subset \mathbb{R}^3$ and WGS84 GPS fixes $\{g_i\}_{i=1}^n \subset \mathbb{R}^3$ projected into UTM coordinates:
+
+$$
+\min_{s, R, t} \frac{1}{n} \sum_{i=1}^n \|g_i - (s R c_i + t)\|_2^2
+$$
+
+With centroid-subtracted coordinate matrices:
+
+$$
+C_0 = [c_1 - \mu_c, \dots, c_n - \mu_c], \quad G_0 = [g_1 - \mu_g, \dots, g_n - \mu_g]
+$$
+
+the cross-covariance matrix is:
+
+$$
+\Sigma = \frac{1}{n} G_0 C_0^T = U D V^T
+$$
+
+The optimal rotation $R \in \mathrm{SO}(3)$, scale $s > 0$, and translation $t \in \mathbb{R}^3$ are given by:
+
+$$
+S = \mathrm{diag}(1, 1, \det(U)\det(V)), \quad R = U S V^T
+$$
+
+$$
+s = \frac{\mathrm{tr}(D S)}{\frac{1}{n} \sum_{i=1}^n \|c_i - \mu_c\|_2^2}, \quad t = \mu_g - s R \mu_c
+$$
+
+The alignment quality is reported via Root-Mean-Square Error (RMSE) in meters:
+
+$$
+\mathrm{RMSE} = \sqrt{\frac{1}{n} \sum_{i=1}^n \|g_i - (s R c_i + t)\|_2^2}
+$$
+
+#### Affine GeoTransform and Exact Pixel-Center Inversion
+For a north-up raster with upper-left map anchor $(x_0, y_0)$ and spatial pixel dimensions $dx > 0$ and $dy > 0$, continuous pixel coordinates map to map coordinates $(x, y)$ evaluated at pixel centers:
+
+$$
+x = x_0 + (\mathrm{col} + 0.5) \, dx
+$$
+
+$$
+y = y_0 - (\mathrm{row} + 0.5) \, dy
+$$
+
+The exact closed-form inverse transformation from map coordinates $(x, y)$ back to continuous pixel coordinates $(\mathrm{col}, \mathrm{row})$ is:
+
+$$
+\mathrm{col} = \frac{x - x_0}{dx} - 0.5
+$$
+
+$$
+\mathrm{row} = \frac{y_0 - y}{dy} - 0.5
+$$
+
+#### True Orthophoto Nadir View Selection
+For each pixel center on the orthophoto grid, vertical downward rays are cast from an elevated horizontal plane $z = z_{\max} + 10$ along direction $(0, 0, -1)$, intersecting the 3D surface mesh at $P \in \mathbb{R}^3$.
+
+For each registered camera view $v$ with center $C_v$, the cosine of the optical ray angle relative to the vertical nadir axis is:
+
+$$
+\cos(\theta_{\mathrm{nadir}}) = \frac{(C_v - P)_z}{\|C_v - P\|_2}
+$$
+
+Subject to the reverse LOS unoccluded visibility condition ($t_{\mathrm{hit}} \ge D - \epsilon$), the camera view maximizing nadir alignment is selected:
+
+$$
+v^* = \arg\max_{v \in \mathcal{V}_{\mathrm{unoccluded}}} \cos(\theta_{\mathrm{nadir}})
+$$
+
+RGB values are sampled bilinearly from view $v^*$ and encoded into the output Cloud-Optimized GeoTIFF.
+
+### 5. Active-Learning Multi-View Consensus & FP/FN Auditing Math
+
+#### Foreground Model Probability
+For an existing or proposed polygon $\mathcal{P}$ on view $A$, let $\mathcal{M}_c(u, v) \in [0, 1]$ denote the model's predicted softmax probability map for class $c$. The mean foreground probability across the interior pixel footprint $\Omega(\mathcal{P})$ is:
+
+$$
+\bar{p}(\mathcal{P}) = \frac{1}{|\Omega(\mathcal{P})|} \sum_{(u, v) \in \Omega(\mathcal{P})} \mathcal{M}_c(u, v)
+$$
+
+#### 3D Multi-View Consensus IoU
+Let $\{\mathcal{Q}_j\}$ denote the set of 2D polygons projected onto view $A$ by 3D raycasting from all overlapping neighbouring views. The multi-view consensus overlap is defined as the maximum Intersection-over-Union (IoU):
+
+$$
+\mathrm{IoU}_{\max}(\mathcal{P}) = \max_{j} \frac{\mathrm{Area}(\mathcal{P} \cap \mathcal{Q}_j)}{\mathrm{Area}(\mathcal{P} \cup \mathcal{Q}_j)}
+$$
+
+#### False Positive (FP) Auditing Rule
+An annotation $\mathcal{P}$ is flagged as a False Positive candidate (`audit_fp_candidate`) when its model foreground probability falls below the confidence threshold $\tau_{\mathrm{FP}} = 0.35$ and it lacks 3D multi-view consensus:
+
+$$
+\bar{p}(\mathcal{P}) < \tau_{\mathrm{FP}} \quad \text{and} \quad \mathrm{IoU}_{\max}(\mathcal{P}) < \tau_{\mathrm{IoU}}
+$$
+
+where $\tau_{\mathrm{IoU}} = 0.30$. Under `--auto-correct`, these candidate shapes are stripped.
+
+#### False Negative (FN) Auditing Rule (Missed Objects)
+A shape is flagged as a False Negative candidate (`audit_fn_candidate`) if a high-confidence model prediction is undetected by existing annotations:
+
+$$
+c(\hat{\mathcal{P}}) \ge \tau_{\mathrm{FN}} \quad \text{and} \quad \max_{\mathcal{P} \in \mathcal{A}} \mathrm{IoU}(\hat{\mathcal{P}}, \mathcal{P}) < \tau_{\mathrm{IoU}}
+$$
+
+where $\tau_{\mathrm{FN}} = 0.60$. Similarly, if a multi-view 3D consensus projection $\mathcal{Q}$ has no matching existing polygon:
+
+$$
+\max_{\mathcal{P} \in \mathcal{A}} \mathrm{IoU}(\mathcal{Q}, \mathcal{P}) < \tau_{\mathrm{IoU}}
+$$
+
+Under `--auto-correct`, FN candidates and prelabeled predictions are promoted into verified annotations with `flags: {"verified": true}`.
 
 ---
 
 ## Hardware Tier Profiling & DINOv3 SSL
 
-RayLabel automatically detects device VRAM at runtime and configures optimal training profiles:
+RayLabel automatically inspects device VRAM at runtime and configures optimal execution profiles across 6 hardware tiers:
 
 | GPU Tier | Available VRAM | Default Mode | Backbone Model | Frozen Blocks | Batch Size | Grad Accum | Precision | COLMAP Max Img |
 | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`cpu`** | 0 GB (No CUDA) | `embed` | DINOv3 ViT-S/16 | 12 (All) | 8 | 1 | `32-true` | 1600 px |
-| **`lt2`** | < 2.25 GB (e.g. MX550) | `distill` | DINOv3 $\to$ YOLO-n / MobileNet | 12 (All teacher) | 16 | 4 | `16-mixed` | 1600 px |
+| **`lt2`** | < 2.25 GB (e.g. MX550) | `distill` | DINOv3 → YOLO-n / MobileNet | 12 (All teacher) | 16 | 4 | `16-mixed` | 1600 px |
 | **`lt4`** | < 4.25 GB | `ssl` (DINO) | DINOv3 ViT-S/16 | 8 | 16 | 4 | `16-mixed` (Ckpt) | 2400 px |
 | **`lt8`** | < 8.50 GB | `ssl` (DINO) | DINOv3 ViT-S/16 | 0 | 32 | 2 | `16-mixed` | 3200 px |
 | **`lt12`** | < 12.50 GB | `ssl` (DINO) | DINOv3 ViT-B/16 | 6 | 32 | 2 | `16-mixed` | 4000 px |
-| **`lt16`** | $\ge$ 12.50 GB | `ssl` (DINO) | DINOv3 ViT-B/16 | 0 | 48 | 1 | `16-mixed` | 5000 px |
+| **`lt16`** | ≥ 12.50 GB | `ssl` (DINO) | DINOv3 ViT-B/16 | 0 | 48 | 1 | `16-mixed` | 5000 px |
 
 ---
 
-## Prerequisites, Manual Installation & API Keys
+## Prerequisites, Installation & Setup
 
-### 1. Manual Prerequisites
+### 1. Prerequisites
 Before running RayLabel, ensure the following are installed on your host system:
 1. **Pixi Package Manager:** RayLabel relies on [Pixi](https://pixi.sh) to isolate CUDA C++ extensions, GDAL, COLMAP, and Open3D:
    - **Linux / macOS:**
@@ -228,7 +682,9 @@ pixi run raylabel download-weights
 # Or download specific model variants or aliases
 pixi run raylabel download-weights -v sat493m -v convnext-tiny
 ```
-- **Offline Fallback Guarantee:** If `HF_TOKEN` is omitted or network connectivity is disabled, RayLabel **automatically falls back** to a local Vision Transformer / ResNet / MobileNet backbone with zero errors. The entire pipeline remains 100% operational offline without any API keys.
+
+> [!TIP]
+> **Offline Fallback Guarantee:** If `HF_TOKEN` is omitted or network connectivity is disabled, RayLabel automatically falls back to a local Vision Transformer / ResNet / MobileNet backbone with zero errors. The entire pipeline remains 100% operational offline without any API keys.
 
 ### 4. Optional YOLO Feature Environment
 Due to AGPL-3.0 licensing constraints, `ultralytics` YOLO models are isolated in an optional Pixi feature:
@@ -268,82 +724,14 @@ pixi run raylabel audit-labels --task-type bbox --images-dir data/survey/images 
 
 ---
 
-## End-to-End Example: Orthophoto & DEM Creation $\to$ 3D Raycast Labeling $\to$ Iterative Model Pre-Labeling & FP/FN Correction
-
-The following walkthrough demonstrates the complete 8-stage photogrammetric annotation and active-learning lifecycle on a raw drone survey.
-
-### Stage 1: 3D Reconstruction, UTM Georeferencing & True Orthophoto / DSM
-Generate the 3D surface mesh and georeference camera positions from EXIF GPS coordinates:
-```bash
-# 1. Structure-from-Motion and Poisson 3D Surface Meshing
-pixi run raylabel reconstruct --images-dir data/survey/images --workspace data/survey
-
-# 2. UTM Georeferencing via Umeyama Similarity Transform
-pixi run raylabel georef --sparse-dir data/survey/sparse/0 --images-dir data/survey/images --output-dir data/survey/sparse_utm
-
-# 3. True Orthophoto & DSM (Digital Surface Model) Generation
-pixi run raylabel ortho --workspace data/survey --output data/survey/ortho.tif --resolution 0.05
-```
-
-### Stage 2: Seed Labeling & Automatic 3D Multi-View Raycast Propagation
-Label a single raw UAV image in the Labelme GUI (or label the orthophoto) and automatically propagate polygons to all overlapping raw UAV views:
-```bash
-# Option A: Interactive Labelme GUI with real-time 3D raycast propagation
-pixi run raylabel annotate --images-dir data/survey/images --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0
-
-# Option B: Batch headless propagation from existing seed sidecars or from orthophoto labels
-pixi run raylabel propagate --images-dir data/survey/images --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0 --ortho data/survey/ortho.tif
-```
-
-### Stage 3: Slicing Labeled Raw UAV Subset & Model Training (Iteration 1)
-Pre-slice the labeled raw UAV perspective images into multi-scale tile pyramids and train the supervised model:
-```bash
-# Slicing operates strictly on raw UAV perspective images (orthophotos are excluded)
-pixi run raylabel slice --images-dir data/survey/images --annotations-dir data/survey/annotations --output-dir data/slices_v1 --slice-sizes 512 --overlap 0.2
-
-# Pretrain self-supervised representations or distill DINOv3 into lightweight student
-pixi run raylabel train-ssl --data-dir data/slices_v1/512 --output-dir checkpoints/ssl --method distill --epochs 10
-
-# Train Supervised Segmentation Model (Iteration 1)
-pixi run raylabel train-model --slices-dir data/slices_v1/512 --output-dir checkpoints/model_v1 --ssl-checkpoint checkpoints/ssl/backbone.pt --epochs 8
-```
-
-### Stage 4: Model Iteration 1 — Pre-Labeling Remaining Raw UAV Images
-Pre-label the remaining raw UAV images with sliding-window inference and 3D raycast multi-view consensus:
-```bash
-pixi run raylabel prelabel --images-dir data/survey/images --model checkpoints/model_v1/model.pt --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0 --confidence-threshold 0.50 --only-unlabeled
-```
-
-### Stage 5: Auditing & Correcting False Positives (FP) & False Negatives (FN)
-Audit all raw UAV images to flag low-confidence annotations lacking 3D consensus as False Positives, and identify missed objects as False Negatives:
-```bash
-# 1. Audit and generate audit_report.json (Flag-only mode)
-pixi run raylabel audit-labels --images-dir data/survey/images --model checkpoints/model_v1/model.pt --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0 --fp-threshold 0.35 --fn-threshold 0.60 --flag-only
-
-# 2. Review flagged shapes in Labelme GUI or run automated correction
-pixi run raylabel audit-labels --images-dir data/survey/images --model checkpoints/model_v1/model.pt --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0 --auto-correct
-```
-
-### Stage 6: Model Iteration 2 — Retraining on Full Verified Dataset
-Re-slice the entire cleaned, verified dataset and train Model Iteration 2:
-```bash
-# Re-slice full dataset
-pixi run raylabel slice --images-dir data/survey/images --annotations-dir data/survey/annotations --output-dir data/slices_v2 --slice-sizes 512 --overlap 0.2
-
-# Train Supervised Segmentation Model (Iteration 2)
-pixi run raylabel train-model --slices-dir data/slices_v2/512 --output-dir checkpoints/model_v2 --ssl-checkpoint checkpoints/ssl/backbone.pt --epochs 12
-```
-
----
-
-## Quickstart & CLI Reference
+## CLI Command Reference
 
 Both `raylabel <command>` and `python -m raylabel <command>` are supported.
 
 | Command | Purpose |
 | :--- | :--- |
 | `raylabel gpu-info` | Inspect GPU hardware, detected VRAM, and GPU tier execution profiles. |
-| `raylabel fetch-sample` | Download sample drone dataset or generate deterministic synthetic drone survey. |
+| `raylabel fetch-sample` | Download real-world ODM aerial survey or generate deterministic synthetic survey. |
 | `raylabel reconstruct` | Run incremental COLMAP SfM and Open3D Poisson surface meshing. |
 | `raylabel georef` | Align reconstruction to real-world UTM coordinates using EXIF GPS fixes. |
 | `raylabel ortho` | Raycast vertical rays to build DSM and synthesize a Cloud-Optimized True Orthophoto. |
