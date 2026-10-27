@@ -1,3 +1,4 @@
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 """Shapely adapter: polygon repair, clipping and simplification on NumPy rings."""
 
 from __future__ import annotations

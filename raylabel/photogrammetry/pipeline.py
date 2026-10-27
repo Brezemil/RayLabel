@@ -173,6 +173,7 @@ def reconstruct_pipeline(
     max_image_size: int = 2400,
     run_dense_step: bool = False,
     matcher: str = "exhaustive",
+    allow_sparse_mesh: bool = True,
 ) -> tuple[Path, Path]:
     """Orchestrate SfM, dense stereo (optional), and meshing.
 
@@ -196,6 +197,6 @@ def reconstruct_pipeline(
         )
 
     mesh_path = workspace / "mesh.ply"
-    run_meshing(dense_dir, sparse_dir, mesh_path, allow_sparse_mesh=True)
+    run_meshing(dense_dir, sparse_dir, mesh_path, allow_sparse_mesh=allow_sparse_mesh)
 
     return sparse_dir, mesh_path

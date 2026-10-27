@@ -1,0 +1,171 @@
+"""Labelme GUI application integrated with RayLabel raycasting engine."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+from raylabel._typed.labelme_gui import (
+    LabelmeMainWindow,
+    QApplication,
+    connect_canvas_signals,
+    extract_polygon_shape,
+    get_active_image_path,
+    get_canvas_shapes,
+    is_gui_available,
+    refresh_canvas_window,
+    update_canvas_shape_metadata,
+)
+from raylabel.annotation.raycaster import RaycastingEngine, propagate_dataset
+from raylabel.annotation.sidecar import (
+    load_or_create_sidecar,
+    load_sidecar,
+    merge_propagated,
+    points_equal,
+    sidecar_path,
+    write_sidecar,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class RayLabelMainWindow(LabelmeMainWindow):
+    """Subclass of Labelme MainWindow providing automated raycast polygon propagation."""
+
+    def __init__(
+        self,
+        engine: RaycastingEngine,
+        images_dir: Path,
+        annotations_dir: Path | None = None,
+        config_file: Path | None = None,
+        config_overrides: dict[str, Any] | None = None,
+    ) -> None:
+        self.engine = engine
+        self.images_dir = images_dir
+        self.annotations_dir = annotations_dir
+        super().__init__(
+            config_file=config_file,
+            config_overrides=config_overrides,
+            file_or_dir=str(images_dir),
+            output_dir=str(annotations_dir) if annotations_dir is not None else None,
+        )
+        self._connected = connect_canvas_signals(
+            self,
+            on_new_shape=self._on_shape_action,
+            on_shape_moved=self._on_shape_action,
+        )
+
+    def _resolve_view_name(self, image_path: Path) -> str | None:
+        views = self.engine.views
+        candidates = (
+            str(image_path),
+            image_path.name,
+            image_path.stem,
+        )
+        for cand in candidates:
+            if cand in views:
+                return cand
+        stem_lower = image_path.stem.lower()
+        for v_key in views:
+            if Path(v_key).stem.lower() == stem_lower:
+                return v_key
+        return None
+
+    def _on_shape_action(self) -> None:
+        """Handle canvas shape creation or modification."""
+        active_path_str = get_active_image_path(self)
+        if not active_path_str:
+            return
+        active_path = Path(active_path_str)
+        source_name = self._resolve_view_name(active_path)
+        if source_name is None:
+            return
+
+        canvas_shapes = get_canvas_shapes(self)
+        for shape in canvas_shapes:
+            poly = extract_polygon_shape(shape)
+            if poly is None or poly.propagated:
+                continue
+
+            propagated = self.engine.propagate_polygon(source_name, poly)
+            if poly.link_id is not None and poly.group_id is not None:
+                update_canvas_shape_metadata(shape, poly.link_id, poly.group_id)
+
+            # Atomically update target JSON sidecars
+            for target_name, target_shapes in propagated.items():
+                if not target_shapes:
+                    continue
+                target_view = self.engine.views[target_name]
+                target_img_p = self.images_dir / target_name
+                target_sc_p = sidecar_path(target_img_p, annotations_dir=self.annotations_dir)
+                target_sc = load_or_create_sidecar(
+                    target_sc_p,
+                    target_img_p,
+                    width=target_view.width,
+                    height=target_view.height,
+                )
+                assert poly.link_id is not None
+                merge_propagated(target_sc, poly.link_id, target_shapes)
+                write_sidecar(target_sc_p, target_sc)
+
+            # Persist updated link_id and group_id on source sidecar if on disk
+            source_sc_p = sidecar_path(active_path, annotations_dir=self.annotations_dir)
+            if source_sc_p.exists():
+                try:
+                    source_sc = load_sidecar(source_sc_p)
+                    updated = False
+                    for p in source_sc.polygons:
+                        if (
+                            not p.propagated
+                            and p.link_id is None
+                            and points_equal(p.points, poly.points, tol=1.0)
+                        ):
+                            p.link_id = poly.link_id
+                            p.group_id = poly.group_id
+                            updated = True
+                    if updated:
+                        write_sidecar(source_sc_p, source_sc)
+                except Exception:
+                    logger.debug("Could not sync source sidecar %s", source_sc_p, exc_info=True)
+
+        refresh_canvas_window(self)
+
+
+def launch_app(
+    engine: RaycastingEngine,
+    images_dir: Path,
+    annotations_dir: Path | None = None,
+    headless: bool = False,
+) -> int:
+    """Launch the RayLabel annotation GUI, or run batch propagation if headless.
+
+    Args:
+        engine: RaycastingEngine instance.
+        images_dir: Directory containing input images.
+        annotations_dir: Directory for sidecar JSONs (defaults to images_dir).
+        headless: If True, bypass GUI and run offline batch dataset propagation.
+
+    Returns:
+        0 on success.
+    """
+    if headless or not is_gui_available():
+        summary = propagate_dataset(
+            engine=engine,
+            images_dir=images_dir,
+            annotations_dir=annotations_dir,
+        )
+        logger.info("Propagated dataset in headless mode: %s", summary)
+        return 0
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    window = RayLabelMainWindow(
+        engine=engine,
+        images_dir=images_dir,
+        annotations_dir=annotations_dir,
+    )
+    window.show()
+    res = app.exec() if hasattr(app, "exec") and callable(app.exec) else app.exec_()
+    return int(res)

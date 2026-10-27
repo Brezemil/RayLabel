@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from raylabel.types import BoolMask, Points2D, as_points2d
@@ -29,7 +31,8 @@ def densify_ring(ring: Points2D, step_px: float) -> Points2D:
     nxt = np.roll(pts, -1, axis=0)
     out: list[Points2D] = []
     for a, b in zip(pts, nxt, strict=True):
-        length = float(np.linalg.norm(b - a))
+        diff = b - a
+        length = math.hypot(float(diff[0]), float(diff[1]))
         n = max(1, int(np.ceil(length / step_px)))
         t = np.arange(n, dtype=np.float64) / n
         out.append(a[None, :] + t[:, None] * (b - a)[None, :])

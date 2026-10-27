@@ -90,7 +90,7 @@ class PolygonShape:
         group_raw = data.get("group_id")
         return PolygonShape(
             label=str(data.get("label", "")),
-            points=as_points2d(pts_raw),
+            points=as_points2d(cast(list[Any], pts_raw)),
             group_id=int(group_raw) if group_raw is not None else None,
             description=str(data.get("description") or ""),
             flags={str(k): bool(v) for k, v in flags_raw.items()},

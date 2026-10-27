@@ -1,0 +1,361 @@
+"""Unit tests for Labelme sidecars and offline multi-scale slicing."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from raylabel._typed.raster import write_image
+from raylabel.annotation.sidecar import (
+    PolygonShape,
+    Sidecar,
+    group_id_for_link,
+    load_or_create_sidecar,
+    load_sidecar,
+    merge_propagated,
+    new_link_id,
+    points_equal,
+    sidecar_path,
+    write_sidecar,
+)
+from raylabel.slicing import (
+    SliceConfig,
+    clip_polygons_to_tile,
+    list_images,
+    slice_dataset,
+)
+from raylabel.types import Points2D
+
+
+def test_sidecar_roundtrip(tmp_path: Path) -> None:
+    json_path = tmp_path / "test_frame.json"
+
+    pts_manual: Points2D = np.array(
+        [[10.0, 10.0], [50.0, 10.0], [50.0, 40.0], [10.0, 40.0]], dtype=np.float64
+    )
+    pts_prop: Points2D = np.array(
+        [[100.0, 100.0], [150.0, 100.0], [150.0, 150.0], [100.0, 150.0]], dtype=np.float64
+    )
+
+    shape_manual = PolygonShape(
+        label="solar_panel",
+        points=pts_manual,
+        group_id=1,
+        description="manual roof panel",
+        flags={"manual": True},
+    )
+    shape_prop = PolygonShape(
+        label="inverter",
+        points=pts_prop,
+        group_id=42,
+        description="propagated inverter",
+        flags={"propagated": True},
+        link_id="link_abc123",
+        source_image="frame_0001.jpg",
+    )
+
+    other_shape: dict[str, Any] = {
+        "label": "point_marker",
+        "points": [[200.0, 200.0]],
+        "shape_type": "point",
+        "flags": dict[str, Any](),
+    }
+
+    sc = Sidecar(
+        image_path="test_frame.jpg",
+        image_width=1920,
+        image_height=1080,
+        polygons=[shape_manual, shape_prop],
+        other_shapes=[other_shape],
+        flags={"reviewed": True},
+    )
+
+    write_sidecar(json_path, sc)
+    assert json_path.exists()
+
+    loaded = load_sidecar(json_path)
+    assert loaded.image_path == "test_frame.jpg"
+    assert loaded.image_width == 1920
+    assert loaded.image_height == 1080
+    assert loaded.flags.get("reviewed") is True
+    assert len(loaded.other_shapes) == 1
+    assert loaded.other_shapes[0]["shape_type"] == "point"
+
+    assert len(loaded.polygons) == 2
+
+    # Check manual shape
+    poly0 = loaded.polygons[0]
+    assert poly0.label == "solar_panel"
+    assert not poly0.propagated
+    assert poly0.group_id == 1
+    assert points_equal(poly0.points, pts_manual)
+
+    # Check propagated shape
+    poly1 = loaded.polygons[1]
+    assert poly1.label == "inverter"
+    assert poly1.propagated
+    assert poly1.link_id == "link_abc123"
+    assert poly1.source_image == "frame_0001.jpg"
+    assert poly1.group_id == 42
+    assert points_equal(poly1.points, pts_prop)
+
+
+def test_merge_propagated() -> None:
+    sc = Sidecar(image_path="view.jpg", image_width=800, image_height=600)
+
+    # Manual shape with no link
+    m1 = PolygonShape(
+        label="m1",
+        points=np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], dtype=np.float64),
+    )
+    # Manual shape that shares link_id="link_a" (must NOT be removed)
+    m2 = PolygonShape(
+        label="m2",
+        points=np.array([[20.0, 20.0], [30.0, 20.0], [30.0, 30.0]], dtype=np.float64),
+        link_id="link_a",
+        flags={"propagated": False},
+    )
+    # Propagated shape for "link_a"
+    p1 = PolygonShape(
+        label="p1",
+        points=np.array([[40.0, 40.0], [50.0, 40.0], [50.0, 50.0]], dtype=np.float64),
+        link_id="link_a",
+        flags={"propagated": True},
+    )
+    # Propagated shape for "link_b"
+    p2 = PolygonShape(
+        label="p2",
+        points=np.array([[60.0, 60.0], [70.0, 60.0], [70.0, 70.0]], dtype=np.float64),
+        link_id="link_b",
+        flags={"propagated": True},
+    )
+    sc.polygons = [m1, m2, p1, p2]
+
+    new_p1 = PolygonShape(
+        label="p1_updated",
+        points=np.array([[40.0, 40.0], [55.0, 40.0], [55.0, 55.0]], dtype=np.float64),
+        link_id="link_a",
+        flags={"propagated": True},
+    )
+
+    removed = merge_propagated(sc, "link_a", [new_p1])
+    assert removed == 1  # Only p1 removed, m2 kept!
+
+    labels = [p.label for p in sc.polygons]
+    assert labels == ["m1", "m2", "p2", "p1_updated"]
+
+
+def test_link_id_and_group_id() -> None:
+    lid = new_link_id()
+    assert isinstance(lid, str)
+    assert len(lid) == 32
+    int(lid, 16)  # must be valid hex
+
+    gid1 = group_id_for_link(lid)
+    gid2 = group_id_for_link(lid)
+    assert gid1 == gid2
+    assert 0 <= gid1 <= 0x7FFFFFFF
+
+
+def test_load_or_create_sidecar(tmp_path: Path) -> None:
+    img_path = tmp_path / "images" / "drone_01.jpg"
+    img_path.parent.mkdir(parents=True)
+    img_path.touch()
+
+    json_path = sidecar_path(img_path)
+    # When file does not exist, create in-memory sidecar
+    sc = load_or_create_sidecar(json_path, img_path, width=1024, height=768)
+    assert sc.image_width == 1024
+    assert sc.image_height == 768
+    assert len(sc.polygons) == 0
+
+    write_sidecar(json_path, sc)
+    assert json_path.exists()
+
+    # When file exists, loads from disk
+    loaded = load_or_create_sidecar(json_path, img_path, width=1024, height=768)
+    assert loaded.image_width == 1024
+    assert loaded.image_height == 768
+
+
+def test_clip_polygons_to_tile() -> None:
+    # Tile covers [100, 100, 300, 300]
+    tile = (100, 100, 300, 300)
+
+    # Polygon 1: [150, 150] to [250, 250], area = 10,000, fully inside
+    poly_inside = PolygonShape(
+        label="box1",
+        points=np.array(
+            [[150.0, 150.0], [250.0, 150.0], [250.0, 250.0], [150.0, 250.0]],
+            dtype=np.float64,
+        ),
+    )
+
+    # Polygon 2: spans [50, 150] to [150, 250], crosses x=100 boundary.
+    # Inside tile: [100, 150] to [150, 250], area = 5,000.
+    poly_cross = PolygonShape(
+        label="box2",
+        points=np.array(
+            [[50.0, 150.0], [150.0, 150.0], [150.0, 250.0], [50.0, 250.0]],
+            dtype=np.float64,
+        ),
+    )
+
+    # Polygon 3: tiny sliver crossing tile, clipped area < min_area_px
+    poly_tiny = PolygonShape(
+        label="tiny",
+        points=np.array(
+            [[99.0, 150.0], [102.0, 150.0], [102.0, 152.0], [99.0, 152.0]],
+            dtype=np.float64,
+        ),
+    )
+
+    shapes, dropped = clip_polygons_to_tile(
+        [poly_inside, poly_cross, poly_tiny],
+        tile,
+        min_area_fraction=0.01,
+        min_area_px=16.0,
+    )
+
+    assert len(shapes) == 2
+    assert dropped >= 1
+
+    # Verify tile-local coordinates (offset by [100, 100])
+    # Box1 should be [50, 50] to [150, 150]
+    assert np.allclose(shapes[0].points.min(axis=0), [50.0, 50.0])
+    assert np.allclose(shapes[0].points.max(axis=0), [150.0, 150.0])
+
+    # Box2 should be [0, 50] to [50, 150]
+    assert np.allclose(shapes[1].points.min(axis=0), [0.0, 50.0])
+    assert np.allclose(shapes[1].points.max(axis=0), [50.0, 150.0])
+
+
+def test_slice_dataset_end_to_end(tmp_path: Path) -> None:
+    images_dir = tmp_path / "images"
+    images_dir.mkdir(parents=True)
+    output_dir = tmp_path / "sliced"
+
+    # Create synthetic 800 x 600 RGB image
+    w, h = 800, 600
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    rgb[:, :, 0] = np.linspace(0, 255, w, dtype=np.uint8)[None, :]
+    rgb[:, :, 1] = np.linspace(0, 255, h, dtype=np.uint8)[:, None]
+
+    img_path = images_dir / "drone_ortho.png"
+    write_image(img_path, rgb)
+    assert img_path.exists()
+
+    found_images = list_images(images_dir)
+    assert found_images == [img_path]
+
+    # Create a polygon crossing tile boundary
+    # Tile size 512 with 800x600 image gives tiles at x=0..512 and x=288..800
+    # Rectangle spanning x=200..600, y=100..300 crosses both tiles!
+    poly_large = PolygonShape(
+        label="roof",
+        points=np.array(
+            [[200.0, 100.0], [600.0, 100.0], [600.0, 300.0], [200.0, 300.0]],
+            dtype=np.float64,
+        ),
+        group_id=10,
+        flags={"propagated": True},
+        link_id="link_roof_01",
+    )
+
+    # Polygon spanning x=511..535, y=50..52: area is 48 px^2.
+    # In tile x=0..512, clipped area is 2 px^2 < min_area_px (16.0), so it is dropped.
+    poly_sliver = PolygonShape(
+        label="wire",
+        points=np.array(
+            [[511.0, 50.0], [535.0, 50.0], [535.0, 52.0], [511.0, 52.0]],
+            dtype=np.float64,
+        ),
+        group_id=11,
+    )
+
+    sc = Sidecar(
+        image_path=img_path.name,
+        image_width=w,
+        image_height=h,
+        polygons=[poly_large, poly_sliver],
+    )
+    write_sidecar(images_dir / f"{img_path.stem}.json", sc)
+
+    config = SliceConfig(
+        sizes=(512,),
+        overlap=0.2,
+        min_area_fraction=0.01,
+        min_area_px=16.0,
+    )
+
+    stats = slice_dataset(
+        images=[img_path],
+        annotations_dir=images_dir,
+        output_dir=output_dir,
+        config=config,
+    )
+
+    assert stats.images == 1
+    assert stats.tiles[512] > 0
+    assert stats.polygons[512] > 0
+    assert stats.dropped_parts > 0  # sliver in first tile was dropped
+
+    # Check tile directory layout
+    tile_dir = output_dir / "512" / "images"
+    assert tile_dir.exists()
+    tile_images = list(tile_dir.glob("*.png"))
+    assert len(tile_images) == stats.tiles[512]
+
+    tile_jsons = list(tile_dir.glob("*.json"))
+    assert len(tile_jsons) == stats.tiles[512]
+
+    # Verify per-tile sidecar content
+    sample_json = tile_jsons[0]
+    loaded_tile_sc = load_sidecar(sample_json)
+    assert loaded_tile_sc.image_width == 512
+    assert loaded_tile_sc.image_height == 512
+    for shape in loaded_tile_sc.polygons:
+        # Check coordinates are tile-local
+        pts = shape.points
+        assert np.all(pts[:, 0] >= -1e-6)
+        assert np.all(pts[:, 0] <= 512.0 + 1e-6)
+        assert np.all(pts[:, 1] >= -1e-6)
+        assert np.all(pts[:, 1] <= 512.0 + 1e-6)
+
+    # Verify coco.json
+    coco_path = output_dir / "512" / "coco.json"
+    assert coco_path.exists()
+    coco_data = json.loads(coco_path.read_text(encoding="utf-8"))
+
+    assert "images" in coco_data
+    assert "annotations" in coco_data
+    assert "categories" in coco_data
+
+    assert len(coco_data["images"]) == stats.tiles[512]
+    assert len(coco_data["annotations"]) == stats.polygons[512]
+
+    # Validate image entries
+    for img_entry in coco_data["images"]:
+        assert "id" in img_entry
+        assert "file_name" in img_entry
+        assert "width" in img_entry
+        assert "height" in img_entry
+        assert img_entry["source_image"] == img_path.name
+        assert len(img_entry["tile"]) == 4
+
+    # Validate annotation entries
+    for ann in coco_data["annotations"]:
+        assert "id" in ann
+        assert "image_id" in ann
+        assert "category_id" in ann
+        assert "segmentation" in ann
+        assert "bbox" in ann
+        assert "area" in ann
+        assert ann["area"] >= config.min_area_px
+
+    # Validate categories
+    cat_names = {cat["name"] for cat in coco_data["categories"]}
+    assert "roof" in cat_names

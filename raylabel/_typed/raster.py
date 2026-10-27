@@ -1,3 +1,4 @@
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 """GDAL adapter: windowed raster reads, georeferenced writes, DSM gridding, hole filling."""
 
 from __future__ import annotations

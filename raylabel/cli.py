@@ -1,0 +1,836 @@
+"""RayLabel Command Line Interface (CLI).
+
+Provides commands for:
+* Hardware inspection and GPU tier profiles (gpu-info)
+* Sample dataset fetching / synthetic survey generation (fetch-sample)
+* Incremental COLMAP SfM and Open3D Poisson meshing (reconstruct)
+* GPS EXIF extraction and UTM similarity alignment (georef)
+* True orthophoto and DSM generation (ortho)
+* Interactive Labelme annotation GUI with live raycasting (annotate)
+* Batch headless polygon propagation across views (propagate)
+* Offline multi-scale SAHI slicing and COCO dataset export (slice)
+* DINOv3-first SSL distillation and training (train-ssl)
+* Frozen embedding extraction (embed)
+* Cosine similarity nearest neighbor search (similar)
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated, cast
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from raylabel._typed.colmap import load_reconstruction
+from raylabel._typed.labelme_gui import is_gui_available
+from raylabel._typed.o3d import MeshScene
+from raylabel.annotation.app import launch_app
+from raylabel.annotation.raycaster import PropagationConfig, RaycastingEngine, propagate_dataset
+from raylabel.photogrammetry.georef import align_reconstruction_to_utm
+from raylabel.photogrammetry.ortho import generate_orthomosaic
+from raylabel.photogrammetry.pipeline import reconstruct_pipeline
+from raylabel.photogrammetry.sample_data import (
+    fetch_odm_sample,
+    generate_synthetic_drone_dataset,
+)
+from raylabel.slicing.slicer import SliceConfig, list_images, slice_dataset
+from raylabel.tiers import PROFILES, GpuTier, resolve_profile
+from raylabel.training.trainer import (
+    SslConfig,
+    SslMethod,
+    query_similar,
+    train_ssl,
+)
+
+app = typer.Typer(
+    name="raylabel",
+    help="RayLabel: Drone Photogrammetry, 3D Annotation Propagation & DINOv3 SSL",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+@app.command("gpu-info")
+def gpu_info() -> None:
+    """Inspect GPU hardware and display RayLabel memory tier profiles."""
+    profile, dev = resolve_profile()
+    console.print("[bold cyan]RayLabel Hardware Profile[/bold cyan]")
+    console.print(f"  Device Name:    [bold]{dev.name}[/bold]")
+    console.print(f"  CUDA Available: [bold]{'Yes' if dev.cuda else 'No'}[/bold]")
+    vram_str = (
+        f"{dev.free_bytes / (1024**2):.1f} / {dev.total_bytes / (1024**2):.1f} MiB"
+        if dev.cuda
+        else "N/A"
+    )
+    console.print(f"  VRAM:           [bold]{vram_str}[/bold]")
+    console.print(f"  Resolved Tier:  [bold green]{profile.tier.value}[/bold green]\n")
+
+    table = Table(title="RayLabel GPU Tier Execution Profiles", show_lines=True)
+    table.add_column("Tier", style="cyan", no_wrap=True)
+    table.add_column("Mode", style="magenta")
+    table.add_column("DINO Size", style="green")
+    table.add_column("Frozen Blocks", justify="right")
+    table.add_column("Batch Size", justify="right")
+    table.add_column("Grad Accum", justify="right")
+    table.add_column("Image Size", justify="right")
+    table.add_column("Precision", style="yellow")
+    table.add_column("Grad Ckpt", justify="center")
+    table.add_column("COLMAP Max", justify="right")
+    table.add_column("Workers", justify="right")
+    table.add_column("Description", style="dim")
+
+    for tier in GpuTier:
+        prof = PROFILES[tier]
+        table.add_row(
+            prof.tier.value,
+            prof.mode,
+            prof.dino_size,
+            str(prof.frozen_blocks),
+            str(prof.batch_size),
+            str(prof.grad_accum),
+            str(prof.image_size),
+            prof.precision,
+            "Yes" if prof.grad_checkpointing else "No",
+            str(prof.colmap_max_image_size),
+            str(prof.num_workers),
+            prof.description,
+        )
+    console.print(table)
+
+
+@app.command("fetch-sample")
+def fetch_sample(
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            help="Workspace directory for downloaded or generated sample data.",
+        ),
+    ] = Path("data/sample"),
+    num_images: Annotated[
+        int,
+        typer.Option(
+            "--num-images",
+            "-n",
+            help="Number of aerial survey images to generate.",
+        ),
+    ] = 8,
+    image_size: Annotated[
+        int,
+        typer.Option(
+            "--image-size",
+            "-s",
+            help="Image width and height in pixels.",
+        ),
+    ] = 512,
+    synthetic: Annotated[
+        bool,
+        typer.Option(
+            "--synthetic/--odm",
+            help="Generate synthetic drone survey or download ODM sample dataset.",
+        ),
+    ] = True,
+) -> None:
+    """Download an aerial survey sample dataset or generate synthetic survey data."""
+    console.print(f"[bold]Fetching sample dataset into[/bold] {output_dir}...")
+    if synthetic:
+        paths = generate_synthetic_drone_dataset(
+            output_dir=output_dir,
+            num_images=num_images,
+            image_size=image_size,
+        )
+        console.print("[green]Successfully generated synthetic drone dataset:[/green]")
+        for k, v in paths.items():
+            console.print(f"  [bold]{k}:[/bold] {v}")
+    else:
+        out = fetch_odm_sample(
+            output_dir=output_dir,
+            max_images=num_images,
+            max_dim=image_size,
+            fallback_synthetic=True,
+        )
+        console.print(f"[green]Successfully fetched ODM sample into[/green] {out}")
+
+
+@app.command("reconstruct")
+def reconstruct(
+    images_dir: Annotated[
+        Path,
+        typer.Option(
+            "--images-dir",
+            "-i",
+            help="Directory of aerial survey images.",
+        ),
+    ],
+    workspace: Annotated[
+        Path,
+        typer.Option(
+            "--workspace",
+            "-w",
+            help="Photogrammetry workspace directory.",
+        ),
+    ],
+    matcher: Annotated[
+        str,
+        typer.Option(
+            "--matcher",
+            "-m",
+            help="COLMAP feature matcher ('exhaustive' or 'sequential').",
+        ),
+    ] = "exhaustive",
+    gpu_tier: Annotated[
+        GpuTier | None,
+        typer.Option(
+            "--gpu-tier",
+            help="Override GPU tier for max image size resolution.",
+        ),
+    ] = None,
+    allow_sparse_mesh: Annotated[
+        bool,
+        typer.Option(
+            "--allow-sparse-mesh/--no-allow-sparse-mesh",
+            help="Fallback to Open3D Poisson meshing on sparse SfM points if dense stereo fails.",
+        ),
+    ] = True,
+    synthetic_if_empty: Annotated[
+        bool,
+        typer.Option(
+            "--synthetic-if-empty/--no-synthetic-if-empty",
+            help="Generate synthetic dataset if images directory is empty or missing.",
+        ),
+    ] = False,
+    dense: Annotated[
+        bool,
+        typer.Option(
+            "--dense/--no-dense",
+            help="Run COLMAP dense stereo matching and fusion before meshing.",
+        ),
+    ] = False,
+) -> None:
+    """Execute COLMAP SfM and Open3D Poisson meshing pipeline."""
+    images_list = list_images(images_dir) if images_dir.exists() else []
+    target_images_dir = images_dir
+    if not images_list:
+        if synthetic_if_empty:
+            console.print(
+                f"[yellow]No images found in {images_dir}. Generating synthetic dataset...[/yellow]"
+            )
+            synth_paths = generate_synthetic_drone_dataset(
+                output_dir=workspace,
+                num_images=8,
+                image_size=512,
+            )
+            target_images_dir = synth_paths["images"]
+        else:
+            console.print(f"[bold red]Error: No images found in {images_dir}[/bold red]")
+            raise typer.Exit(code=1)
+
+    profile, _ = resolve_profile(override=gpu_tier)
+    console.print(
+        f"[bold]Reconstructing SfM with max image size {profile.colmap_max_image_size}...[/bold]"
+    )
+    sparse_dir, mesh_path = reconstruct_pipeline(
+        images_dir=target_images_dir,
+        workspace=workspace,
+        max_image_size=profile.colmap_max_image_size,
+        run_dense_step=dense,
+        matcher=matcher,
+        allow_sparse_mesh=allow_sparse_mesh,
+    )
+    console.print("[green]Reconstruction completed successfully:[/green]")
+    console.print(f"  Sparse Model: [bold]{sparse_dir}[/bold]")
+    console.print(f"  Mesh:         [bold]{mesh_path}[/bold]")
+
+
+@app.command("georef")
+def georef(
+    sparse_dir: Annotated[
+        Path,
+        typer.Option(
+            "--sparse-dir",
+            "-s",
+            help="Directory of COLMAP sparse model.",
+        ),
+    ],
+    images_dir: Annotated[
+        Path,
+        typer.Option(
+            "--images-dir",
+            "-i",
+            help="Directory of images containing EXIF GPS metadata.",
+        ),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            help="Output directory for georeferenced sparse model.",
+        ),
+    ],
+    georef_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--georef-json",
+            help="Optional destination path for georef.json summary file.",
+        ),
+    ] = None,
+) -> None:
+    """Align COLMAP sparse model to UTM coordinates using camera centers and EXIF GPS."""
+    out_json = georef_json if georef_json is not None else (output_dir / "georef.json")
+    console.print(f"[bold]Aligning sparse model at {sparse_dir} to UTM...[/bold]")
+    aligned_count = align_reconstruction_to_utm(
+        sparse_dir=sparse_dir,
+        images_dir=images_dir,
+        out_sparse_dir=output_dir,
+        georef_json=out_json,
+    )
+    console.print(f"[green]Successfully aligned {aligned_count} camera views to UTM.[/green]")
+    console.print(f"  Aligned Model: [bold]{output_dir}[/bold]")
+    console.print(f"  Georef JSON:   [bold]{out_json}[/bold]")
+
+
+@app.command("ortho")
+def ortho(
+    workspace: Annotated[
+        Path,
+        typer.Option(
+            "--workspace",
+            "-w",
+            help="Photogrammetry workspace containing mesh and sparse model.",
+        ),
+    ] = Path("workspace"),
+    output: Annotated[
+        Path,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Output path for ortho COG GeoTIFF.",
+        ),
+    ] = Path("data/ortho/orthophoto.tif"),
+    resolution: Annotated[
+        float,
+        typer.Option(
+            "--resolution",
+            "-r",
+            help="Ground sampling distance resolution in metres per pixel.",
+        ),
+    ] = 0.05,
+    mesh: Annotated[
+        Path | None,
+        typer.Option(
+            "--mesh",
+            help="Custom path to mesh.ply (defaults to workspace / mesh.ply).",
+        ),
+    ] = None,
+    sparse_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--sparse-dir",
+            help="Custom path to sparse COLMAP model (defaults to workspace / sparse).",
+        ),
+    ] = None,
+    images_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--images-dir",
+            help="Custom path to survey images (defaults to workspace / images).",
+        ),
+    ] = None,
+) -> None:
+    """Generate a digital surface model (DSM) and true orthophoto (COG GeoTIFF)."""
+    console.print(f"[bold]Generating orthophoto with {resolution} m/px GSD...[/bold]")
+    ortho_path, dsm_path = generate_orthomosaic(
+        workspace=workspace,
+        output_tif=output,
+        resolution=resolution,
+        mesh_path=mesh,
+        sparse_dir=sparse_dir,
+        images_dir=images_dir,
+    )
+    console.print("[green]Orthophoto generated successfully:[/green]")
+    console.print(f"  Orthophoto (COG): [bold]{ortho_path}[/bold]")
+    console.print(f"  DSM:              [bold]{dsm_path}[/bold]")
+
+
+@app.command("annotate")
+def annotate(
+    images_dir: Annotated[
+        Path,
+        typer.Option(
+            "--images-dir",
+            "-i",
+            help="Directory of aerial survey images.",
+        ),
+    ],
+    mesh: Annotated[
+        Path,
+        typer.Option(
+            "--mesh",
+            "-m",
+            help="Path to 3D surface mesh (mesh.ply).",
+        ),
+    ],
+    colmap_dir: Annotated[
+        Path,
+        typer.Option(
+            "--colmap-dir",
+            "-c",
+            help="Path to COLMAP sparse model directory.",
+        ),
+    ],
+    annotations_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--annotations-dir",
+            "-a",
+            help="Directory for Labelme JSON sidecars (defaults to images_dir).",
+        ),
+    ] = None,
+    headless: Annotated[
+        bool,
+        typer.Option(
+            "--headless/--gui",
+            help="Run headless batch propagation or launch interactive Labelme GUI.",
+        ),
+    ] = False,
+) -> None:
+    """Launch Labelme GUI with real-time 3D raycast polygon propagation."""
+    if not is_gui_available() and not headless:
+        console.print(
+            "[yellow]Display server not available. Falling back to headless propagation mode.[/yellow]"
+        )
+        headless = True
+
+    console.print(f"[bold]Loading mesh scene from {mesh}...[/bold]")
+    scene = MeshScene(mesh)
+    rec = load_reconstruction(colmap_dir)
+    engine = RaycastingEngine(scene=scene, views=rec.views)
+
+    exit_code = launch_app(
+        engine=engine,
+        images_dir=images_dir,
+        annotations_dir=annotations_dir,
+        headless=headless,
+    )
+    if exit_code != 0:
+        raise typer.Exit(code=exit_code)
+    console.print("[green]Annotation session finished successfully.[/green]")
+
+
+@app.command("propagate")
+def propagate(
+    images_dir: Annotated[
+        Path,
+        typer.Option(
+            "--images-dir",
+            "-i",
+            help="Directory of aerial survey images.",
+        ),
+    ],
+    mesh: Annotated[
+        Path,
+        typer.Option(
+            "--mesh",
+            "-m",
+            help="Path to 3D surface mesh (mesh.ply).",
+        ),
+    ],
+    colmap_dir: Annotated[
+        Path,
+        typer.Option(
+            "--colmap-dir",
+            "-c",
+            help="Path to COLMAP sparse model directory.",
+        ),
+    ],
+    annotations_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--annotations-dir",
+            "-a",
+            help="Directory for Labelme JSON sidecars (defaults to images_dir).",
+        ),
+    ] = None,
+    densify_step: Annotated[
+        float,
+        typer.Option(
+            "--densify-step",
+            help="Maximum polygon edge sampling spacing in pixels across 3D relief.",
+        ),
+    ] = 10.0,
+    simplify_tol: Annotated[
+        float,
+        typer.Option(
+            "--simplify-tol",
+            help="Douglas-Peucker simplification tolerance in pixels.",
+        ),
+    ] = 1.0,
+    min_visible_ratio: Annotated[
+        float,
+        typer.Option(
+            "--min-visible-ratio",
+            help="Minimum unoccluded visible area ratio required to retain a propagated shape.",
+        ),
+    ] = 0.30,
+) -> None:
+    """Propagate 2D polygon annotations across camera views using 3D raycasting."""
+    console.print(f"[bold]Propagating polygon annotations across views in {images_dir}...[/bold]")
+    scene = MeshScene(mesh)
+    rec = load_reconstruction(colmap_dir)
+    config = PropagationConfig(
+        densify_step_px=densify_step,
+        simplify_tol_px=simplify_tol,
+        min_visible_ratio=min_visible_ratio,
+    )
+    engine = RaycastingEngine(scene=scene, views=rec.views, config=config)
+    summary = propagate_dataset(
+        engine=engine,
+        images_dir=images_dir,
+        annotations_dir=annotations_dir,
+    )
+
+    table = Table(title="Polygon Propagation Summary")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Count", style="green", justify="right")
+    table.add_row("Source Polygons", str(summary["source_polygons"]))
+    table.add_row("Propagated Shapes", str(summary["propagated_shapes"]))
+    table.add_row("Updated Sidecars", str(summary["updated_sidecars"]))
+    console.print(table)
+
+
+@app.command("slice")
+def slice_cmd(
+    images_dir: Annotated[
+        Path,
+        typer.Option(
+            "--images-dir",
+            "-i",
+            help="Directory containing full-resolution images or orthophotos.",
+        ),
+    ],
+    annotations_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--annotations-dir",
+            "-a",
+            help="Directory of Labelme sidecars (defaults to images_dir).",
+        ),
+    ] = None,
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            help="Destination directory for multi-scale tile pyramids.",
+        ),
+    ] = Path("data/slices"),
+    slice_sizes: Annotated[
+        list[int] | None,
+        typer.Option(
+            "--slice-sizes",
+            "-s",
+            help="Tile sizes in pixels (e.g. 512, 1024).",
+        ),
+    ] = None,
+    overlap: Annotated[
+        float,
+        typer.Option(
+            "--overlap",
+            help="Fractional tile overlap ratio (0.0 - 0.5).",
+        ),
+    ] = 0.2,
+    jpeg_quality: Annotated[
+        int | None,
+        typer.Option(
+            "--jpeg-quality",
+            help="Optional JPEG quality (1-100) for tiles; defaults to lossless PNG.",
+        ),
+    ] = None,
+) -> None:
+    """Slice images and orthophotos into multi-scale tiles with polygon clipping."""
+    sizes = slice_sizes if slice_sizes is not None else [512, 1024]
+    images = list_images(images_dir)
+    if not images:
+        console.print(f"[bold red]Error: No images found in {images_dir}[/bold red]")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[bold]Slicing {len(images)} images into resolutions {sizes} (overlap {overlap})...[/bold]"
+    )
+    config = SliceConfig(
+        sizes=sizes,
+        overlap=overlap,
+        jpeg_quality=jpeg_quality,
+    )
+    stats = slice_dataset(
+        images=images,
+        annotations_dir=annotations_dir or images_dir,
+        output_dir=output_dir,
+        config=config,
+    )
+
+    table = Table(title="Multi-Scale Slicing Summary")
+    table.add_column("Tile Size (px)", style="cyan", justify="right")
+    table.add_column("Tiles Created", style="green", justify="right")
+    table.add_column("Polygons Clipped", style="magenta", justify="right")
+
+    for size in sizes:
+        table.add_row(
+            str(size),
+            str(stats.tiles.get(size, 0)),
+            str(stats.polygons.get(size, 0)),
+        )
+
+    console.print(table)
+    console.print(f"  Total Images Processed: [bold]{stats.images}[/bold]")
+    console.print(f"  Dropped Sub-threshold Parts: [bold]{stats.dropped_parts}[/bold]")
+    console.print(f"  Output Directory: [bold]{output_dir}[/bold]")
+
+
+@app.command("train-ssl")
+def train_ssl_cmd(
+    data_dir: Annotated[
+        Path,
+        typer.Option(
+            "--data-dir",
+            "-d",
+            help="Directory containing sliced drone tiles.",
+        ),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            help="Directory to save model checkpoints and embeddings.",
+        ),
+    ] = Path("checkpoints/ssl"),
+    method: Annotated[
+        str | None,
+        typer.Option(
+            "--method",
+            "-m",
+            help="SSL method ('dino', 'simclr', 'dinov2', 'distill', 'embed'). Auto-selected from GPU tier if omitted.",
+        ),
+    ] = None,
+    backbone: Annotated[
+        str,
+        typer.Option(
+            "--backbone",
+            "-b",
+            help="Backbone architecture name.",
+        ),
+    ] = "dinov3",
+    gpu_tier: Annotated[
+        GpuTier | None,
+        typer.Option(
+            "--gpu-tier",
+            help="Override GPU tier profile.",
+        ),
+    ] = None,
+    epochs: Annotated[
+        int,
+        typer.Option(
+            "--epochs",
+            "-e",
+            help="Number of training epochs.",
+        ),
+    ] = 10,
+    batch_size: Annotated[
+        int | None,
+        typer.Option(
+            "--batch-size",
+            help="Batch size (overrides tier profile default).",
+        ),
+    ] = None,
+    lr: Annotated[
+        float,
+        typer.Option(
+            "--lr",
+            help="Learning rate for AdamW optimizer.",
+        ),
+    ] = 1e-4,
+    image_size: Annotated[
+        int | None,
+        typer.Option(
+            "--image-size",
+            help="Input image resolution in pixels.",
+        ),
+    ] = None,
+    max_samples: Annotated[
+        int | None,
+        typer.Option(
+            "--max-samples",
+            help="Limit number of tiles used for training or embedding extraction.",
+        ),
+    ] = None,
+) -> None:
+    """Train self-supervised representation or distil DINOv3 into lightweight student."""
+    valid_methods = {"dino", "simclr", "dinov2", "distill", "embed"}
+    if method is not None and method not in valid_methods:
+        console.print(
+            f"[bold red]Error: Invalid SSL method '{method}'. Valid options: {valid_methods}[/bold red]"
+        )
+        raise typer.Exit(code=1)
+
+    ssl_method = cast(SslMethod | None, method)
+    config = SslConfig(
+        data_dir=data_dir,
+        output_dir=output_dir,
+        method=ssl_method,
+        backbone=backbone,
+        gpu_tier=gpu_tier,
+        epochs=epochs,
+        batch_size=batch_size,
+        lr=lr,
+        image_size=image_size,
+        max_samples=max_samples,
+    )
+    console.print(f"[bold]Starting SSL training on {data_dir}...[/bold]")
+    summary = train_ssl(config)
+
+    table = Table(title="SSL Training / Feature Extraction Summary")
+    table.add_column("Property", style="cyan")
+    table.add_column("Value", style="green")
+    table.add_row("GPU Tier", summary.tier.value)
+    table.add_row("Training Mode", summary.mode)
+    table.add_row("Backbone", summary.backbone)
+    table.add_row("Epochs Completed", str(summary.epochs))
+    table.add_row("Tile Count", str(summary.num_images))
+    table.add_row("Final Loss", f"{summary.final_loss:.4f}")
+    table.add_row("Backbone Checkpoint", str(summary.backbone_path))
+    table.add_row("Embeddings", str(summary.embeddings_path))
+    console.print(table)
+
+
+@app.command("embed")
+def embed_cmd(
+    data_dir: Annotated[
+        Path,
+        typer.Option(
+            "--data-dir",
+            "-d",
+            help="Directory containing sliced drone tiles.",
+        ),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            help="Directory to save precomputed embeddings.pt.",
+        ),
+    ] = Path("checkpoints/ssl"),
+    backbone: Annotated[
+        str,
+        typer.Option(
+            "--backbone",
+            "-b",
+            help="Backbone architecture name.",
+        ),
+    ] = "dinov3",
+    gpu_tier: Annotated[
+        GpuTier | None,
+        typer.Option(
+            "--gpu-tier",
+            help="Override GPU tier profile.",
+        ),
+    ] = None,
+    batch_size: Annotated[
+        int | None,
+        typer.Option(
+            "--batch-size",
+            help="Batch size for feature extraction.",
+        ),
+    ] = None,
+    image_size: Annotated[
+        int | None,
+        typer.Option(
+            "--image-size",
+            help="Input image resolution.",
+        ),
+    ] = None,
+    max_samples: Annotated[
+        int | None,
+        typer.Option(
+            "--max-samples",
+            help="Limit number of tiles to embed.",
+        ),
+    ] = None,
+) -> None:
+    """Extract L2-normalized feature embeddings from tiles and save embeddings.pt."""
+    config = SslConfig(
+        data_dir=data_dir,
+        output_dir=output_dir,
+        method="embed",
+        backbone=backbone,
+        gpu_tier=gpu_tier,
+        epochs=1,
+        batch_size=batch_size,
+        image_size=image_size,
+        max_samples=max_samples,
+    )
+    console.print(f"[bold]Extracting embeddings from {data_dir}...[/bold]")
+    summary = train_ssl(config)
+    console.print(f"[green]Successfully saved embeddings to[/green] {summary.embeddings_path}")
+
+
+@app.command("similar")
+def similar(
+    embeddings: Annotated[
+        Path,
+        typer.Option(
+            "--embeddings",
+            "-e",
+            help="Path to precomputed embeddings.pt file.",
+        ),
+    ],
+    query: Annotated[
+        Path,
+        typer.Option(
+            "--query",
+            "-q",
+            help="Path to query tile image.",
+        ),
+    ],
+    top_k: Annotated[
+        int,
+        typer.Option(
+            "--top-k",
+            "-k",
+            help="Number of nearest neighbor tiles to return.",
+        ),
+    ] = 5,
+) -> None:
+    """Find the most similar tiles to a query image using precomputed embeddings."""
+    if not embeddings.exists():
+        console.print(f"[bold red]Error: Embeddings file not found at {embeddings}[/bold red]")
+        raise typer.Exit(code=1)
+    if not query.exists():
+        console.print(f"[bold red]Error: Query image not found at {query}[/bold red]")
+        raise typer.Exit(code=1)
+
+    console.print(f"[bold]Querying top-{top_k} nearest tiles for[/bold] {query.name}...")
+    results = query_similar(embeddings_path=embeddings, query_image=query, top_k=top_k)
+
+    if not results:
+        console.print("[yellow]No matching tiles found.[/yellow]")
+        return
+
+    table = Table(title=f"Top-{len(results)} Similar Tiles for {query.name}")
+    table.add_column("Rank", style="cyan", justify="right")
+    table.add_column("Tile Image Path", style="green")
+    table.add_column("Cosine Similarity", style="magenta", justify="right")
+
+    for rank, (tile_path, score) in enumerate(results, start=1):
+        table.add_row(str(rank), tile_path, f"{score:.4f}")
+
+    console.print(table)
+
+
+if __name__ == "__main__":
+    app()
