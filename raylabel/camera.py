@@ -47,6 +47,86 @@ def _corner_radius(intr: Intrinsics) -> float:
 
 
 @dataclass(slots=True)
+class Pose:
+    """Rigid 3D transformation between world and camera coordinate systems.
+
+    Follows COLMAP convention: ``p_cam = R @ p_world + t`` ("cam_from_world").
+    The camera center in world coordinates is ``C = -R.T @ t``.
+    """
+
+    R: Mat3
+    t: Vec3
+
+    @property
+    def center(self) -> Vec3:
+        """Camera optical center in world coordinates: C = -R.T @ t."""
+        return np.ascontiguousarray(-(self.R.T @ self.t))
+
+    def cam_from_world(self, pts_world: Points3D) -> Points3D:
+        """Transform world coordinates to camera coordinates: p_cam = R @ p_world + t."""
+        pts = as_points3d(pts_world)
+        return np.ascontiguousarray(pts @ self.R.T + self.t)
+
+    def world_from_cam(self, pts_cam: Points3D) -> Points3D:
+        """Transform camera coordinates to world coordinates: p_world = R.T @ (p_cam - t)."""
+        pts = as_points3d(pts_cam)
+        return np.ascontiguousarray((pts - self.t) @ self.R)
+
+
+@dataclass(slots=True)
+class CameraSpec:
+    """Camera specification pairing rigid 3D pose with lens intrinsics model."""
+
+    pose: Pose
+    intrinsics: Intrinsics
+    domain_scale: float = 1.25
+    _max_radius: float = field(default=-1.0, init=False, repr=False)
+
+    @property
+    def width(self) -> int:
+        return self.intrinsics.width
+
+    @property
+    def height(self) -> int:
+        return self.intrinsics.height
+
+    @property
+    def center(self) -> Vec3:
+        return self.pose.center
+
+    @property
+    def max_radius(self) -> float:
+        if self._max_radius < 0:
+            self._max_radius = _corner_radius(self.intrinsics) * self.domain_scale
+        return self._max_radius
+
+    def pixel_rays_world(self, uv: Points2D) -> tuple[Points3D, Points3D]:
+        """Compute world-space ray origins and unit directions through pixels uv."""
+        pts = as_points2d(uv)
+        xy = self.intrinsics.cam_from_img(pts)
+        d_cam = np.column_stack([xy, np.ones(len(xy), dtype=np.float64)])
+        d_cam /= np.linalg.norm(d_cam, axis=1, keepdims=True)
+        d_world = d_cam @ self.pose.R
+        origins = np.broadcast_to(self.center, d_world.shape).copy()
+        return origins, np.ascontiguousarray(d_world)
+
+    def project_world(self, pts_world: Points3D) -> tuple[Points2D, BoolMask]:
+        """Project world points to pixel coordinates."""
+        cam = self.pose.cam_from_world(pts_world)
+        z = cam[:, 2]
+        valid = z > 1e-9
+        xy = np.full((len(cam), 2), np.nan, dtype=np.float64)
+        xy[valid] = cam[valid, :2] / z[valid, None]
+        r = np.linalg.norm(np.nan_to_num(xy, nan=np.inf), axis=1)
+        valid &= r <= self.max_radius
+        uv = np.full((len(cam), 2), np.nan, dtype=np.float64)
+        if bool(valid.any()):
+            uv[valid] = self.intrinsics.img_from_cam(xy[valid])
+        valid &= np.isfinite(uv).all(axis=1)
+        return uv, valid
+
+
+@dataclass(slots=True)
 class View:
     """A registered image: name, pose and lens model."""
 
@@ -132,6 +212,27 @@ class View:
             & (u <= self.width + margin)
             & (v <= self.height + margin)
         )
+
+    @property
+    def pose(self) -> Pose:
+        """Rigid 3D pose of this camera view."""
+        return Pose(R=self.R, t=self.t)
+
+    def pixel_rays_world(self, uv: Points2D) -> tuple[Points3D, Points3D]:
+        """Alias of pixel_rays."""
+        return self.pixel_rays(uv)
+
+    def project_world(self, points: Points3D) -> tuple[Points2D, BoolMask]:
+        """Alias of project."""
+        return self.project(points)
+
+    def cam_from_world(self, points: Points3D) -> Points3D:
+        """Alias of to_camera: p_cam = R @ p_world + t."""
+        return self.to_camera(points)
+
+    def world_from_cam(self, points: Points3D) -> Points3D:
+        """Inverse transformation: p_world = R.T @ (p_cam - t)."""
+        return self.pose.world_from_cam(points)
 
 
 @dataclass(frozen=True, slots=True)

@@ -13,12 +13,15 @@ from raylabel._typed.raster import read_geotransform
 from raylabel._typed.shapes import clip_ring, ring_area, simplify_ring, union_area
 from raylabel.annotation.sidecar import (
     PolygonShape,
+    ShapeType,
     Sidecar,
+    TaskType,
     group_id_for_link,
     load_or_create_sidecar,
     load_sidecar,
     merge_propagated,
     new_link_id,
+    ring_to_bbox_points,
     sidecar_path,
     write_sidecar,
 )
@@ -52,6 +55,7 @@ class PropagationConfig:
     min_visible_ratio: float = 0.30
     occlusion_eps_scale: float = 1e-3
     occlusion_eps: float | None = None
+    task_type: TaskType = "segmentation"
 
     def resolve_occlusion_eps(self, scene_diagonal: float) -> float:
         """Return explicit occlusion margin or scale relative to scene bounding diagonal."""
@@ -266,15 +270,22 @@ class RaycastingEngine:
                     continue
                 new_flags = dict(polygon.flags)
                 new_flags["propagated"] = True
+                if self.config.task_type == "bbox":
+                    pts_out = ring_to_bbox_points(simplified)
+                    st_out: ShapeType = "rectangle"
+                else:
+                    pts_out = simplified
+                    st_out = "polygon"
                 target_polys.append(
                     PolygonShape(
                         label=polygon.label,
-                        points=simplified,
+                        points=pts_out,
                         group_id=gid,
                         description=polygon.description,
                         flags=new_flags,
                         link_id=link_id,
                         source_image=source_image,
+                        shape_type=st_out,
                     )
                 )
 
@@ -292,7 +303,7 @@ class RaycastingEngine:
         if source_name not in self.views:
             raise KeyError(f"Source view {source_name!r} not found in engine views.")
 
-        densified = densify_ring(polygon.points, self.config.densify_step_px)
+        densified = densify_ring(polygon.ring_points(), self.config.densify_step_px)
         source_view = self.views[source_name]
 
         points_3d, hit = self.raycast_pixels(source_view, densified)
@@ -331,7 +342,7 @@ class RaycastingEngine:
 
         x0, res_x, rot_x, y0, rot_y, res_y = read_geotransform(ortho_tif)
 
-        densified = densify_ring(polygon.points, self.config.densify_step_px)
+        densified = densify_ring(polygon.ring_points(), self.config.densify_step_px)
         if len(densified) < 3:
             return {}
 
@@ -401,6 +412,7 @@ def propagate_dataset(
     images_dir: Path,
     annotations_dir: Path | None = None,
     ortho_path: Path | None = None,
+    task_type: TaskType | None = None,
 ) -> dict[str, int]:
     """Propagate manual polygon annotations across all views in a dataset.
 
@@ -413,6 +425,8 @@ def propagate_dataset(
     Returns:
         Summary counts `{"source_polygons": ..., "propagated_shapes": ..., "updated_sidecars": ...}`.
     """
+    if task_type is not None:
+        engine.config.task_type = task_type
     search_dir = annotations_dir if annotations_dir is not None else images_dir
     json_paths = sorted(search_dir.glob("*.json"))
 

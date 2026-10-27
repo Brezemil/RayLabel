@@ -27,6 +27,9 @@ def utm_epsg_from_latlon(lat: float, lon: float) -> int:
     return 32600 + zone if lat >= 0.0 else 32700 + zone
 
 
+wgs84_to_utm_epsg = utm_epsg_from_latlon
+
+
 def extract_image_gps_utm(images_dir: Path) -> tuple[dict[str, Vec3], int]:
     """Read EXIF GPS tags from all images in images_dir and project to UTM.
 

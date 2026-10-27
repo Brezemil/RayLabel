@@ -202,22 +202,68 @@ pixi install
 ```
 
 ### 3. API Keys & Hugging Face Tokens (`HF_TOKEN`)
-RayLabel integrates Meta's state-of-the-art DINOv3 vision foundation models (`facebook/dinov3-vits16-pretrain-lvd1689m` and `facebook/dinov3-vitb16-pretrain-lvd1689m`).
-- These weights are gated on Hugging Face. Request access in one click at:
-  [Hugging Face Meta DINOv3 ViT-S/16](https://huggingface.co/facebook/dinov3-vits16-pretrain-lvd1689m)
-- Export your Hugging Face User Access Token:
-  ```bash
-  export HF_TOKEN="hf_your_token_here"
-  # On Windows PowerShell:
-  $env:HF_TOKEN="hf_your_token_here"
-  ```
-  Or place `HF_TOKEN=hf_...` inside a `.env` file in the workspace root.
+RayLabel natively integrates Meta's state-of-the-art DINOv3 vision foundation models:
+- `facebook/dinov3-vitl16-pretrain-sat493m`: Official Meta DINOv3 satellite & remote-sensing foundation model (300M parameters, pre-trained on 493M satellite imagery tiles).
+- `facebook/dinov3-vitl16-pretrain-lvd1689m`: Large vision model (pre-trained on 1.689B curated frames).
+- `facebook/dinov3-convnext-tiny-pretrain-lvd1689m`: Ultra-fast lightweight convolutional backbone.
+- `facebook/dinov3-vits16-pretrain-lvd1689m`: Compact ViT-S/16 backbone for distillation and lower-VRAM tiers.
+
+These models are hosted on Hugging Face. Request one-click access at:
+[Meta DINOv3 on Hugging Face](https://huggingface.co/facebook/dinov3-vits16-pretrain-lvd1689m)
+
+Export your Hugging Face User Access Token:
+```bash
+export HF_TOKEN="hf_your_token_here"
+# On Windows PowerShell:
+$env:HF_TOKEN="hf_your_token_here"
+```
+Or place `HF_TOKEN=hf_...` inside a `.env` file in the repository root.
+
+#### Pre-Downloading Official DINOv3 Weights (`download-weights`)
+You can download all official checkpoints ahead of time with a single command:
+```bash
+# Download all 4 official DINOv3 checkpoints (satellite, large, convnext-tiny, vits16)
+pixi run raylabel download-weights
+
+# Or download specific model variants or aliases
+pixi run raylabel download-weights -v sat493m -v convnext-tiny
+```
 - **Offline Fallback Guarantee:** If `HF_TOKEN` is omitted or network connectivity is disabled, RayLabel **automatically falls back** to a local Vision Transformer / ResNet / MobileNet backbone with zero errors. The entire pipeline remains 100% operational offline without any API keys.
 
 ### 4. Optional YOLO Feature Environment
 Due to AGPL-3.0 licensing constraints, `ultralytics` YOLO models are isolated in an optional Pixi feature:
 ```bash
+# Install optional YOLO feature environment
 pixi install -e yolo
+
+# Run training or inference with the YOLO backend
+pixi run -e yolo raylabel train-ssl --backbone yolo-n --method distill --data-dir data/slices/512
+```
+
+### 5. Annotation & Model Task Types: Polygons vs. Bounding Boxes (`--task-type`)
+RayLabel supports two first-class geometry representations across the entire annotation, photogrammetry, slicing, active-learning, and training pipeline:
+- **Polygon Segmentation (`--task-type segmentation`, default):** Full pixel-accurate 2D polygon contours (`shape_type: "polygon"`). Ideal for complex rooflines, building footprints, and cadastral mapping.
+- **Bounding Boxes (`--task-type bbox`, `-t bbox`):** 2-point axis-aligned bounding boxes (`shape_type: "rectangle"`, `[[xmin, ymin], [xmax, ymax]]`). Ideal for rapid object detection workflows (vehicles, containers, solar panels).
+
+The `--task-type` option is supported across all downstream tools:
+```bash
+# 1. Propagate 2D annotations into bounding boxes across views via 3D raycasting
+pixi run raylabel propagate --task-type bbox --images-dir data/survey/images --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0
+
+# 2. Interactive or Headless Annotation with bounding boxes
+pixi run raylabel annotate --task-type bbox --images-dir data/survey/images --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0
+
+# 3. Offline Multi-Scale Slicing clipping to bounding boxes
+pixi run raylabel slice --task-type bbox --images-dir data/survey/images --annotations-dir data/survey/annotations --output-dir data/slices
+
+# 4. Supervised Model Training on bounding box tiles
+pixi run raylabel train-model --task-type bbox --slices-dir data/slices/512 --output-dir checkpoints/model_bbox
+
+# 5. Pre-Labeling Unlabeled Raw UAV Frames with Bounding Box Predictions
+pixi run raylabel prelabel --task-type bbox --images-dir data/survey/images --model checkpoints/model_bbox/model.pt --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0
+
+# 6. Auditing & Auto-Correcting Bounding Box Labels
+pixi run raylabel audit-labels --task-type bbox --images-dir data/survey/images --model checkpoints/model_bbox/model.pt --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0 --auto-correct
 ```
 
 ---
@@ -304,6 +350,7 @@ Both `raylabel <command>` and `python -m raylabel <command>` are supported.
 | `raylabel annotate` | Launch interactive Labelme GUI with real-time 3D raycast propagation. |
 | `raylabel propagate` | Headless batch 3D raycast propagation across camera views (supports `--ortho`). |
 | `raylabel slice` | Multi-scale SAHI grid tiling on raw UAV frames with Shapely polygon clipping. |
+| `raylabel download-weights` | Download official Meta DINOv3 model checkpoints from Hugging Face into local directory. |
 | `raylabel train-ssl` | Self-supervised learning and DINOv3 knowledge distillation across GPU tiers. |
 | `raylabel train-model` | Supervised segmentation model training on sliced raw UAV tile pyramids. |
 | `raylabel prelabel` | Pre-label unlabeled raw UAV images with sliding-window inference & 3D consensus. |

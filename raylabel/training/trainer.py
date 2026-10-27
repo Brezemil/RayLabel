@@ -23,6 +23,7 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
 from raylabel._typed.ssl_backends import (
+    DINOV3_MODELS,
     AmpScaler,
     BackboneBundle,
     autocast_context,
@@ -35,19 +36,39 @@ from raylabel._typed.ssl_backends import (
     compute_koleo_loss,
     compute_simclr_loss,
     copy_weights,
+    download_dinov3_weights,
     forward_distill_student,
     forward_distill_teacher,
     forward_features,
     forward_head,
     forward_projector,
+    is_dinov3_variant,
     load_dinov3_backbone,
     load_student_backbone,
+    read_hf_token,
+    resolve_dinov3_variant,
     update_ema_weights,
 )
 from raylabel.slicing import is_derived_geo_raster
 from raylabel.tiers import GpuTier, resolve_profile
 
 logger = logging.getLogger(__name__)
+
+__all__ = [
+    "DINOV3_MODELS",
+    "IMAGE_EXTENSIONS",
+    "SslConfig",
+    "SslMethod",
+    "TileDataset",
+    "TrainSummary",
+    "download_dinov3_weights",
+    "extract_embeddings",
+    "find_tile_images",
+    "query_similar",
+    "read_hf_token",
+    "resolve_dinov3_variant",
+    "train_ssl",
+]
 
 SslMethod = Literal["dino", "simclr", "dinov2", "distill", "embed"]
 IMAGE_EXTENSIONS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".tif", ".tiff")
@@ -240,9 +261,9 @@ def query_similar(
 
         ckpt: dict[str, Any] = torch.load(backbone_path, map_location="cpu", weights_only=False)
         backbone_name: str = ckpt.get("name", "dinov3-vits16")
-        if "dino" in backbone_name or "vit" in backbone_name:
-            size: Literal["vits16", "vitb16"] = "vitb16" if "vitb" in backbone_name else "vits16"
-            backbone = load_dinov3_backbone(size=size, frozen_blocks=12)
+        if is_dinov3_variant(backbone_name):
+            canonical = resolve_dinov3_variant(backbone_name)
+            backbone = load_dinov3_backbone(size=canonical, frozen_blocks=12)
         else:
             backbone = load_student_backbone(backbone_name)
 
@@ -323,8 +344,11 @@ def train_ssl(config: SslConfig) -> TrainSummary:
 
     # 1. Embed Mode (CPU default)
     if method == "embed":
-        if config.backbone.startswith("dino"):
-            backbone = load_dinov3_backbone(size=profile.dino_size, frozen_blocks=12)
+        if is_dinov3_variant(config.backbone):
+            variant = resolve_dinov3_variant(config.backbone)
+            if config.backbone.strip().lower() == "dinov3":
+                variant = profile.dino_size
+            backbone = load_dinov3_backbone(size=variant, frozen_blocks=12)
         else:
             backbone = load_student_backbone(config.backbone)
 
@@ -360,13 +384,21 @@ def train_ssl(config: SslConfig) -> TrainSummary:
 
     # 2. Distill Mode (<2 GB default)
     if method == "distill":
-        teacher = load_dinov3_backbone(size="vits16", frozen_blocks=12)
+        if is_dinov3_variant(config.backbone):
+            teacher_variant = resolve_dinov3_variant(config.backbone)
+            if config.backbone.strip().lower() == "dinov3":
+                teacher_variant = profile.dino_size
+            teacher = load_dinov3_backbone(size=teacher_variant, frozen_blocks=12)
+            student_name = "yolo-n"
+        else:
+            teacher = load_dinov3_backbone(size=profile.dino_size, frozen_blocks=12)
+            student_name = config.backbone
+
         teacher.module.to(device)
         teacher.module.eval()
         for param in teacher.module.parameters():
             param.requires_grad = False
 
-        student_name = config.backbone if config.backbone != "dinov3" else "yolo-n"
         student = load_student_backbone(student_name)
         student.module.to(device)
         student.module.train()
@@ -453,9 +485,12 @@ def train_ssl(config: SslConfig) -> TrainSummary:
 
     # 3. SimCLR Mode
     if method == "simclr":
-        if config.backbone.startswith("dino"):
+        if is_dinov3_variant(config.backbone):
+            variant = resolve_dinov3_variant(config.backbone)
+            if config.backbone.strip().lower() == "dinov3":
+                variant = profile.dino_size
             backbone = load_dinov3_backbone(
-                size=profile.dino_size,
+                size=variant,
                 frozen_blocks=profile.frozen_blocks,
                 grad_checkpointing=profile.grad_checkpointing,
             )
@@ -543,13 +578,16 @@ def train_ssl(config: SslConfig) -> TrainSummary:
 
     # 4. DINO & DINOv2 Mode (>=4 GB default)
     if method in ("dino", "dinov2"):
-        if config.backbone.startswith("dino"):
+        if is_dinov3_variant(config.backbone):
+            variant = resolve_dinov3_variant(config.backbone)
+            if config.backbone.strip().lower() == "dinov3":
+                variant = profile.dino_size
             student_backbone = load_dinov3_backbone(
-                size=profile.dino_size,
+                size=variant,
                 frozen_blocks=profile.frozen_blocks,
                 grad_checkpointing=profile.grad_checkpointing,
             )
-            teacher_backbone = load_dinov3_backbone(size=profile.dino_size, frozen_blocks=12)
+            teacher_backbone = load_dinov3_backbone(size=variant, frozen_blocks=12)
         else:
             student_backbone = load_student_backbone(config.backbone)
             teacher_backbone = load_student_backbone(config.backbone)

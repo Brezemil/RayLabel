@@ -29,8 +29,9 @@ from rich.table import Table
 from raylabel._typed.colmap import load_reconstruction
 from raylabel._typed.labelme_gui import is_gui_available
 from raylabel._typed.o3d import MeshScene
-from raylabel.annotation.app import launch_app
+from raylabel.annotation.app import AnnotateConfig, launch_annotator
 from raylabel.annotation.raycaster import PropagationConfig, RaycastingEngine, propagate_dataset
+from raylabel.annotation.sidecar import TaskType
 from raylabel.photogrammetry.georef import align_reconstruction_to_utm
 from raylabel.photogrammetry.ortho import generate_orthomosaic
 from raylabel.photogrammetry.pipeline import reconstruct_pipeline
@@ -51,6 +52,12 @@ from raylabel.training import (
     query_similar,
     train_ssl,
     train_supervised_model,
+)
+from raylabel.training.trainer import (
+    DINOV3_MODELS,
+    download_dinov3_weights,
+    read_hf_token,
+    resolve_dinov3_variant,
 )
 
 app = typer.Typer(
@@ -406,6 +413,14 @@ def annotate(
             help="Run headless batch propagation or launch interactive Labelme GUI.",
         ),
     ] = False,
+    task_type: Annotated[
+        TaskType,
+        typer.Option(
+            "--task-type",
+            "-t",
+            help="Annotation & model task type: 'segmentation' (polygons) or 'bbox' (bounding boxes).",
+        ),
+    ] = "segmentation",
 ) -> None:
     """Launch Labelme GUI with real-time 3D raycast polygon propagation."""
     if not is_gui_available() and not headless:
@@ -415,16 +430,15 @@ def annotate(
         headless = True
 
     console.print(f"[bold]Loading mesh scene from {mesh}...[/bold]")
-    scene = MeshScene(mesh)
-    rec = load_reconstruction(colmap_dir)
-    engine = RaycastingEngine(scene=scene, views=rec.views)
-
-    exit_code = launch_app(
-        engine=engine,
+    config = AnnotateConfig(
         images_dir=images_dir,
+        mesh_path=mesh,
+        colmap_dir=colmap_dir,
         annotations_dir=annotations_dir,
         headless=headless,
+        task_type=task_type,
     )
+    exit_code = launch_annotator(config)
     if exit_code != 0:
         raise typer.Exit(code=exit_code)
     console.print("[green]Annotation session finished successfully.[/green]")
@@ -492,6 +506,14 @@ def propagate(
             help="Minimum unoccluded visible area ratio required to retain a propagated shape.",
         ),
     ] = 0.30,
+    task_type: Annotated[
+        TaskType,
+        typer.Option(
+            "--task-type",
+            "-t",
+            help="Annotation & model task type: 'segmentation' (polygons) or 'bbox' (bounding boxes).",
+        ),
+    ] = "segmentation",
 ) -> None:
     """Propagate 2D polygon annotations across camera views using 3D raycasting."""
     console.print(f"[bold]Propagating polygon annotations across views in {images_dir}...[/bold]")
@@ -501,6 +523,7 @@ def propagate(
         densify_step_px=densify_step,
         simplify_tol_px=simplify_tol,
         min_visible_ratio=min_visible_ratio,
+        task_type=task_type,
     )
     engine = RaycastingEngine(scene=scene, views=rec.views, config=config)
     summary = propagate_dataset(
@@ -567,6 +590,14 @@ def slice_cmd(
             help="Optional JPEG quality (1-100) for tiles; defaults to lossless PNG.",
         ),
     ] = None,
+    task_type: Annotated[
+        TaskType,
+        typer.Option(
+            "--task-type",
+            "-t",
+            help="Annotation & model task type: 'segmentation' (polygons) or 'bbox' (bounding boxes).",
+        ),
+    ] = "segmentation",
 ) -> None:
     """Slice raw UAV aerial survey images into multi-scale tiles with polygon clipping for model training."""
     sizes = slice_sizes if slice_sizes is not None else [512, 1024]
@@ -590,6 +621,7 @@ def slice_cmd(
         sizes=sizes,
         overlap=overlap,
         jpeg_quality=jpeg_quality,
+        task_type=task_type,
     )
     stats = slice_dataset(
         images=images,
@@ -647,7 +679,7 @@ def train_ssl_cmd(
         typer.Option(
             "--backbone",
             "-b",
-            help="Backbone architecture name.",
+            help="Backbone architecture name (vits16, convnext-tiny, vitb16, vitl16-lvd1689m, vitl16-sat493m (satellite), yolo-n, resnet18).",
         ),
     ] = "dinov3",
     gpu_tier: Annotated[
@@ -759,7 +791,7 @@ def embed_cmd(
         typer.Option(
             "--backbone",
             "-b",
-            help="Backbone architecture name.",
+            help="Backbone architecture name (vits16, convnext-tiny, vitb16, vitl16-lvd1689m, vitl16-sat493m (satellite), yolo-n, resnet18).",
         ),
     ] = "dinov3",
     gpu_tier: Annotated[
@@ -834,6 +866,14 @@ def similar(
             help="Number of nearest neighbor tiles to return.",
         ),
     ] = 5,
+    backbone: Annotated[
+        str | None,
+        typer.Option(
+            "--backbone",
+            "-b",
+            help="Backbone architecture name (vits16, convnext-tiny, vitb16, vitl16-lvd1689m, vitl16-sat493m (satellite), yolo-n, resnet18).",
+        ),
+    ] = None,
 ) -> None:
     """Find the most similar tiles to a query image using precomputed embeddings."""
     if not embeddings.exists():
@@ -922,6 +962,14 @@ def train_model(
             help="Tile training resolution in pixels.",
         ),
     ] = 224,
+    task_type: Annotated[
+        TaskType,
+        typer.Option(
+            "--task-type",
+            "-t",
+            help="Annotation & model task type: 'segmentation' (polygons) or 'bbox' (bounding boxes).",
+        ),
+    ] = "segmentation",
 ) -> None:
     """Train supervised segmentation model on sliced raw UAV tiles with polygon sidecars."""
     config = SupervisedConfig(
@@ -933,6 +981,7 @@ def train_model(
         batch_size=batch_size,
         lr=lr,
         image_size=image_size,
+        task_type=task_type,
     )
     console.print(f"[bold]Training supervised segmentation model on {slices_dir}...[/bold]")
     try:
@@ -1014,6 +1063,14 @@ def prelabel(
             help="Only generate predictions for images lacking manual polygon annotations.",
         ),
     ] = True,
+    task_type: Annotated[
+        TaskType,
+        typer.Option(
+            "--task-type",
+            "-t",
+            help="Annotation & model task type: 'segmentation' (polygons) or 'bbox' (bounding boxes).",
+        ),
+    ] = "segmentation",
 ) -> None:
     """Pre-label raw UAV images using model inference and optional 3D raycast consensus."""
     config = PrelabelConfig(
@@ -1025,6 +1082,7 @@ def prelabel(
         confidence_threshold=confidence_threshold,
         min_area_px=min_area_px,
         only_unlabeled=only_unlabeled,
+        task_type=task_type,
     )
     console.print(f"[bold]Pre-labeling raw UAV images in {images_dir} with {model}...[/bold]")
     try:
@@ -1118,6 +1176,14 @@ def audit_labels(
             help="Custom path to save audit_report.json (defaults to images_dir/audit_report.json).",
         ),
     ] = None,
+    task_type: Annotated[
+        TaskType,
+        typer.Option(
+            "--task-type",
+            "-t",
+            help="Annotation & model task type: 'segmentation' (polygons) or 'bbox' (bounding boxes).",
+        ),
+    ] = "segmentation",
 ) -> None:
     """Audit raw UAV images to flag and optionally correct False Positive and False Negative annotations."""
     config = AuditConfig(
@@ -1131,6 +1197,7 @@ def audit_labels(
         iou_threshold=iou_threshold,
         auto_correct=auto_correct,
         report_path=report_path,
+        task_type=task_type,
     )
     console.print(f"[bold]Auditing labels across raw UAV images in {images_dir}...[/bold]")
     try:
@@ -1147,6 +1214,52 @@ def audit_labels(
     table.add_row("False Negative (FN) Candidates", str(summary.fn_candidates))
     table.add_row("Auto-Corrected Shapes", str(summary.corrected_shapes))
     table.add_row("Audit Report Path", str(summary.report_path))
+    console.print(table)
+
+
+@app.command("download-weights")
+def cmd_download_weights(
+    variants: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--variant",
+            "-v",
+            help=(
+                "DINOv3 model variant(s) or alias(es) to download "
+                "(vits16, convnext-tiny, vitl16-lvd1689m, vitl16-sat493m, or 'all')."
+            ),
+        ),
+    ] = None,
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir", "-o", help="Root directory for downloaded DINOv3 checkpoints."
+        ),
+    ] = Path("checkpoints/dinov3"),
+    env_file: Annotated[
+        Path,
+        typer.Option("--env-file", help="Path to .env file containing HF_TOKEN."),
+    ] = Path(".env"),
+) -> None:
+    """Download official Meta DINOv3 weights (satellite, large, convnext-tiny, vits16) from Hugging Face."""
+    token = read_hf_token(env_file)
+    console.print(f"[bold]Downloading DINOv3 weights to {output_dir}...[/bold]")
+    try:
+        saved = download_dinov3_weights(variants=variants, output_root=output_dir, token=token)
+    except Exception as exc:
+        console.print(f"[bold red]Error downloading weights: {exc}[/bold red]")
+        raise typer.Exit(code=1) from None
+
+    table = Table(title="Downloaded DINOv3 Checkpoints")
+    table.add_column("Variant", style="cyan")
+    table.add_column("Hugging Face Repo", style="green")
+    table.add_column("Local Path", style="magenta")
+
+    for variant_name, local_p in saved.items():
+        canonical = resolve_dinov3_variant(variant_name)
+        repo = DINOV3_MODELS.get(canonical, "")
+        table.add_row(canonical, repo, str(local_p))
+
     console.print(table)
 
 

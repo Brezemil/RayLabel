@@ -7,6 +7,8 @@ import shutil
 from pathlib import Path
 
 import numpy as np
+import pytest
+import torch
 from typer.testing import CliRunner
 
 from raylabel.annotation.sidecar import PolygonShape, load_sidecar, write_sidecar
@@ -539,3 +541,238 @@ def test_cli_iterative_active_learning_workflow(tmp_path: Path) -> None:
     assert res_train2.exit_code == 0, res_train2.output
     model_pt2 = model_dir2 / "model.pt"
     assert model_pt2.is_file()
+
+
+def test_cli_bbox_task_type_pipeline(tmp_path: Path) -> None:
+    """End-to-end test of the --task-type bbox pipeline across propagate, slice, train, prelabel, and audit."""
+    workspace = tmp_path / "survey"
+
+    # 1. Fetch synthetic sample dataset (4 images, 160px)
+    res_sample = runner.invoke(
+        app,
+        [
+            "fetch-sample",
+            "--output-dir",
+            str(workspace),
+            "--num-images",
+            "4",
+            "--image-size",
+            "160",
+            "--synthetic",
+        ],
+    )
+    assert res_sample.exit_code == 0, res_sample.output
+    images_dir = workspace / "images"
+    mesh_path = workspace / "mesh.ply"
+    sparse_dir = workspace / "sparse" / "0"
+    ann_dir = workspace / "annotations"
+
+    # Convert seed shape on image 0 to rectangle/bbox
+    sc0_path = ann_dir / "img_000.json"
+    assert sc0_path.is_file()
+    sc0 = load_sidecar(sc0_path)
+    sc0.polygons = [p.as_task_type("bbox") for p in sc0.polygons]
+    write_sidecar(sc0_path, sc0)
+    write_sidecar(images_dir / "img_000.json", sc0)
+
+    # 2. Propagate with --task-type bbox
+    res_prop = runner.invoke(
+        app,
+        [
+            "propagate",
+            "--images-dir",
+            str(images_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--annotations-dir",
+            str(ann_dir),
+            "--task-type",
+            "bbox",
+        ],
+    )
+    assert res_prop.exit_code == 0, res_prop.output
+
+    # Verify propagated shapes are rectangle with 2 points
+    prop_sidecars = [p for p in ann_dir.glob("*.json") if p.name != "img_000.json"]
+    assert len(prop_sidecars) >= 1
+    for p in prop_sidecars:
+        raw_json = json.loads(p.read_text(encoding="utf-8"))
+        for shape in raw_json.get("shapes", []):
+            assert shape.get("shape_type") == "rectangle"
+            assert len(shape.get("points", [])) == 2
+
+    # 3. Slice with --task-type bbox
+    slices_dir = tmp_path / "slices"
+    res_slice = runner.invoke(
+        app,
+        [
+            "slice",
+            "--images-dir",
+            str(images_dir),
+            "--annotations-dir",
+            str(ann_dir),
+            "--output-dir",
+            str(slices_dir),
+            "--slice-sizes",
+            "128",
+            "--overlap",
+            "0.2",
+            "--task-type",
+            "bbox",
+        ],
+    )
+    assert res_slice.exit_code == 0, res_slice.output
+    tile_sidecars = list((slices_dir / "128" / "images").glob("*.json"))
+    assert len(tile_sidecars) >= 1
+    found_tile_bbox = False
+    for tp in tile_sidecars:
+        raw_json = json.loads(tp.read_text(encoding="utf-8"))
+        for shape in raw_json.get("shapes", []):
+            assert shape.get("shape_type") == "rectangle"
+            assert len(shape.get("points", [])) == 2
+            found_tile_bbox = True
+    assert found_tile_bbox
+
+    # 4. Train supervised model with --task-type bbox
+    model_dir = tmp_path / "model_bbox"
+    res_train = runner.invoke(
+        app,
+        [
+            "train-model",
+            "--slices-dir",
+            str(slices_dir / "128"),
+            "--output-dir",
+            str(model_dir),
+            "--epochs",
+            "1",
+            "--batch-size",
+            "2",
+            "--image-size",
+            "64",
+            "--task-type",
+            "bbox",
+        ],
+    )
+    assert res_train.exit_code == 0, res_train.output
+    model_pt = model_dir / "model.pt"
+    assert model_pt.is_file()
+    payload = torch.load(model_pt, map_location="cpu", weights_only=False)
+    assert payload.get("task_type") == "bbox"
+
+    # 5. Prelabel with --task-type bbox (clear non-seed sidecars first)
+    for i in range(1, 4):
+        p = ann_dir / f"img_{i:03d}.json"
+        if p.exists():
+            p.unlink()
+
+    res_prelabel = runner.invoke(
+        app,
+        [
+            "prelabel",
+            "--images-dir",
+            str(images_dir),
+            "--model",
+            str(model_pt),
+            "--annotations-dir",
+            str(ann_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--confidence-threshold",
+            "0.10",
+            "--only-unlabeled",
+            "--task-type",
+            "bbox",
+        ],
+    )
+    assert res_prelabel.exit_code == 0, res_prelabel.output
+
+    # Verify all generated sidecars have rectangle shapes with 2 points
+    for p in ann_dir.glob("*.json"):
+        raw_json = json.loads(p.read_text(encoding="utf-8"))
+        for shape in raw_json.get("shapes", []):
+            assert shape.get("shape_type") == "rectangle"
+            assert len(shape.get("points", [])) == 2
+
+    # 6. Audit labels with --task-type bbox
+    audit_report = tmp_path / "audit_report_bbox.json"
+    res_audit = runner.invoke(
+        app,
+        [
+            "audit-labels",
+            "--images-dir",
+            str(images_dir),
+            "--model",
+            str(model_pt),
+            "--annotations-dir",
+            str(ann_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--report-path",
+            str(audit_report),
+            "--auto-correct",
+            "--task-type",
+            "bbox",
+        ],
+    )
+    assert res_audit.exit_code == 0, res_audit.output
+    assert audit_report.is_file()
+
+    # Verify after auto-correction all sidecars still have rectangle shapes with 2 points
+    for p in ann_dir.glob("*.json"):
+        raw_json = json.loads(p.read_text(encoding="utf-8"))
+        for shape in raw_json.get("shapes", []):
+            assert shape.get("shape_type") == "rectangle"
+            assert len(shape.get("points", [])) == 2
+
+
+def test_cli_download_weights_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test raylabel download-weights command with monkeypatched download function."""
+    fake_saved: dict[str, Path] = {
+        "vitl16-sat493m": tmp_path / "vitl16-sat493m",
+        "convnext-tiny": tmp_path / "convnext-tiny",
+    }
+    for p in fake_saved.values():
+        p.mkdir(parents=True, exist_ok=True)
+
+    def mock_download(
+        variants: list[str] | None = None,
+        output_root: Path = Path("checkpoints/dinov3"),
+        token: str | None = None,
+    ) -> dict[str, Path]:
+        return fake_saved
+
+    monkeypatch.setattr("raylabel.cli.download_dinov3_weights", mock_download)
+
+    dummy_secret = "hf_super_secret_token_12345"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"HF_TOKEN={dummy_secret}\n", encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        [
+            "download-weights",
+            "-v",
+            "sat493m",
+            "-v",
+            "convnext-tiny",
+            "--output-dir",
+            str(tmp_path / "checkpoints"),
+            "--env-file",
+            str(env_file),
+        ],
+        env={"COLUMNS": "250"},
+    )
+    assert result.exit_code == 0, result.output
+    assert "Downloaded DINOv3 Checkpoints" in result.output
+    assert "vitl16-sat493m" in result.output
+    assert "convnext-tiny" in result.output
+    assert "facebook/dinov3-vitl16-pretrain-sat493m" in result.output
+    assert "facebook/dinov3-convnext-tiny-pretrain-lvd1689m" in result.output
+    # Invariant: Never print or log the token value
+    assert dummy_secret not in result.output

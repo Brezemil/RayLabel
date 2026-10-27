@@ -23,8 +23,13 @@ from raylabel.photogrammetry.georef import (
     extract_image_gps_utm,
     umeyama_similarity_transform,
     utm_epsg_from_latlon,
+    wgs84_to_utm_epsg,
 )
-from raylabel.photogrammetry.ortho import bilinear_sample_rgb, generate_orthomosaic
+from raylabel.photogrammetry.ortho import (
+    GeoTransform,
+    bilinear_sample_rgb,
+    generate_orthomosaic,
+)
 from raylabel.photogrammetry.pipeline import run_meshing
 from raylabel.photogrammetry.sample_data import generate_synthetic_drone_dataset
 from raylabel.types import Mat3, Points3D, Vec3
@@ -288,3 +293,60 @@ def test_generate_synthetic_drone_dataset_and_ortho(tmp_path: Path) -> None:
     out_mesh = workspace / "sparse_mesh.ply"
     mesh_res = run_meshing(dense_dir=None, sparse_dir=sparse_dir, output_mesh=out_mesh)
     assert mesh_res.exists()
+
+
+def test_geotransform_pixel_to_map_roundtrip() -> None:
+    gt = GeoTransform(x_origin=500000.0, y_origin=5200000.0, dx=0.05, dy=0.05)
+
+    # 1. Scalar coordinates
+    x0, y0 = gt.pixel_to_map(0.0, 0.0)
+    assert np.isclose(x0, 500000.025)
+    assert np.isclose(y0, 5200000.0 - 0.025)
+
+    c0, r0 = gt.map_to_pixel(x0, y0)
+    assert np.isclose(c0, 0.0)
+    assert np.isclose(r0, 0.0)
+
+    # Subpixel coordinates
+    col_in = 123.456
+    row_in = 789.012
+    mx, my = gt.pixel_to_map(col_in, row_in)
+    col_out, row_out = gt.map_to_pixel(mx, my)
+    assert np.isclose(col_out, col_in)
+    assert np.isclose(row_out, row_in)
+
+    # 2. Vectorized 1D arrays
+    cols = np.array([0.0, 10.0, 100.5, 512.75], dtype=np.float64)
+    rows = np.array([0.0, 20.0, 200.5, 256.25], dtype=np.float64)
+    xs, ys = gt.pixel_to_map(cols, rows)
+    cols_rec, rows_rec = gt.map_to_pixel(xs, ys)
+    assert np.allclose(cols_rec, cols, atol=1e-8)
+    assert np.allclose(rows_rec, rows, atol=1e-8)
+
+    # 3. from_gdal tuple (x0, dx, rot_x, y0, rot_y, -dy)
+    gdal_gt = (500000.0, 0.05, 0.0, 5200000.0, 0.0, -0.05)
+    gt_from_gdal = GeoTransform.from_gdal(gdal_gt)
+    assert gt_from_gdal.x_origin == 500000.0
+    assert gt_from_gdal.y_origin == 5200000.0
+    assert gt_from_gdal.dx == 0.05
+    assert gt_from_gdal.dy == 0.05
+
+
+def test_wgs84_to_utm_epsg_zones() -> None:
+    # Alias check
+    assert wgs84_to_utm_epsg is utm_epsg_from_latlon
+
+    # Zurich, Switzerland: lat 47.3769, lon 8.5417 -> Zone 32N (32632)
+    assert wgs84_to_utm_epsg(47.3769, 8.5417) == 32632
+
+    # Sydney, Australia: lat -33.8688, lon 151.2093 -> Zone 56S (32756)
+    assert wgs84_to_utm_epsg(-33.8688, 151.2093) == 32756
+
+    # Prime meridian: lon 0.0 -> Zone 31N (32631)
+    assert wgs84_to_utm_epsg(51.5074, 0.0) == 32631
+
+    # Latitude out of bounds
+    with pytest.raises(ValueError, match="bounds"):
+        wgs84_to_utm_epsg(85.0, 0.0)
+    with pytest.raises(ValueError, match="bounds"):
+        wgs84_to_utm_epsg(-85.0, 0.0)

@@ -402,3 +402,97 @@ def test_raycast_multiview_prelabeling_and_auditing(tmp_path: Path) -> None:
     # Check that drone_v2 received prelabeled polygon (from model and/or raycast consensus)
     sc2 = load_sidecar(raw_images_dir / "drone_v2.json")
     assert len(sc2.polygons) >= 1
+
+
+def test_active_learning_bbox_mode(tmp_path: Path) -> None:
+    import torch
+
+    raw_images_dir = tmp_path / "raw_uav"
+    raw_images_dir.mkdir()
+
+    # Create two raw UAV images
+    for name in ["drone_001.png", "drone_002.png"]:
+        arr = np.full((128, 128, 3), 30, dtype=np.uint8)
+        arr[30:90, 30:90] = [230, 40, 40]
+        write_image(raw_images_dir / name, arr)
+
+    # Seed annotation on drone_001 with 2-point rectangle bbox
+    roof_bbox = PolygonShape(
+        label="building",
+        points=np.array([[30.0, 30.0], [90.0, 90.0]], dtype=np.float64),
+        shape_type="rectangle",
+    )
+    write_sidecar(
+        raw_images_dir / "drone_001.json",
+        Sidecar(
+            image_path="drone_001.png", image_width=128, image_height=128, polygons=[roof_bbox]
+        ),
+    )
+
+    # 1. Slice in bbox mode
+    slices_root = tmp_path / "slices"
+    slice_dataset(
+        images=[raw_images_dir / "drone_001.png"],
+        annotations_dir=raw_images_dir,
+        output_dir=slices_root,
+        config=SliceConfig(sizes=(128,), overlap=0.0, task_type="bbox"),
+    )
+    sc_tile = load_sidecar(slices_root / "128" / "images" / "drone_001_s128_x0_y0.json")
+    assert len(sc_tile.polygons) >= 1
+    assert sc_tile.polygons[0].shape_type == "rectangle"
+    assert sc_tile.polygons[0].points.shape == (2, 2)
+
+    # 2. Train supervised model in bbox mode
+    model_dir = tmp_path / "model"
+    train_summary = train_supervised_model(
+        SupervisedConfig(
+            slices_dir=slices_root / "128",
+            output_dir=model_dir,
+            epochs=4,
+            image_size=128,
+            task_type="bbox",
+        )
+    )
+    ckpt = torch.load(train_summary.model_path, map_location="cpu", weights_only=False)
+    assert ckpt["task_type"] == "bbox"
+
+    # 3. Pre-label drone_002 in bbox mode
+    prelabel_summary = prelabel_raw_images(
+        PrelabelConfig(
+            images_dir=raw_images_dir,
+            model_path=train_summary.model_path,
+            confidence_threshold=0.3,
+            min_area_px=10.0,
+            task_type="bbox",
+        )
+    )
+    assert prelabel_summary.processed_images == 2
+    sc2 = load_sidecar(raw_images_dir / "drone_002.json")
+    assert len(sc2.polygons) >= 1
+    for p in sc2.polygons:
+        assert p.shape_type == "rectangle"
+        assert p.points.shape == (2, 2)
+
+    # 4. Audit dataset in bbox mode with a seeded FP
+    bogus_fp = PolygonShape(
+        label="building",
+        points=np.array([[5.0, 5.0], [15.0, 15.0]], dtype=np.float64),
+        shape_type="rectangle",
+    )
+    sc1 = load_sidecar(raw_images_dir / "drone_001.json")
+    sc1.polygons.append(bogus_fp)
+    write_sidecar(raw_images_dir / "drone_001.json", sc1)
+
+    audit_summary = audit_dataset_labels(
+        AuditConfig(
+            images_dir=raw_images_dir,
+            model_path=train_summary.model_path,
+            fp_prob_threshold=0.35,
+            task_type="bbox",
+        )
+    )
+    assert audit_summary.audited_images == 2
+    sc1_audited = load_sidecar(raw_images_dir / "drone_001.json")
+    for p in sc1_audited.polygons:
+        assert p.shape_type == "rectangle"
+        assert p.points.shape == (2, 2)

@@ -9,8 +9,9 @@ from __future__ import annotations
 import logging
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, cast
 
 import torch
@@ -18,9 +19,124 @@ import torch.nn as nn
 import torch.nn.functional as F  # noqa: N812
 from PIL import Image
 
+from raylabel.tiers import DinoSize
+
 logger = logging.getLogger(__name__)
 
-DinoSize = Literal["vits16", "vitb16"]
+DINOV3_MODELS: dict[str, str] = {
+    "vits16": "facebook/dinov3-vits16-pretrain-lvd1689m",
+    "convnext-tiny": "facebook/dinov3-convnext-tiny-pretrain-lvd1689m",
+    "vitb16": "facebook/dinov3-vitb16-pretrain-lvd1689m",
+    "vitl16-lvd1689m": "facebook/dinov3-vitl16-pretrain-lvd1689m",
+    "vitl16-sat493m": "facebook/dinov3-vitl16-pretrain-sat493m",
+}
+
+
+def resolve_dinov3_variant(name: str) -> str:
+    """Resolve a DINOv3 variant alias or model identifier to its canonical name.
+
+    Canonical names:
+        * ``"vits16"``
+        * ``"convnext-tiny"``
+        * ``"vitb16"``
+        * ``"vitl16-lvd1689m"``
+        * ``"vitl16-sat493m"``
+    """
+    clean = name.strip().lower().replace("_", "-")
+    if clean.startswith("facebook/"):
+        clean = clean[len("facebook/") :]
+
+    aliases: dict[str, str] = {
+        # vits16
+        "vits16": "vits16",
+        "dinov3-vits16": "vits16",
+        "small": "vits16",
+        "dinov3-small": "vits16",
+        "dinov3": "vits16",
+        "dinov3-vits16-pretrain-lvd1689m": "vits16",
+        # convnext-tiny
+        "convnext-tiny": "convnext-tiny",
+        "dinov3-convnext-tiny": "convnext-tiny",
+        "tiny": "convnext-tiny",
+        "dinov3-tiny": "convnext-tiny",
+        "convnext": "convnext-tiny",
+        "dinov3-convnext": "convnext-tiny",
+        "dinov3-convnext-tiny-pretrain-lvd1689m": "convnext-tiny",
+        # vitb16
+        "vitb16": "vitb16",
+        "dinov3-vitb16": "vitb16",
+        "base": "vitb16",
+        "dinov3-base": "vitb16",
+        "dinov3-vitb16-pretrain-lvd1689m": "vitb16",
+        # vitl16-lvd1689m
+        "vitl16": "vitl16-lvd1689m",
+        "vitl16-lvd1689m": "vitl16-lvd1689m",
+        "dinov3-vitl16": "vitl16-lvd1689m",
+        "large": "vitl16-lvd1689m",
+        "dinov3-large": "vitl16-lvd1689m",
+        "dinov3-vitl16-pretrain-lvd1689m": "vitl16-lvd1689m",
+        # vitl16-sat493m
+        "sat493m": "vitl16-sat493m",
+        "vitl16-sat493m": "vitl16-sat493m",
+        "dinov3-sat": "vitl16-sat493m",
+        "satellite": "vitl16-sat493m",
+        "dinov3-vitl16-sat493m": "vitl16-sat493m",
+        "dinov3-satellite": "vitl16-sat493m",
+        "sat": "vitl16-sat493m",
+        "dinov3-vitl16-pretrain-sat493m": "vitl16-sat493m",
+    }
+    if clean in aliases:
+        return aliases[clean]
+
+    raise ValueError(
+        f"Unknown DINOv3 variant '{name}'. Expected one of: "
+        f"{', '.join(sorted(set(aliases.values())))}"
+    )
+
+
+def is_dinov3_variant(name: str) -> bool:
+    """Check if ``name`` matches any known DINOv3 model variant or alias."""
+    try:
+        resolve_dinov3_variant(name)
+        return True
+    except ValueError:
+        return False
+
+
+def read_hf_token(env_path: Path = Path(".env")) -> str | None:
+    """Read HuggingFace access token from environment or a `.env` file.
+
+    Checks ``os.environ["HF_TOKEN"]`` first. If absent or empty, parses ``env_path``
+    if it exists for lines formatted as ``HF_TOKEN=...``. Surrounding quotes and
+    whitespace are stripped. Never logs or prints the token value.
+    """
+    token = os.environ.get("HF_TOKEN")
+    if token and token.strip():
+        return token.strip()
+
+    if env_path.is_file():
+        try:
+            content = env_path.read_text(encoding="utf-8")
+            for line in content.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" in line:
+                    key, val = line.split("=", 1)
+                    if key.strip() == "HF_TOKEN":
+                        val = val.strip()
+                        if len(val) >= 2 and (
+                            (val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")
+                        ):
+                            val = val[1:-1].strip()
+                        if val:
+                            return val
+        except Exception:
+            pass
+
+    return None
 
 
 @dataclass(slots=True)
@@ -135,6 +251,48 @@ class FallbackViT(nn.Module):
 
 
 # ---------------------------------------------------------------------------
+# Fallback ConvNeXt Architecture (Compact, zero-network fallback)
+# ---------------------------------------------------------------------------
+
+
+class FallbackConvNeXt(nn.Module):
+    """Compact ConvNeXt fallback supporting pooled global features and 2D spatial patch tokens."""
+
+    def __init__(self, embed_dim: int = 768) -> None:
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.features = nn.Sequential(
+            nn.Conv2d(3, 96, kernel_size=4, stride=4),
+            nn.BatchNorm2d(96),
+            nn.GELU(),
+            nn.Conv2d(96, 192, kernel_size=2, stride=2),
+            nn.BatchNorm2d(192),
+            nn.GELU(),
+            nn.Conv2d(192, 384, kernel_size=2, stride=2),
+            nn.BatchNorm2d(384),
+            nn.GELU(),
+            nn.Conv2d(384, embed_dim, kernel_size=2, stride=2),
+            nn.BatchNorm2d(embed_dim),
+            nn.GELU(),
+        )
+
+    def freeze_blocks(self, num_blocks: int) -> None:
+        """Freeze feature extractor parameters."""
+        for param in self.features.parameters():
+            param.requires_grad = False
+
+    def forward(
+        self, x: torch.Tensor, return_patches: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        feat: torch.Tensor = self.features(x)
+        cls_token: torch.Tensor = feat.mean(dim=(-2, -1))
+        if not return_patches:
+            return cls_token
+        patch_tokens: torch.Tensor = feat.flatten(2).transpose(1, 2)
+        return cls_token, patch_tokens
+
+
+# ---------------------------------------------------------------------------
 # DINOv3 HuggingFace Wrapper
 # ---------------------------------------------------------------------------
 
@@ -150,7 +308,7 @@ class DinoV3HfWrapper(nn.Module):
         self.num_register_tokens: int = getattr(cfg, "num_register_tokens", 4) if cfg else 4
 
     def freeze_blocks(self, num_blocks: int) -> None:
-        """Freeze embeddings and the first N transformer encoder blocks."""
+        """Freeze embeddings and the first N transformer encoder or conv stages."""
         if hasattr(self.model, "embeddings"):
             for param in self.model.embeddings.parameters():  # type: ignore
                 param.requires_grad = False
@@ -161,21 +319,44 @@ class DinoV3HfWrapper(nn.Module):
             for i in range(limit):
                 for param in layers[i].parameters():
                     param.requires_grad = False
+        elif encoder is not None and hasattr(encoder, "stages"):
+            stages: nn.ModuleList = encoder.stages  # type: ignore
+            limit = min(num_blocks, len(stages))
+            for i in range(limit):
+                for param in stages[i].parameters():
+                    param.requires_grad = False
 
     def forward(
         self, x: torch.Tensor, return_patches: bool = False
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         outputs = self.model(x)  # type: ignore
-        last_hidden = outputs.last_hidden_state  # type: ignore
-        cls_token: torch.Tensor = (
-            outputs.pooler_output  # type: ignore
-            if getattr(outputs, "pooler_output", None) is not None
-            else last_hidden[:, 0]
-        )
-        if not return_patches:
-            return cls_token
-        patch_tokens: torch.Tensor = last_hidden[:, 1 + self.num_register_tokens :]
-        return cls_token, patch_tokens
+        last_hidden: torch.Tensor = getattr(outputs, "last_hidden_state", outputs)  # type: ignore
+        pooler: Any = getattr(outputs, "pooler_output", None)
+
+        if last_hidden.dim() == 4:
+            # ConvNeXT format: (B, C, H, W)
+            if pooler is not None and getattr(pooler, "dim", lambda: 0)() == 2:
+                cls_token: torch.Tensor = pooler.flatten(1)
+            else:
+                cls_token = last_hidden.mean(dim=(-2, -1))
+            if not return_patches:
+                return cls_token
+            patch_tokens: torch.Tensor = last_hidden.flatten(2).transpose(1, 2)
+            return cls_token, patch_tokens
+        else:
+            # ViT format: (B, N, D)
+            if pooler is not None and getattr(pooler, "dim", lambda: 0)() == 2:
+                cls_token = pooler.flatten(1) if pooler.dim() > 2 else pooler
+            else:
+                cls_token = last_hidden[:, 0]
+            if not return_patches:
+                return cls_token
+            start_idx = 1 + self.num_register_tokens
+            if last_hidden.shape[1] > start_idx:
+                patch_tokens = last_hidden[:, start_idx:]
+            else:
+                patch_tokens = last_hidden[:, 1:]
+            return cls_token, patch_tokens
 
 
 # ---------------------------------------------------------------------------
@@ -264,55 +445,79 @@ class DistillLoss(nn.Module):
 
 
 def load_dinov3_backbone(
-    size: DinoSize = "vits16",
+    size: DinoSize | str = "vits16",
     frozen_blocks: int = 0,
     grad_checkpointing: bool = False,
     hf_token: str | None = None,
     allow_fallback: bool = True,
+    weights_dir: Path = Path("checkpoints/dinov3"),
 ) -> BackboneBundle:
-    """Load a DINOv3 backbone via HuggingFace or a local structural fallback.
+    """Load a DINOv3 backbone via local disk weights, HuggingFace, or a local structural fallback.
 
     Args:
-        size: Architecture size ("vits16" with 384-d or "vitb16" with 768-d).
-        frozen_blocks: Number of transformer layers to freeze (>= 12 freezes all parameters).
+        size: Architecture size or alias ("vits16", "convnext-tiny", "vitb16", "vitl16-lvd1689m", "vitl16-sat493m").
+        frozen_blocks: Number of transformer/conv layers to freeze (>= 12 freezes all parameters).
         grad_checkpointing: Enable gradient checkpointing to reduce VRAM consumption.
-        hf_token: HuggingFace access token (defaults to ``HF_TOKEN`` environment variable).
-        allow_fallback: Build a matching local Vision Transformer if remote loading fails.
+        hf_token: HuggingFace access token (defaults to environment or .env file).
+        allow_fallback: Build a matching local Vision Transformer or Conv model if remote loading fails.
+        weights_dir: Root directory where pre-downloaded weights are cached.
 
     Returns:
         ``BackboneBundle`` with the wrapped module and metadata.
     """
-    model_name = (
-        "facebook/dinov3-vits16-pretrain-lvd1689m"
-        if size == "vits16"
-        else "facebook/dinov3-vitb16-pretrain-lvd1689m"
-    )
-    embed_dim = 384 if size == "vits16" else 768
-    token = hf_token or os.environ.get("HF_TOKEN")
+    canonical = resolve_dinov3_variant(size)
+    repo_id = DINOV3_MODELS[canonical]
+    default_dims: dict[str, int] = {
+        "vits16": 384,
+        "convnext-tiny": 768,
+        "vitb16": 768,
+        "vitl16-lvd1689m": 1024,
+        "vitl16-sat493m": 1024,
+    }
+    embed_dim = default_dims[canonical]
+    token = hf_token or read_hf_token()
 
     module: nn.Module | None = None
+    local_weights = weights_dir / canonical
+
     try:
         from transformers import AutoModel  # type: ignore
 
-        hf_model: Any = AutoModel.from_pretrained(model_name, token=token)  # type: ignore
+        if local_weights.is_dir() and (local_weights / "config.json").is_file():
+            hf_model: Any = AutoModel.from_pretrained(str(local_weights))  # type: ignore
+            logger.info("Loaded DINOv3 '%s' from local weights at '%s'.", canonical, local_weights)
+        else:
+            hf_model: Any = AutoModel.from_pretrained(repo_id, token=token)  # type: ignore
+            logger.info("Loaded pretrained DINOv3 model '%s' from HuggingFace.", repo_id)
+
+        cfg: Any = getattr(hf_model, "config", None)  # type: ignore
+        if cfg is not None:
+            if hasattr(cfg, "hidden_size"):
+                embed_dim = int(cfg.hidden_size)  # type: ignore
+            elif hasattr(cfg, "hidden_sizes") and isinstance(cfg.hidden_sizes, (list, tuple)):
+                raw_sizes: Any = cfg.hidden_sizes  # type: ignore
+                embed_dim = int(raw_sizes[-1])  # type: ignore
+
         module = DinoV3HfWrapper(hf_model, embed_dim)  # type: ignore
         if grad_checkpointing and hasattr(hf_model, "gradient_checkpointing_enable"):  # type: ignore
             hf_model.gradient_checkpointing_enable()  # type: ignore
-        logger.info("Loaded pretrained DINOv3 model '%s' from HuggingFace.", model_name)
     except Exception as err:
         if not allow_fallback:
             raise RuntimeError(
-                f"Failed to load DINOv3 model '{model_name}' and allow_fallback=False: {err}"
+                f"Failed to load DINOv3 model '{repo_id}' and allow_fallback=False: {err}"
             ) from err
         logger.warning(
-            "Could not load HuggingFace model '%s' (%s). Building local structural ViT fallback.",
-            model_name,
+            "Could not load HuggingFace model '%s' (%s). Building local structural fallback.",
+            repo_id,
             err,
         )
-        num_heads = 6 if size == "vits16" else 12
-        fallback = FallbackViT(embed_dim=embed_dim, num_layers=12, num_heads=num_heads)
-        fallback.grad_checkpointing = grad_checkpointing
-        module = fallback
+        if canonical == "convnext-tiny":
+            module = FallbackConvNeXt(embed_dim=embed_dim)
+        else:
+            num_heads = 6 if embed_dim == 384 else (12 if embed_dim == 768 else 16)
+            fallback = FallbackViT(embed_dim=embed_dim, num_layers=12, num_heads=num_heads)
+            fallback.grad_checkpointing = grad_checkpointing
+            module = fallback
 
     if frozen_blocks >= 12:
         for param in module.parameters():
@@ -323,9 +528,63 @@ def load_dinov3_backbone(
     return BackboneBundle(
         module=module,
         embed_dim=embed_dim,
-        name=f"dinov3-{size}",
+        name=f"dinov3-{canonical}",
         has_patch_tokens=True,
     )
+
+
+def download_dinov3_weights(
+    variants: Sequence[str] | None = None,
+    output_root: Path = Path("checkpoints/dinov3"),
+    token: str | None = None,
+) -> dict[str, Path]:
+    """Download DINOv3 model weights from HuggingFace to a local directory.
+
+    Args:
+        variants: List of variants/aliases to download. If None or ("all",), defaults to
+            ("vits16", "convnext-tiny", "vitl16-lvd1689m", "vitl16-sat493m").
+        output_root: Root directory where variant subfolders will be placed.
+        token: HuggingFace access token (falls back to ``read_hf_token()``).
+
+    Returns:
+        Mapping of canonical variant names to their local destination directories.
+    """
+    from huggingface_hub import snapshot_download  # type: ignore
+
+    default_variants: tuple[str, ...] = (
+        "vits16",
+        "convnext-tiny",
+        "vitl16-lvd1689m",
+        "vitl16-sat493m",
+    )
+    if variants is None or (len(variants) == 1 and variants[0].lower() == "all"):
+        target_variants = default_variants
+    else:
+        target_variants = tuple(variants)
+
+    resolved_token = token or read_hf_token()
+    downloaded: dict[str, Path] = {}
+
+    for var in target_variants:
+        canonical = resolve_dinov3_variant(var)
+        repo_id = DINOV3_MODELS[canonical]
+        target_dir = output_root / canonical
+        target_dir.mkdir(parents=True, exist_ok=True)
+        logger.info(
+            "Downloading DINOv3 variant '%s' from '%s' into '%s'...",
+            canonical,
+            repo_id,
+            target_dir,
+        )
+        snapshot_download(  # type: ignore
+            repo_id=repo_id,
+            local_dir=str(target_dir),
+            token=resolved_token,
+            ignore_patterns=["*.msgpack", "*.h5", "*.ot"],
+        )
+        downloaded[canonical] = target_dir
+
+    return downloaded
 
 
 def load_student_backbone(name: str = "yolo-n") -> BackboneBundle:
@@ -634,21 +893,93 @@ def autocast_context(device_type: str, dtype: torch.dtype, enabled: bool) -> Any
 
 
 def forward_features(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
-    """Extract 2D pooled feature tensor (B, D) from any backbone."""
-    res: Any = module(x)  # type: ignore
-    if isinstance(res, tuple):
-        return cast(torch.Tensor, res[0])
-    return cast(torch.Tensor, res)
+    """Extract 2D pooled feature tensor (B, D) from any backbone.
+
+    Supports wrapped backbones, PyTorch convolutional models, and raw HuggingFace
+    models producing 3D ViT (B, N, D) or 4D ConvNeXT (B, C, H, W) outputs.
+    """
+    res: Any
+    try:
+        res = module(x)
+    except TypeError:
+        res = module(x)  # type: ignore
+
+    if hasattr(res, "last_hidden_state"):
+        last_hidden = cast(torch.Tensor, res.last_hidden_state)  # type: ignore
+        pooler: Any = getattr(res, "pooler_output", None)  # type: ignore
+        if last_hidden.dim() == 4:
+            if pooler is not None and getattr(pooler, "dim", lambda: 0)() == 2:
+                return pooler.flatten(1)  # type: ignore
+            return last_hidden.mean(dim=(-2, -1))
+        if last_hidden.dim() == 3:
+            if pooler is not None and getattr(pooler, "dim", lambda: 0)() == 2:
+                return pooler.flatten(1) if pooler.dim() > 2 else pooler  # type: ignore
+            return last_hidden[:, 0]
+
+    out: Any = res
+    if isinstance(out, tuple):
+        out = cast(Any, out[0])  # type: ignore
+
+    if isinstance(out, torch.Tensor):
+        if out.dim() == 4:
+            return out.mean(dim=(-2, -1))
+        if out.dim() == 3:
+            return out[:, 0]
+        return out
+
+    return cast(torch.Tensor, out)
 
 
 def forward_distill_teacher(
     module: nn.Module, x: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Extract CLS and patch tokens from teacher module."""
-    res: Any = module(x, return_patches=True)  # type: ignore
-    if isinstance(res, tuple):
-        return cast(torch.Tensor, res[0]), cast(torch.Tensor | None, res[1])
-    return cast(torch.Tensor, res), None
+    """Extract CLS and patch tokens from teacher module.
+
+    Supports wrapped backbones, PyTorch convolutional models, and raw HuggingFace
+    models producing 3D ViT (B, N, D) or 4D ConvNeXT (B, C, H, W) outputs.
+    """
+    res: Any
+    try:
+        res = module(x, return_patches=True)  # type: ignore
+    except TypeError:
+        res = module(x)  # type: ignore
+
+    if hasattr(res, "last_hidden_state"):
+        last_hidden = cast(torch.Tensor, res.last_hidden_state)  # type: ignore
+        pooler: Any = getattr(res, "pooler_output", None)  # type: ignore
+        if last_hidden.dim() == 4:
+            if pooler is not None and getattr(pooler, "dim", lambda: 0)() == 2:
+                cls_token: torch.Tensor = pooler.flatten(1)  # type: ignore
+            else:
+                cls_token = last_hidden.mean(dim=(-2, -1))
+            patch_tokens: torch.Tensor = last_hidden.flatten(2).transpose(1, 2)
+            return cls_token, patch_tokens
+        if last_hidden.dim() == 3:
+            if pooler is not None and getattr(pooler, "dim", lambda: 0)() == 2:
+                cls_token = pooler.flatten(1) if pooler.dim() > 2 else pooler  # type: ignore
+            else:
+                cls_token = last_hidden[:, 0]
+            cfg: Any = getattr(module, "config", None)  # type: ignore
+            num_registers = int(getattr(cfg, "num_register_tokens", 4)) if cfg else 4  # type: ignore
+            start_idx = 1 + num_registers
+            if last_hidden.shape[1] > start_idx:
+                patch_tokens = last_hidden[:, start_idx:]
+            else:
+                patch_tokens = last_hidden[:, 1:]
+            return cls_token, patch_tokens
+
+    out: Any = res
+    if isinstance(out, tuple):
+        return cast(torch.Tensor, out[0]), cast(torch.Tensor | None, out[1])
+
+    if isinstance(out, torch.Tensor):
+        if out.dim() == 4:
+            return out.mean(dim=(-2, -1)), out.flatten(2).transpose(1, 2)
+        if out.dim() == 3:
+            return out[:, 0], out[:, 1:]
+        return out, None
+
+    return cast(torch.Tensor, out), None
 
 
 def forward_distill_student(

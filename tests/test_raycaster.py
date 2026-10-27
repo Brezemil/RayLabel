@@ -292,3 +292,46 @@ def test_propagate_dataset_with_ortho(tmp_path: Path) -> None:
     assert len(sc2.polygons) >= 1
     assert sc2.polygons[0].propagated
     assert sc2.polygons[0].source_image == "ortho.tif"
+
+
+def test_raycast_propagation_bbox_mode(tmp_path: Path) -> None:
+    scene = MockPlanarScene(diagonal=20.0, plane_z=5.0)
+    views = _create_test_views()
+    config = PropagationConfig(densify_step_px=2.0, min_visible_ratio=0.1, task_type="bbox")
+    engine = RaycastingEngine(scene=scene, views=views, config=config)
+
+    # Square centered at (50, 50) on view1 (looking at (0, 0, 5))
+    rect_pts = np.array([[45.0, 45.0], [55.0, 55.0]], dtype=np.float64)
+    poly = PolygonShape(label="roof", points=rect_pts, shape_type="rectangle")
+
+    propagated = engine.propagate_polygon("view1.jpg", poly)
+    assert "view2.jpg" in propagated
+    assert len(propagated["view2.jpg"]) >= 1
+
+    target_shape = propagated["view2.jpg"][0]
+    assert target_shape.shape_type == "rectangle"
+    assert target_shape.points.shape == (2, 2)
+    assert target_shape.label == "roof"
+    assert target_shape.propagated
+
+    # Also test propagate_dataset with task_type="bbox"
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    (images_dir / "view1.jpg").write_bytes(b"")
+    (images_dir / "view2.jpg").write_bytes(b"")
+
+    v1_json = images_dir / "view1.json"
+    sc1 = Sidecar(image_path="view1.jpg", image_width=100, image_height=100, polygons=[poly])
+    write_sidecar(v1_json, sc1)
+
+    summary = propagate_dataset(engine, images_dir=images_dir, task_type="bbox")
+    assert summary["source_polygons"] >= 1
+    assert summary["propagated_shapes"] >= 1
+
+    v2_json = images_dir / "view2.json"
+    assert v2_json.exists()
+    sc2 = load_sidecar(v2_json)
+    assert len(sc2.polygons) >= 1
+    p2 = sc2.polygons[0]
+    assert p2.shape_type == "rectangle"
+    assert p2.points.shape == (2, 2)

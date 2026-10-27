@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +18,9 @@ from raylabel._typed.labelme_gui import (
     refresh_canvas_window,
     update_canvas_shape_metadata,
 )
-from raylabel.annotation.raycaster import RaycastingEngine, propagate_dataset
+from raylabel.annotation.raycaster import PropagationConfig, RaycastingEngine, propagate_dataset
 from raylabel.annotation.sidecar import (
+    TaskType,
     load_or_create_sidecar,
     load_sidecar,
     merge_propagated,
@@ -28,6 +30,18 @@ from raylabel.annotation.sidecar import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class AnnotateConfig:
+    """Configuration for interactive or headless annotation session."""
+
+    images_dir: Path
+    mesh_path: Path
+    colmap_dir: Path
+    annotations_dir: Path | None = None
+    headless: bool = False
+    task_type: TaskType = "segmentation"
 
 
 class RayLabelMainWindow(LabelmeMainWindow):
@@ -169,3 +183,29 @@ def launch_app(
     window.show()
     res = app.exec() if hasattr(app, "exec") and callable(app.exec) else app.exec_()
     return int(res)
+
+
+def launch_annotator(config: AnnotateConfig) -> int:
+    """Launch the RayLabel annotation GUI, or run batch propagation if headless.
+
+    Constructs a PropagationConfig with task_type=config.task_type, builds the
+    RaycastingEngine from the mesh and COLMAP reconstruction, and launches the app.
+
+    Args:
+        config: AnnotateConfig instance.
+
+    Returns:
+        0 on success, or non-zero exit code.
+    """
+    prop_config = PropagationConfig(task_type=config.task_type)
+    engine = RaycastingEngine.from_files(
+        mesh_path=config.mesh_path,
+        colmap_dir=config.colmap_dir,
+        config=prop_config,
+    )
+    return launch_app(
+        engine=engine,
+        images_dir=config.images_dir,
+        annotations_dir=config.annotations_dir,
+        headless=config.headless,
+    )

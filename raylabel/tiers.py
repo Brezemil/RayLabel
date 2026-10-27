@@ -24,7 +24,7 @@ class GpuTier(StrEnum):
 
 
 TrainMode = Literal["embed", "distill", "ssl"]
-DinoSize = Literal["vits16", "vitb16"]
+DinoSize = Literal["vits16", "convnext-tiny", "vitb16", "vitl16-lvd1689m", "vitl16-sat493m"]
 
 
 @dataclass(frozen=True, slots=True)

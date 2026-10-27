@@ -47,6 +47,7 @@ from raylabel.annotation.raycaster import (
 from raylabel.annotation.sidecar import (
     PolygonShape,
     Sidecar,
+    TaskType,
     load_or_create_sidecar,
     load_sidecar,
     sidecar_path,
@@ -259,7 +260,7 @@ class SupervisedTileDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             for poly in sc.polygons:
                 cid = self.label_to_id.get(poly.label)
                 if cid is not None:
-                    poly_tuples.append((poly.points, cid))
+                    poly_tuples.append((poly.ring_points(), cid))
 
         mask = rasterize_polygons(poly_tuples, width=w_orig, height=h_orig)
 
@@ -322,6 +323,7 @@ class SupervisedConfig:
     batch_size: int | None = None
     lr: float = 1e-3
     image_size: int = 224
+    task_type: TaskType = "segmentation"
 
 
 @dataclass(slots=True)
@@ -416,6 +418,7 @@ def train_supervised_model(config: SupervisedConfig) -> SupervisedSummary:
         "image_size": config.image_size,
         "backbone_state": model.backbone.state_dict(),
         "head_state": model.head.state_dict(),
+        "task_type": config.task_type,
     }
     torch.save(save_payload, model_path)
     logger.info("Saved trained supervised model to '%s'", model_path)
@@ -444,6 +447,7 @@ def predict_raw_image(
     overlap: float = 0.2,
     confidence_threshold: float = 0.50,
     min_area_px: float = 25.0,
+    task_type: TaskType = "segmentation",
 ) -> tuple[list[PolygonShape], Float32Array]:
     """Run seamless sliding-window inference across a full-resolution raw UAV image.
 
@@ -526,6 +530,9 @@ def predict_raw_image(
                 )
             )
 
+    if task_type == "bbox":
+        shapes = [s.as_task_type("bbox") for s in shapes]
+
     return shapes, full_prob_map
 
 
@@ -547,6 +554,7 @@ class PrelabelConfig:
     min_area_px: float = 25.0
     only_unlabeled: bool = True
     engine: RaycastingEngine | None = None
+    task_type: TaskType = "segmentation"
 
 
 @dataclass(slots=True)
@@ -592,6 +600,7 @@ def prelabel_raw_images(config: PrelabelConfig) -> PrelabelSummary:
             device=device,
             confidence_threshold=config.confidence_threshold,
             min_area_px=config.min_area_px,
+            task_type=config.task_type,
         )
 
         if pred_shapes:
@@ -610,6 +619,7 @@ def prelabel_raw_images(config: PrelabelConfig) -> PrelabelSummary:
 
     raycast_count = 0
     if engine is not None:
+        engine.config.task_type = config.task_type
         for _src_name, (src_sc_p, src_sc) in sidecars.items():
             v_key = _resolve_view_key(engine.views, src_sc_p, src_sc)
             if v_key is None:
@@ -638,16 +648,21 @@ def prelabel_raw_images(config: PrelabelConfig) -> PrelabelSummary:
                     for cand_shape in target_shapes:
                         max_iou = max(
                             (
-                                polygon_iou(cand_shape.points, ex.points)
+                                polygon_iou(cand_shape.ring_points(), ex.ring_points())
                                 for ex in tgt_sc.polygons
                                 if ex.label == cand_shape.label
                             ),
                             default=0.0,
                         )
                         if max_iou < 0.30:
-                            cand_shape.flags["prelabeled"] = True
-                            cand_shape.flags["propagated"] = True
-                            tgt_sc.polygons.append(cand_shape)
+                            out_cand = (
+                                cand_shape.as_task_type("bbox")
+                                if config.task_type == "bbox"
+                                else cand_shape
+                            )
+                            out_cand.flags["prelabeled"] = True
+                            out_cand.flags["propagated"] = True
+                            tgt_sc.polygons.append(out_cand)
                             raycast_count += 1
 
     for sc_p, sc in sidecars.values():
@@ -681,6 +696,7 @@ class AuditConfig:
     auto_correct: bool = False
     report_path: Path | None = None
     engine: RaycastingEngine | None = None
+    task_type: TaskType = "segmentation"
 
 
 @dataclass(slots=True)
@@ -722,6 +738,9 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
     if engine is None and config.mesh_path is not None and config.colmap_dir is not None:
         engine = RaycastingEngine.from_files(config.mesh_path, config.colmap_dir)
 
+    if engine is not None:
+        engine.config.task_type = config.task_type
+
     projections_by_view: dict[str, list[PolygonShape]] = {}
     if engine is not None:
         for _src_name, (src_sc_p, src_sc) in sidecars.items():
@@ -748,6 +767,7 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
             classes=classes,
             device=device,
             confidence_threshold=config.fp_prob_threshold,
+            task_type=config.task_type,
         )
 
         v_key = _resolve_view_key(engine.views, sc_p, sc) if engine is not None else None
@@ -768,11 +788,11 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
                     else full_prob_map[0]
                 )
 
-            model_prob = mean_polygon_probability(class_prob, poly.points)
+            model_prob = mean_polygon_probability(class_prob, poly.ring_points())
 
             max_consensus_iou = max(
                 (
-                    polygon_iou(poly.points, cp.points)
+                    polygon_iou(poly.ring_points(), cp.ring_points())
                     for cp in consensus_polys
                     if cp.label == poly.label
                 ),
@@ -799,7 +819,8 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
             conf = float(pred.extra.get("confidence", 0.0))
             if conf >= config.fn_prob_threshold:
                 max_iou = max(
-                    (polygon_iou(pred.points, ex.points) for ex in sc.polygons), default=0.0
+                    (polygon_iou(pred.ring_points(), ex.ring_points()) for ex in sc.polygons),
+                    default=0.0,
                 )
                 if max_iou < config.iou_threshold:
                     fn_shape = PolygonShape(
@@ -807,7 +828,10 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
                         points=pred.points,
                         flags={"audit_fn_candidate": True},
                         extra={"confidence": round(conf, 4), "audit_reason": "missed_object_fn"},
+                        shape_type=pred.shape_type,
                     )
+                    if config.task_type == "bbox":
+                        fn_shape = fn_shape.as_task_type("bbox")
                     sc.polygons.append(fn_shape)
                     fn_candidates += 1
                     img_fn_list.append(
@@ -821,14 +845,19 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
 
         # 2. Multi-view consensus polygons
         for cp in consensus_polys:
-            max_iou = max((polygon_iou(cp.points, ex.points) for ex in sc.polygons), default=0.0)
+            max_iou = max(
+                (polygon_iou(cp.ring_points(), ex.ring_points()) for ex in sc.polygons), default=0.0
+            )
             if max_iou < config.iou_threshold:
                 fn_shape = PolygonShape(
                     label=cp.label,
                     points=cp.points,
                     flags={"audit_fn_candidate": True},
                     extra={"confidence": 1.0, "audit_reason": "multiview_consensus_fn"},
+                    shape_type=cp.shape_type,
                 )
+                if config.task_type == "bbox":
+                    fn_shape = fn_shape.as_task_type("bbox")
                 sc.polygons.append(fn_shape)
                 fn_candidates += 1
                 img_fn_list.append(
@@ -867,7 +896,12 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
 
     # Re-propagate cleaned annotations across views if auto_correct is active
     if config.auto_correct and engine is not None:
-        propagate_dataset(engine, config.images_dir, annotations_dir=config.annotations_dir)
+        propagate_dataset(
+            engine,
+            config.images_dir,
+            annotations_dir=config.annotations_dir,
+            task_type=config.task_type,
+        )
 
     report_data: dict[str, Any] = {
         "summary": {

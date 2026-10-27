@@ -21,8 +21,11 @@ from raylabel._typed.sahi_grid import TileBox, slice_grid
 from raylabel._typed.shapes import clip_ring, repair_ring, ring_area
 from raylabel.annotation.sidecar import (
     PolygonShape,
+    ShapeType,
     Sidecar,
+    TaskType,
     load_sidecar,
+    ring_to_bbox_points,
     sidecar_path,
     write_sidecar,
 )
@@ -64,6 +67,7 @@ class SliceConfig:
     jpeg_quality: int | None = None
     skip_empty_alpha: bool = True
     """Skip tiles that are entirely transparent (orthophoto no-data)."""
+    task_type: TaskType = "segmentation"
 
 
 @dataclass(slots=True)
@@ -101,6 +105,7 @@ def clip_polygons_to_tile(
     tile: TileBox,
     min_area_fraction: float,
     min_area_px: float,
+    task_type: TaskType = "segmentation",
 ) -> tuple[list[PolygonShape], int]:
     """Clip full-frame polygons to ``tile`` and translate them to tile-local coordinates.
 
@@ -116,24 +121,32 @@ def clip_polygons_to_tile(
     out: list[PolygonShape] = []
     dropped = 0
     for poly in polygons:
-        original_area = ring_area(poly.points)
+        ring = poly.ring_points()
+        original_area = ring_area(ring)
         if original_area <= 0:
             continue
         threshold = max(min_area_fraction * original_area, min_area_px)
-        for ring in repair_ring(poly.points):
-            for part in clip_ring(ring, (float(x0), float(y0), float(x1), float(y1))):
+        for repaired in repair_ring(ring):
+            for part in clip_ring(repaired, (float(x0), float(y0), float(x1), float(y1))):
                 if ring_area(part) < threshold:
                     dropped += 1
                     continue
+                if task_type == "bbox":
+                    pts = ring_to_bbox_points(part - offset)
+                    st: ShapeType = "rectangle"
+                else:
+                    pts = part - offset
+                    st = "polygon"
                 out.append(
                     PolygonShape(
                         label=poly.label,
-                        points=part - offset,
+                        points=pts,
                         group_id=poly.group_id,
                         description=poly.description,
                         flags=dict(poly.flags),
                         link_id=poly.link_id,
                         source_image=poly.source_image,
+                        shape_type=st,
                     )
                 )
     return out, dropped
@@ -191,7 +204,11 @@ def slice_image(
                 stats.tiles[size] = stats.tiles.get(size, 0) + 1
 
                 shapes, dropped = clip_polygons_to_tile(
-                    polygons, tile, config.min_area_fraction, config.min_area_px
+                    polygons,
+                    tile,
+                    config.min_area_fraction,
+                    config.min_area_px,
+                    task_type=config.task_type,
                 )
                 stats.dropped_parts += dropped
                 image_id = len(coco.images) + 1
@@ -211,15 +228,16 @@ def slice_image(
                 write_sidecar(img_dir / f"{Path(tile_name).stem}.json", sc)
                 for s in shapes:
                     stats.polygons[size] = stats.polygons.get(size, 0) + 1
-                    flat = [float(v) for xy in s.points for v in xy]
+                    s_ring = s.ring_points()
+                    flat = [float(v) for xy in s_ring for v in xy]
                     coco.annotations.append(
                         {
                             "id": len(coco.annotations) + 1,
                             "image_id": image_id,
                             "category_id": coco.category_id(s.label),
                             "segmentation": [flat],
-                            "area": ring_area(s.points),
-                            "bbox": _bbox_xywh(s.points),
+                            "area": ring_area(s_ring),
+                            "bbox": _bbox_xywh(s_ring),
                             "iscrowd": 0,
                         }
                     )

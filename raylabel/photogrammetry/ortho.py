@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import overload
 
 import numpy as np
 
@@ -12,6 +15,84 @@ from raylabel._typed.o3d import MeshScene
 from raylabel._typed.raster import GeoGrid, GeoTiffWriter, RasterReader, grid_points
 from raylabel.camera import View
 from raylabel.types import Float64Array, Points2D, UInt8Image
+
+
+@dataclass(frozen=True, slots=True)
+class GeoTransform:
+    """Affine georeferenced coordinate transformation for north-up rasters.
+
+    Follows GDAL geotransform convention with pixel centers at (col + 0.5, row + 0.5).
+    """
+
+    x_origin: float
+    y_origin: float
+    dx: float
+    dy: float
+
+    @classmethod
+    def from_gdal(
+        cls, gt: tuple[float, float, float, float, float, float] | Sequence[float]
+    ) -> GeoTransform:
+        """Create from a 6-element GDAL geotransform tuple (x0, dx, rx, y0, ry, -dy)."""
+        return cls(
+            x_origin=float(gt[0]),
+            y_origin=float(gt[3]),
+            dx=float(gt[1]),
+            dy=float(abs(gt[5])),
+        )
+
+    @overload
+    def pixel_to_map(self, col: float, row: float) -> tuple[float, float]: ...
+
+    @overload
+    def pixel_to_map(
+        self, col: Float64Array, row: Float64Array
+    ) -> tuple[Float64Array, Float64Array]: ...
+
+    def pixel_to_map(
+        self,
+        col: float | Float64Array,
+        row: float | Float64Array,
+    ) -> tuple[float, float] | tuple[Float64Array, Float64Array]:
+        """Convert pixel coordinates (col, row) to map coordinates (x, y) at pixel centers.
+
+        x = x_origin + (col + 0.5) * dx
+        y = y_origin - (row + 0.5) * dy
+        """
+        if isinstance(col, (int, float)) and isinstance(row, (int, float)):
+            x = self.x_origin + (float(col) + 0.5) * self.dx
+            y = self.y_origin - (float(row) + 0.5) * self.dy
+            return x, y
+        x_arr = self.x_origin + (np.asarray(col, dtype=np.float64) + 0.5) * self.dx
+        y_arr = self.y_origin - (np.asarray(row, dtype=np.float64) + 0.5) * self.dy
+        return x_arr, y_arr
+
+    @overload
+    def map_to_pixel(self, x: float, y: float) -> tuple[float, float]: ...
+
+    @overload
+    def map_to_pixel(
+        self, x: Float64Array, y: Float64Array
+    ) -> tuple[Float64Array, Float64Array]: ...
+
+    def map_to_pixel(
+        self,
+        x: float | Float64Array,
+        y: float | Float64Array,
+    ) -> tuple[float, float] | tuple[Float64Array, Float64Array]:
+        """Convert map coordinates (x, y) to pixel coordinates (col, row).
+
+        Exact inverse of pixel_to_map:
+        col = (x - x_origin) / dx - 0.5
+        row = (y_origin - y) / dy - 0.5
+        """
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            col = (float(x) - self.x_origin) / self.dx - 0.5
+            row = (self.y_origin - float(y)) / self.dy - 0.5
+            return col, row
+        col_arr = (np.asarray(x, dtype=np.float64) - self.x_origin) / self.dx - 0.5
+        row_arr = (self.y_origin - np.asarray(y, dtype=np.float64)) / self.dy - 0.5
+        return col_arr, row_arr
 
 
 def bilinear_sample_rgb(image: UInt8Image, uv: Points2D) -> UInt8Image:

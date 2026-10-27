@@ -13,12 +13,14 @@ from raylabel._typed.raster import write_image
 from raylabel.annotation.sidecar import (
     PolygonShape,
     Sidecar,
+    bbox_to_ring_points,
     group_id_for_link,
     load_or_create_sidecar,
     load_sidecar,
     merge_propagated,
     new_link_id,
     points_equal,
+    ring_to_bbox_points,
     sidecar_path,
     write_sidecar,
 )
@@ -459,3 +461,122 @@ def test_find_tile_images_derived_guard(tmp_path: Path) -> None:
     write_image(raw_tile, rgb)
     discovered = find_tile_images(data_dir)
     assert discovered == [raw_tile]
+
+
+def test_sidecar_rectangle_roundtrip(tmp_path: Path) -> None:
+    json_path = tmp_path / "rect_frame.json"
+
+    pts_bbox = np.array([[10.0, 20.0], [50.0, 80.0]], dtype=np.float64)
+    rect_shape = PolygonShape(
+        label="solar_panel",
+        points=pts_bbox,
+        group_id=5,
+        description="roof panel bbox",
+        flags={"manual": True},
+        shape_type="rectangle",
+    )
+
+    # Check ring_points returns (4, 2)
+    ring = rect_shape.ring_points()
+    assert ring.shape == (4, 2)
+    expected_ring = np.array(
+        [[10.0, 20.0], [50.0, 20.0], [50.0, 80.0], [10.0, 80.0]], dtype=np.float64
+    )
+    assert points_equal(ring, expected_ring)
+
+    # Check helpers
+    assert points_equal(bbox_to_ring_points(pts_bbox), expected_ring)
+    assert points_equal(ring_to_bbox_points(expected_ring), pts_bbox)
+
+    # Check as_task_type
+    as_seg = rect_shape.as_task_type("segmentation")
+    assert as_seg.shape_type == "polygon"
+    assert len(as_seg.points) == 4
+    assert points_equal(as_seg.points, expected_ring)
+
+    as_box = as_seg.as_task_type("bbox")
+    assert as_box.shape_type == "rectangle"
+    assert len(as_box.points) == 2
+    assert points_equal(as_box.points, pts_bbox)
+
+    # Write and reload sidecar
+    sc = Sidecar(
+        image_path="rect_frame.jpg",
+        image_width=1000,
+        image_height=800,
+        polygons=[rect_shape],
+    )
+    write_sidecar(json_path, sc)
+
+    loaded = load_sidecar(json_path)
+    assert len(loaded.polygons) == 1
+    poly = loaded.polygons[0]
+    assert poly.shape_type == "rectangle"
+    assert len(poly.points) == 2
+    assert points_equal(poly.points, pts_bbox)
+
+    # Test loading from Labelme 4-point rectangle dict
+    four_pt_dict: dict[str, Any] = {
+        "label": "inverter",
+        "points": [[10.0, 20.0], [50.0, 20.0], [50.0, 80.0], [10.0, 80.0]],
+        "shape_type": "rectangle",
+        "flags": dict[str, Any](),
+    }
+    parsed = PolygonShape.from_json(four_pt_dict)
+    assert parsed is not None
+    assert parsed.shape_type == "rectangle"
+    assert len(parsed.points) == 2
+    assert points_equal(parsed.points, pts_bbox)
+
+
+def test_slice_dataset_bbox_mode(tmp_path: Path) -> None:
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    out_dir = tmp_path / "slices"
+
+    # Create synthetic raw UAV image (128x128)
+    rgb = np.full((128, 128, 3), 50, dtype=np.uint8)
+    img_path = images_dir / "drone_tile.jpg"
+    write_image(img_path, rgb)
+
+    # Sidecar with rectangle
+    rect = PolygonShape(
+        label="building",
+        points=np.array([[20.0, 20.0], [60.0, 60.0]], dtype=np.float64),
+        shape_type="rectangle",
+    )
+    sc = Sidecar(
+        image_path="drone_tile.jpg",
+        image_width=128,
+        image_height=128,
+        polygons=[rect],
+    )
+    write_sidecar(images_dir / "drone_tile.json", sc)
+
+    stats = slice_dataset(
+        images=[img_path],
+        annotations_dir=images_dir,
+        output_dir=out_dir,
+        config=SliceConfig(sizes=(64,), overlap=0.0, task_type="bbox"),
+    )
+    assert stats.images == 1
+
+    # Check tile sidecar
+    tile_json = out_dir / "64" / "images" / "drone_tile_s64_x0_y0.json"
+    assert tile_json.exists()
+    sc_tile = load_sidecar(tile_json)
+    assert len(sc_tile.polygons) >= 1
+    tile_poly = sc_tile.polygons[0]
+    assert tile_poly.shape_type == "rectangle"
+    assert len(tile_poly.points) == 2
+    assert np.allclose(tile_poly.points, [[20.0, 20.0], [60.0, 60.0]])
+
+    # Check coco.json
+    coco_path = out_dir / "64" / "coco.json"
+    assert coco_path.exists()
+    coco_data = json.loads(coco_path.read_text(encoding="utf-8"))
+    assert len(coco_data["annotations"]) >= 1
+    anno = coco_data["annotations"][0]
+    assert len(anno["segmentation"][0]) == 8
+    assert anno["bbox"] == [20.0, 20.0, 40.0, 40.0]
+    assert anno["area"] == pytest.approx(1600.0)

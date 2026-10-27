@@ -77,3 +77,31 @@ def shoelace_area(ring: Points2D) -> float:
     x = pts[:, 0]
     y = pts[:, 1]
     return float(0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def ring_area(ring: Points2D) -> float:
+    """Calculate the area enclosed by a closed ring, repairing self-intersections if needed."""
+    from raylabel._typed.shapes import ring_area as _typed_ring_area
+
+    return _typed_ring_area(ring)
+
+
+def simplify_ring(ring: Points2D, tolerance: float) -> Points2D:
+    """Simplify a closed polygon ring using Douglas-Peucker algorithm while preserving topology."""
+    from raylabel._typed.shapes import simplify_ring as _typed_simplify_ring
+
+    return _typed_simplify_ring(ring, tolerance)
+
+
+def clip_ring_to_rect(
+    ring: Points2D,
+    xmin: float,
+    ymin: float,
+    xmax: float,
+    ymax: float,
+    min_area: float = 0.0,
+) -> list[Points2D]:
+    """Clip a closed polygon ring against an axis-aligned bounding box."""
+    from raylabel._typed.shapes import clip_ring as _typed_clip_ring
+
+    return _typed_clip_ring(ring, (xmin, ymin, xmax, ymax), min_area=min_area)

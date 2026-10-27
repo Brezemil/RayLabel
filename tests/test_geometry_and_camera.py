@@ -5,8 +5,16 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from raylabel.camera import PinholeIntrinsics, View, look_at
-from raylabel.geometry import cyclic_runs, densify_ring, shoelace_area, take_cyclic
+from raylabel.camera import CameraSpec, PinholeIntrinsics, Pose, View, look_at
+from raylabel.geometry import (
+    clip_ring_to_rect,
+    cyclic_runs,
+    densify_ring,
+    ring_area,
+    shoelace_area,
+    simplify_ring,
+    take_cyclic,
+)
 from raylabel.types import BoolMask, Points2D, Points3D, Vec3
 
 
@@ -210,3 +218,120 @@ def test_view_visibility_and_in_image() -> None:
     assert bool(in_img_margin[1])
     assert bool(in_img_margin[2])
     assert not bool(in_img_margin[3])
+
+
+def test_pose_transformations_and_inverses() -> None:
+    # Construct random rotation matrix via Gram-Schmidt
+    np.random.seed(42)
+    q, _ = np.linalg.qr(np.random.randn(3, 3))
+    if np.linalg.det(q) < 0:
+        q[:, 0] *= -1.0
+    R = np.ascontiguousarray(q, dtype=np.float64)
+    t = np.array([12.5, -7.2, 33.1], dtype=np.float64)
+
+    pose = Pose(R=R, t=t)
+    expected_center = -R.T @ t
+    assert np.allclose(pose.center, expected_center, atol=1e-12)
+
+    pts_world: Points3D = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [10.0, 20.0, 30.0],
+            [-5.5, 12.3, 100.0],
+            expected_center,
+        ],
+        dtype=np.float64,
+    )
+
+    # cam_from_world: p_cam = R @ p_world + t
+    pts_cam = pose.cam_from_world(pts_world)
+    expected_cam = pts_world @ R.T + t
+    assert np.allclose(pts_cam, expected_cam, atol=1e-12)
+
+    # Optical center projects to origin in camera coordinates
+    assert np.allclose(pts_cam[3], [0.0, 0.0, 0.0], atol=1e-12)
+
+    # world_from_cam: p_world = R.T @ (p_cam - t)
+    recovered_world = pose.world_from_cam(pts_cam)
+    assert np.allclose(recovered_world, pts_world, atol=1e-12)
+
+    # Check inverse roundtrip
+    assert np.allclose(pose.cam_from_world(pose.world_from_cam(pts_cam)), pts_cam, atol=1e-12)
+
+
+def test_camera_spec_and_view_aliases() -> None:
+    center: Vec3 = np.array([10.0, -5.0, 20.0], dtype=np.float64)
+    target: Vec3 = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    up: Vec3 = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    R, t = look_at(center, target, up)
+    intr = PinholeIntrinsics(fx=1000.0, fy=1000.0, cx=500.0, cy=500.0, w=1000, h=1000)
+
+    pose = Pose(R=R, t=t)
+    spec = CameraSpec(pose=pose, intrinsics=intr)
+    view = View(name="v1", R=R, t=t, intrinsics=intr)
+
+    # Verify View.pose property
+    assert np.allclose(view.pose.R, R, atol=1e-12)
+    assert np.allclose(view.pose.t, t, atol=1e-12)
+    assert np.allclose(spec.center, view.center, atol=1e-12)
+
+    uv: Points2D = np.array([[500.0, 500.0], [100.0, 200.0], [900.0, 800.0]], dtype=np.float64)
+
+    # pixel_rays_world vs pixel_rays
+    spec_o, spec_d = spec.pixel_rays_world(uv)
+    view_o, view_d = view.pixel_rays_world(uv)
+    assert np.allclose(spec_o, view_o, atol=1e-12)
+    assert np.allclose(spec_d, view_d, atol=1e-12)
+
+    # Unit directions
+    assert np.allclose(np.linalg.norm(spec_d, axis=1), 1.0, atol=1e-12)
+
+    # 3D points along rays
+    pts3d = spec_o + spec_d * 15.0
+    spec_uv, spec_val = spec.project_world(pts3d)
+    view_uv, view_val = view.project_world(pts3d)
+
+    assert spec_val.all()
+    assert view_val.all()
+    assert np.allclose(spec_uv, uv, atol=1e-6)
+    assert np.allclose(view_uv, uv, atol=1e-6)
+
+    # cam_from_world and world_from_cam on view
+    cam_pts = view.cam_from_world(pts3d)
+    rec_world = view.world_from_cam(cam_pts)
+    assert np.allclose(rec_world, pts3d, atol=1e-12)
+
+
+def test_geometry_polygon_helpers() -> None:
+    # 1. ring_area
+    square: Points2D = np.array(
+        [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], dtype=np.float64
+    )
+    assert np.isclose(ring_area(square), 100.0)
+    assert ring_area(np.empty((0, 2), dtype=np.float64)) == 0.0
+
+    # 2. simplify_ring
+    # Polygon with redundant collinear points
+    poly: Points2D = np.array(
+        [
+            [0.0, 0.0],
+            [5.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [5.0, 10.0],
+            [0.0, 10.0],
+        ],
+        dtype=np.float64,
+    )
+    simplified = simplify_ring(poly, tolerance=1.0)
+    assert len(simplified) == 4
+    assert np.isclose(ring_area(simplified), 100.0)
+
+    # 3. clip_ring_to_rect
+    clipped = clip_ring_to_rect(square, xmin=2.0, ymin=2.0, xmax=8.0, ymax=8.0)
+    assert len(clipped) == 1
+    assert np.isclose(ring_area(clipped[0]), 36.0)
+
+    # Clipping completely outside
+    clipped_out = clip_ring_to_rect(square, xmin=50.0, ymin=50.0, xmax=60.0, ymax=60.0)
+    assert len(clipped_out) == 0

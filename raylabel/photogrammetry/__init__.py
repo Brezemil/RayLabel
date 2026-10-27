@@ -6,8 +6,9 @@ from raylabel.photogrammetry.georef import (
     align_reconstruction_to_utm,
     extract_image_gps_utm,
     utm_epsg_from_latlon,
+    wgs84_to_utm_epsg,
 )
-from raylabel.photogrammetry.ortho import generate_orthomosaic
+from raylabel.photogrammetry.ortho import GeoTransform, generate_orthomosaic
 from raylabel.photogrammetry.pipeline import (
     reconstruct_pipeline,
     run_dense,
@@ -20,6 +21,7 @@ from raylabel.photogrammetry.sample_data import (
 )
 
 __all__ = [
+    "GeoTransform",
     "align_reconstruction_to_utm",
     "extract_image_gps_utm",
     "fetch_odm_sample",
@@ -30,4 +32,5 @@ __all__ = [
     "run_meshing",
     "run_sfm",
     "utm_epsg_from_latlon",
+    "wgs84_to_utm_epsg",
 ]

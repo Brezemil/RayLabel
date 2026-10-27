@@ -1,15 +1,22 @@
-# feat(cli): implement active learning CLI commands, ortho propagation, and E2E verification
+# feat(pipeline): add bbox/segmentation task types, DINOv3 satellite/tiny weights downloader, 10-package docs indexer, and math audit
 
 ## 1. Summary of Functional Changes
 
-This pull request implements the complete active learning and model retraining CLI interface, orthophoto-to-UAV 3D raycast propagation, end-to-end integration tests, and production documentation for **RayLabel**:
+This pull request implements selectable task types (`segmentation` vs. `bbox`), official Meta DINOv3 model presets & Hugging Face weights downloader (`download-weights`), complete 10-package documentation crawling & introspection (`scripts/fetch_docs.py`), and a full repository mathematical audit:
 
+- **Selectable `--task-type {segmentation,bbox}` Across Pipeline**:
+  - Supported across `propagate`, `annotate`, `slice`, `train-model`, `prelabel`, and `audit-labels`.
+  - In `bbox` mode, Labelme `"rectangle"` shapes (`[[xmin, ymin], [xmax, ymax]]`) are expanded into closed 4-edge perimeter rings via `PolygonShape.ring_points()` for 3D raycast densification across terrain relief, clipped to target frames/tiles via Shapely, and emitted as tight axis-aligned `"rectangle"` bounding boxes (`ring_to_bbox_points`).
+- **Official Meta DINOv3 Models & `download-weights` CLI (`raylabel/_typed/ssl_backends.py`, `raylabel/cli.py`)**:
+  - Added `raylabel download-weights` reading `HF_TOKEN` from `.env` (or environment) without ever logging the secret, downloading into `checkpoints/dinov3/<variant>/`:
+    - `facebook/dinov3-vitl16-pretrain-sat493m` (`vitl16-sat493m` / `sat493m` / `satellite`, 1024-d)
+    - `facebook/dinov3-vitl16-pretrain-lvd1689m` (`vitl16-lvd1689m` / `vitl16` / `large`, 1024-d)
+    - `facebook/dinov3-convnext-tiny-pretrain-lvd1689m` (`convnext-tiny` / `tiny`, 768-d, 4D feature map + pooler support)
+    - `facebook/dinov3-vits16-pretrain-lvd1689m` (`vits16` / `small`, 384-d)
+- **Complete 10-Package Documentation Crawler & Local Introspector (`scripts/fetch_docs.py`, `docs/knowledge_base/`)**:
+  - Crawled and indexed **1,915 symbols across 10 packages** (`open3d`, `pycolmap`, `sahi`, `lightly`, `labelme`, `gdal`, `transformers-dinov3`, `ultralytics`, `shapely`, `pyproj`) with **0 failures** into `docs/knowledge_base/*.md` and `docs/knowledge_base/INDEX.md`.
 - **Active Learning & Supervised Training CLI Commands (`raylabel/cli.py`)**:
-  - `train-model`: Supervised segmentation model training (`SupervisedSegModel` combining backbone spatial features with raw RGB skip block) on sliced raw UAV tile pyramids with polygon sidecars, multi-epoch AdamW training, and Rich summary reporting.
-  - `prelabel`: Sliding-window raw UAV inference with 3D multi-view raycast consensus across overlapping camera views, tagging verified consensus polygons.
-  - `audit-labels`: Automated auditing of raw UAV annotations flagging False Positive (FP) and False Negative (FN) candidates, with `--flag-only` reporting and `--auto-correct` automated dataset cleaning.
-  - `propagate --ortho`: Optional `--ortho` parameter to raycast polygons annotated on georeferenced orthophotos into all overlapping raw UAV views with reverse line-of-sight occlusion testing.
-  - Strict raw UAV input guards across all training, slicing, and auditing commands: enforces that model training operates exclusively on raw perspective drone images, immediately rejecting orthophotos and DSMs.
+  - `train-model`, `prelabel`, `audit-labels`, and `propagate --ortho` with strict raw UAV input guards rejecting orthophotos and DSMs.
 - **Package Exports (`raylabel/training/__init__.py`)**:
   - Exposes `SupervisedConfig`, `SupervisedSummary`, `train_supervised_model`, `PrelabelConfig`, `PrelabelSummary`, `prelabel_raw_images`, `AuditConfig`, `AuditSummary`, `audit_dataset_labels`, and `predict_raw_image`.
 - **Pixi Tasks (`pixi.toml`)**:
@@ -64,7 +71,7 @@ $$\text{IoU}_{\max}(\mathcal{P}) = \max_j \frac{\text{Area}(\mathcal{P} \cap \ma
 ### A. Ruff Linter & Formatter (`pixi run lint-check`)
 ```
 All checks passed!
-41 files already formatted
+46 files already formatted
 ```
 
 ### B. Pyright Strict Mode (`pixi run typecheck`)
@@ -74,16 +81,5 @@ All checks passed!
 
 ### C. Pytest Test Suite (`pixi run test`)
 ```
-============================== test session starts ==============================
-collected 78 items
-
-tests/test_geometry_and_camera.py .............                           [ 17%]
-tests/test_raycaster.py .............                                     [ 33%]
-tests/test_slicing_and_sidecar.py ..................                      [ 56%]
-tests/test_tiers.py .......                                               [ 65%]
-tests/test_ssl.py .........                                               [ 77%]
-tests/test_active_learning.py .............                                [ 94%]
-tests/test_cli_e2e.py ....                                                [100%]
-
-======================== 78 passed, 3 warnings in 124.44s =======================
+98 passed in 274.97s (0:04:34)
 ```
