@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
+import numpy as np
 from typer.testing import CliRunner
 
+from raylabel.annotation.sidecar import PolygonShape, load_sidecar, write_sidecar
 from raylabel.cli import app
 
 runner = CliRunner()
@@ -248,3 +251,291 @@ def test_cli_reconstruct_and_annotate_headless(tmp_path: Path) -> None:
         ],
     )
     assert res_ann.exit_code == 0, res_ann.output
+
+
+def test_cli_iterative_active_learning_workflow(tmp_path: Path) -> None:
+    """Test iterative active learning workflow and raw UAV training invariants end-to-end."""
+    workspace = tmp_path / "survey"
+
+    # 1. Generate 6-image synthetic raw UAV survey (320px)
+    res_sample = runner.invoke(
+        app,
+        [
+            "fetch-sample",
+            "--output-dir",
+            str(workspace),
+            "--num-images",
+            "6",
+            "--image-size",
+            "320",
+            "--synthetic",
+        ],
+    )
+    assert res_sample.exit_code == 0, res_sample.output
+    images_dir = workspace / "images"
+    mesh_path = workspace / "mesh.ply"
+    sparse_dir = workspace / "sparse" / "0"
+    ann_dir = workspace / "annotations"
+
+    # 2. Generate orthophoto and DSM
+    ortho_out = tmp_path / "ortho" / "orthophoto.tif"
+    res_ortho = runner.invoke(
+        app,
+        [
+            "ortho",
+            "--workspace",
+            str(workspace),
+            "--output",
+            str(ortho_out),
+            "--resolution",
+            "0.25",
+            "--mesh",
+            str(mesh_path),
+            "--sparse-dir",
+            str(sparse_dir),
+            "--images-dir",
+            str(images_dir),
+        ],
+    )
+    assert res_ortho.exit_code == 0, res_ortho.output
+    assert ortho_out.is_file()
+    assert (ortho_out.parent / "dsm.tif").is_file()
+
+    # 3. Invariant check: passing orthophoto-only directory to slice or train-ssl must fail cleanly
+    ortho_dir = ortho_out.parent
+    res_slice_bad = runner.invoke(
+        app,
+        [
+            "slice",
+            "--images-dir",
+            str(ortho_dir),
+            "--output-dir",
+            str(tmp_path / "slices_bad"),
+        ],
+    )
+    assert res_slice_bad.exit_code != 0
+    assert "raw UAV" in res_slice_bad.output or "prohibited" in res_slice_bad.output
+
+    res_ssl_bad = runner.invoke(
+        app,
+        [
+            "train-ssl",
+            "--data-dir",
+            str(ortho_dir),
+            "--output-dir",
+            str(tmp_path / "ssl_bad"),
+            "--method",
+            "embed",
+            "--epochs",
+            "1",
+        ],
+    )
+    assert res_ssl_bad.exit_code != 0
+    assert "raw UAV" in res_ssl_bad.output or "prohibited" in res_ssl_bad.output
+
+    # 4. Propagate from View 0 and keep seed labels only on the first 2 raw UAV views
+    res_prop = runner.invoke(
+        app,
+        [
+            "propagate",
+            "--images-dir",
+            str(images_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--annotations-dir",
+            str(ann_dir),
+            "--ortho",
+            str(ortho_out),
+        ],
+    )
+    assert res_prop.exit_code == 0, res_prop.output
+
+    # Ensure sidecars exist only for img_000.jpg and img_001.jpg
+    for i in range(2, 6):
+        p = ann_dir / f"img_{i:03d}.json"
+        if p.exists():
+            p.unlink()
+
+    assert (ann_dir / "img_000.json").is_file()
+    assert (ann_dir / "img_001.json").is_file()
+    assert not (ann_dir / "img_002.json").exists()
+
+    # 5. Slices the labeled raw UAV subset and runs train-model (Iteration 1)
+    subset_dir = tmp_path / "subset_raw"
+    subset_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("img_000.jpg", "img_001.jpg"):
+        shutil.copy(images_dir / name, subset_dir / name)
+    for name in ("img_000.json", "img_001.json"):
+        shutil.copy(ann_dir / name, subset_dir / name)
+
+    slices_iter1 = tmp_path / "slices_iter1"
+    res_slice1 = runner.invoke(
+        app,
+        [
+            "slice",
+            "--images-dir",
+            str(subset_dir),
+            "--output-dir",
+            str(slices_iter1),
+            "--slice-sizes",
+            "160",
+            "--overlap",
+            "0.2",
+        ],
+    )
+    assert res_slice1.exit_code == 0, res_slice1.output
+
+    model_dir1 = tmp_path / "model_v1"
+    res_train1 = runner.invoke(
+        app,
+        [
+            "train-model",
+            "--slices-dir",
+            str(slices_iter1 / "160"),
+            "--output-dir",
+            str(model_dir1),
+            "--epochs",
+            "3",
+            "--batch-size",
+            "2",
+            "--image-size",
+            "64",
+        ],
+    )
+    assert res_train1.exit_code == 0, res_train1.output
+    model_pt1 = model_dir1 / "model.pt"
+    assert model_pt1.is_file()
+
+    # 6. Prelabel remaining raw UAV images with 3D raycast multi-view consensus
+    res_prelabel = runner.invoke(
+        app,
+        [
+            "prelabel",
+            "--images-dir",
+            str(images_dir),
+            "--model",
+            str(model_pt1),
+            "--annotations-dir",
+            str(ann_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--confidence-threshold",
+            "0.30",
+            "--only-unlabeled",
+        ],
+    )
+    assert res_prelabel.exit_code == 0, res_prelabel.output
+    assert "Prelabeled Images" in res_prelabel.output
+
+    # 7. Inject a bogus FP polygon on background in img_000.json
+    sc0 = load_sidecar(ann_dir / "img_000.json")
+    bogus_points = np.array([[2.0, 2.0], [22.0, 2.0], [22.0, 22.0], [2.0, 22.0]], dtype=np.float64)
+    bogus_shape = PolygonShape(label="building", points=bogus_points)
+    sc0.polygons.append(bogus_shape)
+    write_sidecar(ann_dir / "img_000.json", sc0)
+
+    # 8. Audit labels: first --flag-only verifying audit_report.json exists and flags issues
+    audit_report = tmp_path / "audit_report.json"
+    res_audit_flag = runner.invoke(
+        app,
+        [
+            "audit-labels",
+            "--images-dir",
+            str(images_dir),
+            "--model",
+            str(model_pt1),
+            "--annotations-dir",
+            str(ann_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--fp-threshold",
+            "0.35",
+            "--report-path",
+            str(audit_report),
+            "--flag-only",
+        ],
+    )
+    assert res_audit_flag.exit_code == 0, res_audit_flag.output
+    assert audit_report.is_file()
+    report_data = json.loads(audit_report.read_text(encoding="utf-8"))
+    assert report_data["summary"]["fp_candidates"] >= 1
+
+    # Verify bogus shape is tagged with audit_fp_candidate
+    sc0_flagged = load_sidecar(ann_dir / "img_000.json")
+    assert any(p.flags.get("audit_fp_candidate", False) for p in sc0_flagged.polygons)
+
+    # 9. Audit labels: run with --auto-correct
+    res_audit_correct = runner.invoke(
+        app,
+        [
+            "audit-labels",
+            "--images-dir",
+            str(images_dir),
+            "--model",
+            str(model_pt1),
+            "--annotations-dir",
+            str(ann_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--report-path",
+            str(audit_report),
+            "--auto-correct",
+        ],
+    )
+    assert res_audit_correct.exit_code == 0, res_audit_correct.output
+    assert "Auto-Corrected Shapes" in res_audit_correct.output
+
+    # Verify bogus FP shape was pruned
+    sc0_clean = load_sidecar(ann_dir / "img_000.json")
+    for p in sc0_clean.polygons:
+        if p.points.shape == bogus_points.shape:
+            assert not np.allclose(p.points, bogus_points)
+
+    # 10. Re-slices all raw UAV images and runs Iteration-2 train-model
+    slices_iter2 = tmp_path / "slices_iter2"
+    res_slice2 = runner.invoke(
+        app,
+        [
+            "slice",
+            "--images-dir",
+            str(images_dir),
+            "--annotations-dir",
+            str(ann_dir),
+            "--output-dir",
+            str(slices_iter2),
+            "--slice-sizes",
+            "160",
+            "--overlap",
+            "0.2",
+        ],
+    )
+    assert res_slice2.exit_code == 0, res_slice2.output
+
+    model_dir2 = tmp_path / "model_v2"
+    res_train2 = runner.invoke(
+        app,
+        [
+            "train-model",
+            "--slices-dir",
+            str(slices_iter2 / "160"),
+            "--output-dir",
+            str(model_dir2),
+            "--epochs",
+            "3",
+            "--batch-size",
+            "2",
+            "--image-size",
+            "64",
+        ],
+    )
+    assert res_train2.exit_code == 0, res_train2.output
+    model_pt2 = model_dir2 / "model.pt"
+    assert model_pt2.is_file()

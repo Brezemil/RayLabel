@@ -6,7 +6,7 @@
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 [![Type Checked: Pyright Strict](https://img.shields.io/badge/pyright-strict-green.svg)](https://github.com/microsoft/pyright)
 
-**RayLabel** is an end-to-end aerial survey photogrammetry and deep learning annotation engine. It bridges high-resolution multi-view drone imagery, incremental Structure-from-Motion (COLMAP), 3D surface meshes (Open3D), live raycast polygon propagation with occlusion culling, georeferenced orthophoto synthesis (GDAL), multi-scale offline tile slicing (SAHI), and DINOv3-first Self-Supervised Learning (SSL) distillation tailored across hardware VRAM tiers.
+**RayLabel** is an end-to-end aerial survey photogrammetry, 3D multi-view annotation propagation, and active-learning segmentation engine. It bridges high-resolution raw drone imagery, incremental Structure-from-Motion (COLMAP), 3D surface meshes (Open3D), live raycast polygon propagation with occlusion culling, georeferenced orthophoto synthesis (GDAL), multi-scale offline tile slicing (SAHI), hardware-tiered DINOv3 Self-Supervised Learning (SSL), and closed-loop active learning with false-positive / false-negative label auditing.
 
 ---
 
@@ -14,44 +14,84 @@
 
 ```mermaid
 flowchart TD
-    subgraph Capture["1. Aerial Survey & Georeferencing"]
-        D[Drone Flights] --> EXIF[EXIF GPS Tags]
-        D --> Imgs[High-Res Aerial Images]
+    subgraph Flight["1. Aerial Survey & Georeferencing"]
+        UAV[Raw UAV Camera Images] --> EXIF[EXIF GPS Tags]
         EXIF --> UTM[WGS84 -> UTM Projection]
     end
 
-    subgraph Photogrammetry["2. Structure-from-Motion & Surface Meshing"]
-        Imgs --> COLMAP[COLMAP Incremental SfM]
+    subgraph SfM["2. 3D Reconstruction & True Orthophoto / DSM"]
+        UAV --> COLMAP[COLMAP Incremental SfM]
         COLMAP --> Sparse[Sparse 3D Reconstruction]
         UTM & Sparse --> Umeyama[Umeyama Similarity Transform]
-        Umeyama --> Georef[Georeferenced Model + georef.json]
-        Georef --> Poisson[Open3D / Poisson Meshing]
-        Poisson --> Mesh[Surface Mesh: mesh.ply]
-        Mesh & Georef --> Ortho[True Orthophoto COG + DSM]
+        Umeyama --> Georef[Georeferenced Sparse Model]
+        Georef --> Poisson[Open3D Surface Meshing]
+        Poisson --> Mesh[3D Mesh: mesh.ply]
+        Mesh & Georef --> OrthoGen[Vertical Raycast & Nadir View Sampling]
+        OrthoGen --> OrthoFile[True Orthophoto COG + DSM / DEM]
     end
 
-    subgraph Annotation["3. Raycast 3D Annotation Propagation"]
-        Labelme[Labelme GUI Canvas] --> UserPoly[User Polygon: View 0]
-        UserPoly & Mesh --> Raycast[Surface Raycaster & Edge Densifier]
+    subgraph Propagate["3. Core Goal: Label Once -> 3D Raycast Propagation"]
+        direction TB
+        Label1[Annotate 1 Raw UAV View or Orthophoto] --> Densify[Edge Densifier over 3D Relief]
+        Densify --> Raycast[Surface Raycast onto Mesh / DSM]
         Raycast --> LOS[Reverse Line-of-Sight Occlusion Culling]
-        LOS --> TargetViews[Propagate to Views 1..N]
-        TargetViews --> Sidecars[Atomic Labelme JSON Sidecars]
+        LOS --> AutoProject[Project Polygons to ALL Overlapping Raw UAV Views]
+        AutoProject --> Sidecars[Atomic Labelme JSON Sidecars]
     end
 
-    subgraph Slicing["4. Offline Multi-Scale Slicing"]
-        Imgs & Ortho & Sidecars --> SAHI[SAHI Multi-Scale Grid Slicer]
-        SAHI --> ShapelyClip[Shapely Polygon Clipping]
-        ShapelyClip --> TilePyramid[Tile Pyramids: 512px, 1024px]
-        TilePyramid --> COCO[Standardized COCO Dataset]
+    subgraph TrainingInvariant["Strict Raw-UAV Training Invariant"]
+        direction TB
+        UAVOnly[Raw UAV Perspective Frames ONLY]
+        OrthoReject[Orthophotos & DSMs Strictly PROHIBITED]
+        UAVOnly -.->|5-15x multi-view augmentation, no seamline distortion| SAHI
     end
 
-    subgraph SSL["5. Hardware-Tiered DINOv3 SSL & Distillation"]
-        TilePyramid --> VRAM[GPU Tier Profiler: <2GB .. 16GB+]
-        VRAM --> Distill[DINOv3 Teacher -> Student Distillation / Continued SSL]
-        Distill --> Embeddings[L2-Normalized Embedding Bank]
-        Embeddings --> Search[Cosine Nearest-Neighbor Tile Search]
+    subgraph ActiveLearning["4. Active Learning & FP/FN Correction Loop"]
+        Sidecars & UAV --> SAHI[Offline SAHI Grid Slicer]
+        SAHI --> Slices[Sliced Raw UAV Tile Pyramids]
+        Slices --> SSL[raylabel train-ssl: DINOv3 Distillation]
+        SSL --> ModelV1[raylabel train-model: Model Iteration 1]
+        ModelV1 & UAV --> Prelabel[raylabel prelabel: Inference + 3D Consensus]
+        Prelabel --> Audit[raylabel audit-labels: Flag FP & FN Candidates]
+        Audit --> Fix[Review in GUI or raylabel audit-labels --auto-correct]
+        Fix --> Slices2[Re-slice Corrected Full Raw UAV Dataset]
+        Slices2 --> ModelV2[raylabel train-model: Model Iteration 2]
     end
 ```
+
+---
+
+## Core Invariants & Architectural Foundations
+
+### 1. Core Goal: Label Once, Auto-Label Overlapping Views via 3D Raycasting
+In aerial survey photogrammetry, standard 2D annotation requires human annotators to repeatedly draw identical bounding polygons across dozens of overlapping oblique drone frames. 
+
+**RayLabel eliminates this redundancy entirely:**
+1. The user annotates a polygon on **a single raw UAV perspective frame** (or directly onto the georeferenced orthophoto).
+2. RayLabel densifies the polygon boundary edges into 3D relief samples and casts rays through the calibrated camera model onto the Open3D triangle mesh / DSM surface.
+3. For every other camera in the survey, RayLabel performs **reverse line-of-sight (LOS) occlusion testing** ($t_{\text{hit}} \ge D - \epsilon$) to ensure hills, walls, or roof ridges do not occlude the geometry.
+4. Unoccluded contours are clipped against camera viewport bounds with Shapely, simplified via Douglas-Peucker ($\tau = 1.0\text{ px}$), and saved as atomic Labelme JSON sidecars (`img_xxx.json`) linked by a shared 3D group ID.
+
+### 2. Strict Raw-UAV Training Invariant: Why Never Train on Orthophotos?
+All model training, slicing, self-supervised distillation, pre-labeling, and label auditing in RayLabel (**`slice`**, **`train-ssl`**, **`train-model`**, **`prelabel`**, **`audit-labels`**) operate **strictly on raw UAV perspective camera frames**. Orthophotos and DSMs are prohibited and rejected automatically.
+
+| Dimension | Orthophoto / DSM Training (Prohibited) | Raw UAV Perspective Training (RayLabel Invariant) |
+| :--- | :--- | :--- |
+| **Seamline Discontinuities** | Severe seamline polygon cuts, color blending mismatches, and tearing across roofs | Zero seamlines; continuous, pristine camera sensor captures |
+| **Perspective Distortion** | Building-lean stretching, rubber-sheet smearing, and occluded facade ghosting | Natural perspective projection preserving real optical sensor MTF |
+| **Multi-View Augmentation** | Collapsed into a single flattened synthetic nadir image | **5×–15× natural multi-view data augmentation** per 3D object from different angles and sun azimuths |
+| **Target Task Alignment** | Unusable for real-time onboard drone inference during live flights | Directly matches onboard camera viewpoints and oblique perspectives |
+
+### 3. Closed-Loop Active Learning & FP/FN Auditing
+Training high-accuracy segmentation models on aerial surveys is an iterative active-learning workflow:
+- **Seed Annotation & 3D Raycasting:** Annotate a small seed subset (10–20% of raw views or the orthophoto). Raycasting propagates polygons to overlapping camera views.
+- **Iteration-1 Training:** Slicing the labeled raw UAV subset offline into multi-scale tile pyramids and training a DINOv3-distilled model (`train-ssl` $\to$ `train-model`).
+- **Semi-Supervised Pre-Labeling (`prelabel`):** The model runs sliding-window inference across the remaining unlabeled raw UAV images. Crucially, predictions with multi-view 3D raycast consensus across overlapping cameras are accepted with high confidence.
+- **Label Auditing (`audit-labels`):** Audits both human and prelabeled annotations across the raw UAV dataset:
+  - **False Positive (FP) Detection:** Annotations where model foreground probability is below threshold ($\tau_{\text{FP}} = 0.35$) **and** lacking 3D multi-view consensus are flagged as `audit_fp_candidate`.
+  - **False Negative (FN) Detection:** High-confidence model predictions ($\tau_{\text{FN}} = 0.60$) or 3D multi-view consensus projections with no matching existing polygon are flagged as `audit_fn_candidate`.
+- **Review or Auto-Correction:** Review flagged shapes inside `raylabel annotate` or execute `--auto-correct` to strip FPs and promote FNs to verified labels.
+- **Iteration-2 Retraining:** Re-slice the full dataset and train Model Iteration 2 on the expanded, verified dataset.
 
 ---
 
@@ -135,16 +175,117 @@ RayLabel automatically detects device VRAM at runtime and configures optimal tra
 
 ---
 
-## Installation
+## Prerequisites, Manual Installation & API Keys
 
-RayLabel uses [Pixi](https://pixi.sh) to provide a hermetic, reproducible environment across Windows (`win-64`) and Linux (`linux-64`) with CUDA-accelerated builds of COLMAP, Open3D, GDAL, and PyTorch.
+### 1. Manual Prerequisites
+Before running RayLabel, ensure the following are installed on your host system:
+1. **Pixi Package Manager:** RayLabel relies on [Pixi](https://pixi.sh) to isolate CUDA C++ extensions, GDAL, COLMAP, and Open3D:
+   - **Linux / macOS:**
+     ```bash
+     curl -fsSL https://pixi.sh/install.sh | bash
+     ```
+   - **Windows (PowerShell):**
+     ```powershell
+     iwr -useb https://pixi.sh/install.ps1 | iex
+     # or via winget:
+     winget install prefix-dev.pixi
+     ```
+2. **NVIDIA GPU Driver:** A CUDA 12+ or 13+ compatible display driver. (If running on a CPU-only host, RayLabel automatically activates the `cpu` execution tier).
+3. **Optional GitHub CLI (`gh`):** If automating PR submissions, install `gh` and authenticate via `gh auth login`.
 
+### 2. Environment Installation
+Clone the repository and install all dependencies:
 ```bash
 git clone https://github.com/Brezemil/RayLabel.git
 cd RayLabel
-
-# Install all dependencies and activate environment
 pixi install
+```
+
+### 3. API Keys & Hugging Face Tokens (`HF_TOKEN`)
+RayLabel integrates Meta's state-of-the-art DINOv3 vision foundation models (`facebook/dinov3-vits16-pretrain-lvd1689m` and `facebook/dinov3-vitb16-pretrain-lvd1689m`).
+- These weights are gated on Hugging Face. Request access in one click at:
+  [Hugging Face Meta DINOv3 ViT-S/16](https://huggingface.co/facebook/dinov3-vits16-pretrain-lvd1689m)
+- Export your Hugging Face User Access Token:
+  ```bash
+  export HF_TOKEN="hf_your_token_here"
+  # On Windows PowerShell:
+  $env:HF_TOKEN="hf_your_token_here"
+  ```
+  Or place `HF_TOKEN=hf_...` inside a `.env` file in the workspace root.
+- **Offline Fallback Guarantee:** If `HF_TOKEN` is omitted or network connectivity is disabled, RayLabel **automatically falls back** to a local Vision Transformer / ResNet / MobileNet backbone with zero errors. The entire pipeline remains 100% operational offline without any API keys.
+
+### 4. Optional YOLO Feature Environment
+Due to AGPL-3.0 licensing constraints, `ultralytics` YOLO models are isolated in an optional Pixi feature:
+```bash
+pixi install -e yolo
+```
+
+---
+
+## End-to-End Example: Orthophoto & DEM Creation $\to$ 3D Raycast Labeling $\to$ Iterative Model Pre-Labeling & FP/FN Correction
+
+The following walkthrough demonstrates the complete 8-stage photogrammetric annotation and active-learning lifecycle on a raw drone survey.
+
+### Stage 1: 3D Reconstruction, UTM Georeferencing & True Orthophoto / DSM
+Generate the 3D surface mesh and georeference camera positions from EXIF GPS coordinates:
+```bash
+# 1. Structure-from-Motion and Poisson 3D Surface Meshing
+pixi run raylabel reconstruct --images-dir data/survey/images --workspace data/survey
+
+# 2. UTM Georeferencing via Umeyama Similarity Transform
+pixi run raylabel georef --sparse-dir data/survey/sparse/0 --images-dir data/survey/images --output-dir data/survey/sparse_utm
+
+# 3. True Orthophoto & DSM (Digital Surface Model) Generation
+pixi run raylabel ortho --workspace data/survey --output data/survey/ortho.tif --resolution 0.05
+```
+
+### Stage 2: Seed Labeling & Automatic 3D Multi-View Raycast Propagation
+Label a single raw UAV image in the Labelme GUI (or label the orthophoto) and automatically propagate polygons to all overlapping raw UAV views:
+```bash
+# Option A: Interactive Labelme GUI with real-time 3D raycast propagation
+pixi run raylabel annotate --images-dir data/survey/images --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0
+
+# Option B: Batch headless propagation from existing seed sidecars or from orthophoto labels
+pixi run raylabel propagate --images-dir data/survey/images --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0 --ortho data/survey/ortho.tif
+```
+
+### Stage 3: Slicing Labeled Raw UAV Subset & Model Training (Iteration 1)
+Pre-slice the labeled raw UAV perspective images into multi-scale tile pyramids and train the supervised model:
+```bash
+# Slicing operates strictly on raw UAV perspective images (orthophotos are excluded)
+pixi run raylabel slice --images-dir data/survey/images --annotations-dir data/survey/annotations --output-dir data/slices_v1 --slice-sizes 512 --overlap 0.2
+
+# Pretrain self-supervised representations or distill DINOv3 into lightweight student
+pixi run raylabel train-ssl --data-dir data/slices_v1/512 --output-dir checkpoints/ssl --method distill --epochs 10
+
+# Train Supervised Segmentation Model (Iteration 1)
+pixi run raylabel train-model --slices-dir data/slices_v1/512 --output-dir checkpoints/model_v1 --ssl-checkpoint checkpoints/ssl/backbone.pt --epochs 8
+```
+
+### Stage 4: Model Iteration 1 — Pre-Labeling Remaining Raw UAV Images
+Pre-label the remaining raw UAV images with sliding-window inference and 3D raycast multi-view consensus:
+```bash
+pixi run raylabel prelabel --images-dir data/survey/images --model checkpoints/model_v1/model.pt --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0 --confidence-threshold 0.50 --only-unlabeled
+```
+
+### Stage 5: Auditing & Correcting False Positives (FP) & False Negatives (FN)
+Audit all raw UAV images to flag low-confidence annotations lacking 3D consensus as False Positives, and identify missed objects as False Negatives:
+```bash
+# 1. Audit and generate audit_report.json (Flag-only mode)
+pixi run raylabel audit-labels --images-dir data/survey/images --model checkpoints/model_v1/model.pt --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0 --fp-threshold 0.35 --fn-threshold 0.60 --flag-only
+
+# 2. Review flagged shapes in Labelme GUI or run automated correction
+pixi run raylabel audit-labels --images-dir data/survey/images --model checkpoints/model_v1/model.pt --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0 --auto-correct
+```
+
+### Stage 6: Model Iteration 2 — Retraining on Full Verified Dataset
+Re-slice the entire cleaned, verified dataset and train Model Iteration 2:
+```bash
+# Re-slice full dataset
+pixi run raylabel slice --images-dir data/survey/images --annotations-dir data/survey/annotations --output-dir data/slices_v2 --slice-sizes 512 --overlap 0.2
+
+# Train Supervised Segmentation Model (Iteration 2)
+pixi run raylabel train-model --slices-dir data/slices_v2/512 --output-dir checkpoints/model_v2 --ssl-checkpoint checkpoints/ssl/backbone.pt --epochs 12
 ```
 
 ---
@@ -153,58 +294,22 @@ pixi install
 
 Both `raylabel <command>` and `python -m raylabel <command>` are supported.
 
-### 1. Hardware Inspection
-```bash
-pixi run gpu-info
-```
-
-### 2. Fetch Sample Survey Dataset
-Generate a deterministic synthetic aerial survey dataset with 8 camera views, 3D building mesh, EXIF GPS coordinates, and ground truth roof polygon annotation:
-```bash
-pixi run raylabel fetch-sample --output-dir data/sample --num-images 8 --image-size 512 --synthetic
-```
-
-### 3. Georeference Reconstruction to UTM
-Align COLMAP camera centers to real-world UTM coordinates using EXIF GPS fixes:
-```bash
-pixi run raylabel georef --sparse-dir data/sample/sparse/0 --images-dir data/sample/images --output-dir data/sample/sparse_utm
-```
-
-### 4. Generate True Orthophoto & DSM
-Raycast vertical rays onto the mesh, sample unoccluded nadir camera views, and generate a Cloud-Optimized GeoTIFF:
-```bash
-pixi run raylabel ortho --workspace data/sample --output data/sample/ortho.tif --resolution 0.05
-```
-
-### 5. Propagate Annotations
-Raycast building roof annotations from the first view across all overlapping drone views with reverse line-of-sight occlusion testing:
-```bash
-pixi run raylabel propagate --images-dir data/sample/images --mesh data/sample/mesh.ply --colmap-dir data/sample/sparse/0
-```
-
-### 6. Interactive Labelme Annotation GUI
-Launch the RayLabel-enhanced Labelme editor. Drawing or moving any polygon automatically raycasts and propagates it across all views:
-```bash
-pixi run raylabel annotate --images-dir data/sample/images --mesh data/sample/mesh.ply --colmap-dir data/sample/sparse/0
-```
-
-### 7. Multi-Scale Offline Slicing
-Slice drone frames into overlapping 512×512 and 1024×1024 tile pyramids with Shapely polygon clipping:
-```bash
-pixi run raylabel slice --images-dir data/sample/images --annotations-dir data/sample/annotations --output-dir data/slices --slice-sizes 512 --slice-sizes 1024 --overlap 0.2
-```
-
-### 8. Self-Supervised Learning & Distillation
-Run self-supervised representation learning or distillation:
-```bash
-pixi run raylabel train-ssl --data-dir data/slices/512 --output-dir checkpoints/ssl --epochs 10
-```
-
-### 9. Nearest-Neighbor Semantic Tile Search
-Query precomputed embedding bank for visually and semantically similar tiles:
-```bash
-pixi run raylabel similar --embeddings checkpoints/ssl/embeddings.pt --query data/slices/512/images/tile_000.png --top-k 5
-```
+| Command | Purpose |
+| :--- | :--- |
+| `raylabel gpu-info` | Inspect GPU hardware, detected VRAM, and GPU tier execution profiles. |
+| `raylabel fetch-sample` | Download sample drone dataset or generate deterministic synthetic drone survey. |
+| `raylabel reconstruct` | Run incremental COLMAP SfM and Open3D Poisson surface meshing. |
+| `raylabel georef` | Align reconstruction to real-world UTM coordinates using EXIF GPS fixes. |
+| `raylabel ortho` | Raycast vertical rays to build DSM and synthesize a Cloud-Optimized True Orthophoto. |
+| `raylabel annotate` | Launch interactive Labelme GUI with real-time 3D raycast propagation. |
+| `raylabel propagate` | Headless batch 3D raycast propagation across camera views (supports `--ortho`). |
+| `raylabel slice` | Multi-scale SAHI grid tiling on raw UAV frames with Shapely polygon clipping. |
+| `raylabel train-ssl` | Self-supervised learning and DINOv3 knowledge distillation across GPU tiers. |
+| `raylabel train-model` | Supervised segmentation model training on sliced raw UAV tile pyramids. |
+| `raylabel prelabel` | Pre-label unlabeled raw UAV images with sliding-window inference & 3D consensus. |
+| `raylabel audit-labels` | Flag & correct False Positive (FP) and False Negative (FN) annotations across raw images. |
+| `raylabel embed` | Extract L2-normalized feature embeddings from tiles into `embeddings.pt`. |
+| `raylabel similar` | Nearest-neighbor tile retrieval ranked by cosine similarity. |
 
 ---
 

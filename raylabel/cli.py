@@ -10,6 +10,9 @@ Provides commands for:
 * Batch headless polygon propagation across views (propagate)
 * Offline multi-scale SAHI slicing and COCO dataset export (slice)
 * DINOv3-first SSL distillation and training (train-ssl)
+* Supervised segmentation model training (train-model)
+* Semi-supervised pre-labeling with 3D consensus (prelabel)
+* Label and FP/FN prediction auditing (audit-labels)
 * Frozen embedding extraction (embed)
 * Cosine similarity nearest neighbor search (similar)
 """
@@ -37,11 +40,17 @@ from raylabel.photogrammetry.sample_data import (
 )
 from raylabel.slicing.slicer import SliceConfig, list_images, slice_dataset
 from raylabel.tiers import PROFILES, GpuTier, resolve_profile
-from raylabel.training.trainer import (
+from raylabel.training import (
+    AuditConfig,
+    PrelabelConfig,
     SslConfig,
     SslMethod,
+    SupervisedConfig,
+    audit_dataset_labels,
+    prelabel_raw_images,
     query_similar,
     train_ssl,
+    train_supervised_model,
 )
 
 app = typer.Typer(
@@ -455,6 +464,13 @@ def propagate(
             help="Directory for Labelme JSON sidecars (defaults to images_dir).",
         ),
     ] = None,
+    ortho_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--ortho",
+            help="Optional georeferenced orthophoto.tif whose sidecar labels will be raycast onto the 3D mesh and propagated into all overlapping raw UAV views.",
+        ),
+    ] = None,
     densify_step: Annotated[
         float,
         typer.Option(
@@ -491,6 +507,7 @@ def propagate(
         engine=engine,
         images_dir=images_dir,
         annotations_dir=annotations_dir,
+        ortho_path=ortho_path,
     )
 
     table = Table(title="Polygon Propagation Summary")
@@ -509,7 +526,7 @@ def slice_cmd(
         typer.Option(
             "--images-dir",
             "-i",
-            help="Directory containing full-resolution images or orthophotos.",
+            help="Directory containing full-resolution raw UAV aerial survey images (orthophotos and DSM/DEM rasters are excluded).",
         ),
     ],
     annotations_dir: Annotated[
@@ -551,11 +568,19 @@ def slice_cmd(
         ),
     ] = None,
 ) -> None:
-    """Slice images and orthophotos into multi-scale tiles with polygon clipping."""
+    """Slice raw UAV aerial survey images into multi-scale tiles with polygon clipping for model training."""
     sizes = slice_sizes if slice_sizes is not None else [512, 1024]
     images = list_images(images_dir)
     if not images:
-        console.print(f"[bold red]Error: No images found in {images_dir}[/bold red]")
+        all_rasters = list_images(images_dir, include_derived=True)
+        if all_rasters:
+            console.print(
+                f"[bold red]Error: No valid raw UAV images found in {images_dir}. "
+                f"Model training and slicing operate strictly on raw UAV perspective imagery; "
+                f"orthophotos and DSMs are prohibited.[/bold red]"
+            )
+        else:
+            console.print(f"[bold red]Error: No images found in {images_dir}[/bold red]")
         raise typer.Exit(code=1)
 
     console.print(
@@ -691,7 +716,11 @@ def train_ssl_cmd(
         max_samples=max_samples,
     )
     console.print(f"[bold]Starting SSL training on {data_dir}...[/bold]")
-    summary = train_ssl(config)
+    try:
+        summary = train_ssl(config)
+    except ValueError as exc:
+        console.print(f"[bold red]Error: {exc}[/bold red]")
+        raise typer.Exit(code=1) from None
 
     table = Table(title="SSL Training / Feature Extraction Summary")
     table.add_column("Property", style="cyan")
@@ -829,6 +858,295 @@ def similar(
     for rank, (tile_path, score) in enumerate(results, start=1):
         table.add_row(str(rank), tile_path, f"{score:.4f}")
 
+    console.print(table)
+
+
+@app.command("train-model")
+def train_model(
+    slices_dir: Annotated[
+        Path,
+        typer.Option(
+            "--slices-dir",
+            "-d",
+            help="Directory containing sliced raw UAV tile pyramids.",
+        ),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            help="Directory to save trained supervised segmentation model checkpoint.",
+        ),
+    ] = Path("checkpoints/model_v1"),
+    ssl_checkpoint: Annotated[
+        Path | None,
+        typer.Option(
+            "--ssl-checkpoint",
+            help="Optional path to pre-trained SSL backbone checkpoint (backbone.pt).",
+        ),
+    ] = None,
+    gpu_tier: Annotated[
+        GpuTier | None,
+        typer.Option(
+            "--gpu-tier",
+            help="Override GPU tier profile.",
+        ),
+    ] = None,
+    epochs: Annotated[
+        int,
+        typer.Option(
+            "--epochs",
+            "-e",
+            help="Number of supervised training epochs.",
+        ),
+    ] = 8,
+    batch_size: Annotated[
+        int | None,
+        typer.Option(
+            "--batch-size",
+            help="Batch size (overrides tier default if specified).",
+        ),
+    ] = None,
+    lr: Annotated[
+        float,
+        typer.Option(
+            "--lr",
+            help="Learning rate for AdamW optimizer.",
+        ),
+    ] = 1e-3,
+    image_size: Annotated[
+        int,
+        typer.Option(
+            "--image-size",
+            help="Tile training resolution in pixels.",
+        ),
+    ] = 224,
+) -> None:
+    """Train supervised segmentation model on sliced raw UAV tiles with polygon sidecars."""
+    config = SupervisedConfig(
+        slices_dir=slices_dir,
+        output_dir=output_dir,
+        ssl_checkpoint=ssl_checkpoint,
+        gpu_tier=gpu_tier,
+        epochs=epochs,
+        batch_size=batch_size,
+        lr=lr,
+        image_size=image_size,
+    )
+    console.print(f"[bold]Training supervised segmentation model on {slices_dir}...[/bold]")
+    try:
+        summary = train_supervised_model(config)
+    except ValueError as exc:
+        console.print(f"[bold red]Error: {exc}[/bold red]")
+        raise typer.Exit(code=1) from None
+
+    table = Table(title="Supervised Segmentation Model Training Summary")
+    table.add_column("Property", style="cyan")
+    table.add_column("Value", style="green")
+    table.add_row("Model Path", str(summary.model_path))
+    table.add_row("Total Raw UAV Tiles", str(summary.num_tiles))
+    table.add_row("Labeled Tiles", str(summary.num_labeled_tiles))
+    table.add_row("Classes", ", ".join(summary.classes))
+    table.add_row("Epochs", str(summary.epochs))
+    table.add_row("Final Loss", f"{summary.final_loss:.4f}")
+    console.print(table)
+
+
+@app.command("prelabel")
+def prelabel(
+    images_dir: Annotated[
+        Path,
+        typer.Option(
+            "--images-dir",
+            "-i",
+            help="Directory containing full-resolution raw UAV aerial survey images.",
+        ),
+    ],
+    model: Annotated[
+        Path,
+        typer.Option(
+            "--model",
+            "-m",
+            help="Path to trained supervised segmentation model checkpoint (model.pt).",
+        ),
+    ],
+    annotations_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--annotations-dir",
+            "-a",
+            help="Directory for Labelme JSON sidecars (defaults to images_dir).",
+        ),
+    ] = None,
+    mesh: Annotated[
+        Path | None,
+        typer.Option(
+            "--mesh",
+            help="Optional path to 3D surface mesh (mesh.ply) for 3D raycast multi-view consensus.",
+        ),
+    ] = None,
+    colmap_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--colmap-dir",
+            help="Optional path to COLMAP sparse model directory for multi-view geometry.",
+        ),
+    ] = None,
+    confidence_threshold: Annotated[
+        float,
+        typer.Option(
+            "--confidence-threshold",
+            help="Minimum prediction confidence threshold for polygon contour extraction.",
+        ),
+    ] = 0.50,
+    min_area_px: Annotated[
+        float,
+        typer.Option(
+            "--min-area-px",
+            help="Minimum contour area in pixels to keep.",
+        ),
+    ] = 25.0,
+    only_unlabeled: Annotated[
+        bool,
+        typer.Option(
+            "--only-unlabeled/--all-images",
+            help="Only generate predictions for images lacking manual polygon annotations.",
+        ),
+    ] = True,
+) -> None:
+    """Pre-label raw UAV images using model inference and optional 3D raycast consensus."""
+    config = PrelabelConfig(
+        images_dir=images_dir,
+        model_path=model,
+        annotations_dir=annotations_dir,
+        mesh_path=mesh,
+        colmap_dir=colmap_dir,
+        confidence_threshold=confidence_threshold,
+        min_area_px=min_area_px,
+        only_unlabeled=only_unlabeled,
+    )
+    console.print(f"[bold]Pre-labeling raw UAV images in {images_dir} with {model}...[/bold]")
+    try:
+        summary = prelabel_raw_images(config)
+    except ValueError as exc:
+        console.print(f"[bold red]Error: {exc}[/bold red]")
+        raise typer.Exit(code=1) from None
+
+    table = Table(title="Model Pre-Labeling Summary")
+    table.add_column("Property", style="cyan")
+    table.add_column("Count", style="green", justify="right")
+    table.add_row("Processed Raw Images", str(summary.processed_images))
+    table.add_row("Prelabeled Images", str(summary.prelabeled_images))
+    table.add_row("Model Predicted Polygons", str(summary.predicted_polygons))
+    table.add_row("3D Raycast Consensus Polygons", str(summary.raycast_propagated_polygons))
+    console.print(table)
+
+
+@app.command("audit-labels")
+def audit_labels(
+    images_dir: Annotated[
+        Path,
+        typer.Option(
+            "--images-dir",
+            "-i",
+            help="Directory containing raw UAV aerial survey images.",
+        ),
+    ],
+    model: Annotated[
+        Path,
+        typer.Option(
+            "--model",
+            "-m",
+            help="Path to trained segmentation model checkpoint (model.pt).",
+        ),
+    ],
+    annotations_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--annotations-dir",
+            "-a",
+            help="Directory for Labelme JSON sidecars (defaults to images_dir).",
+        ),
+    ] = None,
+    mesh: Annotated[
+        Path | None,
+        typer.Option(
+            "--mesh",
+            help="Optional path to 3D surface mesh (mesh.ply) for 3D consensus verification.",
+        ),
+    ] = None,
+    colmap_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--colmap-dir",
+            help="Optional path to COLMAP sparse model directory.",
+        ),
+    ] = None,
+    fp_threshold: Annotated[
+        float,
+        typer.Option(
+            "--fp-threshold",
+            help="Model probability threshold below which a polygon without 3D consensus is flagged as FP.",
+        ),
+    ] = 0.35,
+    fn_threshold: Annotated[
+        float,
+        typer.Option(
+            "--fn-threshold",
+            help="Model confidence threshold above which an unlabeled region is flagged as FN.",
+        ),
+    ] = 0.60,
+    iou_threshold: Annotated[
+        float,
+        typer.Option(
+            "--iou-threshold",
+            help="IoU overlap threshold for matching annotations against model predictions or 3D consensus.",
+        ),
+    ] = 0.20,
+    auto_correct: Annotated[
+        bool,
+        typer.Option(
+            "--auto-correct/--flag-only",
+            help="Automatically remove FP candidate shapes and accept FN / prelabeled shapes as verified.",
+        ),
+    ] = False,
+    report_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--report-path",
+            help="Custom path to save audit_report.json (defaults to images_dir/audit_report.json).",
+        ),
+    ] = None,
+) -> None:
+    """Audit raw UAV images to flag and optionally correct False Positive and False Negative annotations."""
+    config = AuditConfig(
+        images_dir=images_dir,
+        model_path=model,
+        annotations_dir=annotations_dir,
+        mesh_path=mesh,
+        colmap_dir=colmap_dir,
+        fp_prob_threshold=fp_threshold,
+        fn_prob_threshold=fn_threshold,
+        iou_threshold=iou_threshold,
+        auto_correct=auto_correct,
+        report_path=report_path,
+    )
+    console.print(f"[bold]Auditing labels across raw UAV images in {images_dir}...[/bold]")
+    try:
+        summary = audit_dataset_labels(config)
+    except ValueError as exc:
+        console.print(f"[bold red]Error: {exc}[/bold red]")
+        raise typer.Exit(code=1) from None
+
+    table = Table(title="Dataset Label Audit Summary")
+    table.add_column("Property", style="cyan")
+    table.add_column("Value", style="green")
+    table.add_row("Audited Raw Images", str(summary.audited_images))
+    table.add_row("False Positive (FP) Candidates", str(summary.fp_candidates))
+    table.add_row("False Negative (FN) Candidates", str(summary.fn_candidates))
+    table.add_row("Auto-Corrected Shapes", str(summary.corrected_shapes))
+    table.add_row("Audit Report Path", str(summary.report_path))
     console.print(table)
 
 
