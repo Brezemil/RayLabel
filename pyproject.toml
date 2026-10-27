@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "raylabel"
+version = "0.1.0"
+description = "Multi-view drone photogrammetry, raycast annotation propagation, slicing and DINOv3-first SSL"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+
+[project.scripts]
+raylabel = "raylabel.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["raylabel"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["typings", ".pixi", "docs/knowledge_base"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "N", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.pep8-naming]
+# Matrix names (K, R) are conventional in projective geometry.
+extend-ignore-names = ["K", "R", "K_*", "R_*", "P", "N", "M", "T", "X", "Y", "Z"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.pyright]
+include = ["raylabel", "scripts", "tests"]
+exclude = ["**/__pycache__", ".pixi"]
+stubPath = "typings"
+typeCheckingMode = "strict"
+reportMissingTypeStubs = false
+pythonVersion = "3.12"
+venvPath = ".pixi/envs"
+venv = "default"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "gpu: requires a CUDA GPU",
+    "network: requires internet access",
+    "slow: long-running",
+]

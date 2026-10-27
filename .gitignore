@@ -179,3 +179,41 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+# ---------------------------------------------------------------------------
+# RayLabel
+# ---------------------------------------------------------------------------
+# Environments & tooling
+.pixi/
+.pyright/
+*.egg-info/
+
+# Raw & processed datasets
+data/
+workspace/
+*.tif
+*.tiff
+*.JPG
+*.jpg
+*.jpeg
+*.PNG
+*.png
+!docs/**/*.png
+
+# Photogrammetry & meshes
+*.ply
+*.obj
+*.mtl
+*.bin
+*.db
+
+# Model weights & artifacts
+checkpoints/
+runs/
+lightning_logs/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Documentation raw scrapes
+docs/knowledge_base/raw/
