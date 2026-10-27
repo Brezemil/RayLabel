@@ -1,0 +1,73 @@
+[workspace]
+name = "raylabel"
+version = "0.1.0"
+description = "Multi-view drone photogrammetry, raycast annotation propagation, slicing and DINOv3-first SSL"
+authors = ["Brezemil"]
+channels = ["conda-forge"]
+platforms = [
+  { platform = "win-64", cuda = "13" },
+  { platform = "linux-64", cuda = "13" },
+]
+
+[dependencies]
+python = "3.12.*"
+# Photogrammetry / geo (conda-forge CUDA builds where available)
+colmap = "4.2.*"
+pycolmap = "4.2.*"
+open3d = ">=0.19"
+gdal = ">=3.10"
+libgdal-core = "*"
+pyproj = ">=3.6"
+shapely = ">=2.0"
+numpy = ">=2.0"
+pillow = ">=10"
+opencv = ">=4.10"
+exifread = ">=3.0"
+# Deep learning
+pytorch = { version = ">=2.6", build = "cuda*" }
+torchvision = ">=0.21"
+lightning = ">=2.4"
+transformers = ">=4.56"
+huggingface_hub = ">=0.34"
+safetensors = "*"
+# CLI / tooling
+typer = ">=0.12"
+rich = ">=13.7"
+requests = ">=2.31"
+beautifulsoup4 = ">=4.12"
+markdownify = ">=0.13"
+pytest = ">=8"
+ruff = ">=0.6"
+pyright = ">=1.1.390"
+
+[pypi-dependencies]
+raylabel = { path = ".", editable = true }
+labelme = ">=7.0"
+sahi = ">=0.12"
+lightly = ">=1.5"
+
+[feature.yolo.pypi-dependencies]
+# AGPL-3.0: isolated in an optional environment on purpose.
+ultralytics = ">=8.3"
+
+[environments]
+default = { solve-group = "default" }
+yolo = { features = ["yolo"], solve-group = "default" }
+
+[tasks]
+index-docs = "python scripts/fetch_docs.py"
+fetch-sample = "raylabel fetch-sample"
+reconstruct = "raylabel reconstruct"
+georef = "raylabel georef"
+ortho = "raylabel ortho"
+annotate = "raylabel annotate"
+propagate = "raylabel propagate"
+slice = "raylabel slice"
+train-ssl = "raylabel train-ssl"
+embed = "raylabel embed"
+gpu-info = "raylabel gpu-info"
+lint = "ruff check --fix . && ruff format ."
+lint-check = "ruff check . && ruff format --check ."
+typecheck = "pyright"
+test = "pytest -q"
+check = { depends-on = ["lint-check", "typecheck", "test"] }
