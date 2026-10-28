@@ -39,6 +39,12 @@ flowchart TD
         AutoProject --> Sidecars[Atomic Labelme JSON Sidecars]
     end
 
+    subgraph SpatialSplit["4. Leakage-Free 3D Raycast Spatial Dataset Split"]
+        direction TB
+        Sidecars & Mesh & Georef --> RaySplit[raylabel spatial-split: 3D Raycast Splitter]
+        RaySplit --> Manifest[spatial_split.json: 0 Leaked 3D Objects with Buffer]
+    end
+
     subgraph TrainingInvariant["Strict Raw-UAV Training Invariant"]
         direction TB
         UAVOnly[Raw UAV Perspective Frames ONLY]
@@ -46,8 +52,8 @@ flowchart TD
         UAVOnly -.->|5-15x multi-view augmentation, no seamline distortion| SAHI
     end
 
-    subgraph ActiveLearning["4. Active Learning & FP/FN Correction Loop"]
-        Sidecars & UAV --> SAHI[Offline SAHI Grid Slicer]
+    subgraph ActiveLearning["5. Active Learning, FP/FN Correction & 3D Consensus Evaluation"]
+        Manifest & Sidecars & UAV --> SAHI[Offline SAHI Grid Slicer]
         SAHI --> Slices[Sliced Raw UAV Tile Pyramids]
         Slices --> SSL[raylabel train-ssl: DINOv3 Distillation]
         SSL --> ModelV1[raylabel train-model: Model Iteration 1]
@@ -56,6 +62,8 @@ flowchart TD
         Audit --> Fix[Review in GUI or raylabel audit-labels --auto-correct]
         Fix --> Slices2[Re-slice Corrected Full Raw UAV Dataset]
         Slices2 --> ModelV2[raylabel train-model: Model Iteration 2]
+        ModelV2 & Mesh & Georef --> Eval3D[raylabel eval-3d: 2D + 3D DBSCAN Consensus Grid Search]
+        Eval3D --> EvalPlots[Publication Graphs & Metrics: minpts=1,2,3]
     end
 ```
 
@@ -63,7 +71,7 @@ flowchart TD
 
 ## Quick Overview: Real-World ODM Aerial Dataset Walkthrough
 
-The following step-by-step walkthrough exercises the complete photogrammetry, 3D raycasting, offline slicing, model distillation, pre-labeling, and active-learning audit lifecycle on a real-world OpenDroneMap (ODM) aerial survey.
+The following step-by-step walkthrough exercises the complete photogrammetry, 3D raycasting, leakage-free spatial splitting, offline slicing, model distillation, pre-labeling, active-learning audit, and 3D DBSCAN consensus evaluation lifecycle on a real-world OpenDroneMap (ODM) aerial survey.
 
 ```
 +-------------------------------------------------------------------------------------------------+
@@ -78,13 +86,19 @@ The following step-by-step walkthrough exercises the complete photogrammetry, 3D
 |   [Step 2] Seed Labeling (1 view) ──► 3D Reverse LOS Raycast ──► Sidecars on Overlapping Views  |
 |       │                                                                                         |
 |       ▼                                                                                         |
-|   [Step 3] Offline Multi-Scale SAHI Slicing ──► DINOv3 Distillation ──► Model Iteration 1       |
+|   [Step 3] 3D Raycast Spatial Split (raylabel spatial-split, 0 Leaked Objects)                  |
 |       │                                                                                         |
 |       ▼                                                                                         |
-|   [Step 4] Pre-Label Unlabeled Raw Views ──► 3D Consensus Audit (Flag FP/FN) ──► Auto-Correct   |
+|   [Step 4] Offline SAHI Slicing (--split train) ──► DINOv3 Distillation ──► Model Iteration 1   |
 |       │                                                                                         |
 |       ▼                                                                                         |
-|   [Step 5] Re-slice Cleaned Survey ──► Model Iteration 2 (Retrain on Full Verified Dataset)    |
+|   [Step 5] Pre-Label Unlabeled Raw Views ──► 3D Consensus Audit (Flag FP/FN) ──► Auto-Correct   |
+|       │                                                                                         |
+|       ▼                                                                                         |
+|   [Step 6] Re-slice Cleaned Survey ──► Model Iteration 2 (Retrain on Full Verified Dataset)     |
+|       │                                                                                         |
+|       ▼                                                                                         |
+|   [Step 7] 2D + 3D DBSCAN Consensus Evaluation (raylabel eval-3d across minpts=1, 2, 3)        |
 +-------------------------------------------------------------------------------------------------+
 ```
 
@@ -247,19 +261,58 @@ Every propagated shape carries `flags.propagated = true`, a shared `group_id`, a
 
 ---
 
-### Step 3: Offline Multi-Scale Slicing & Model Iteration 1 (Strictly on Raw UAV Images)
+### Step 3: Leakage-Free 3D Raycast Spatial Dataset Split (`raylabel spatial-split`)
+
+In multi-view UAV aerial photogrammetry, standard random splitting causes severe cross-split data leakage: overlapping camera frames and identical physical 3D objects appear in both training and test sets, inflating accuracy metrics.
+
+RayLabel's `spatial-split` command eliminates 3D data leakage:
+1. Raycasts camera viewports onto the 3D surface mesh to compute continuous ground footprints.
+2. Projects footprint centroids along the survey's dominant horizontal principal axis (via 2D PCA on ground centroids).
+3. Raycasts 2D annotation polygons to 3D and clusters them into unique 3D reference objects using Union-Find (`--object-cluster-eps-m 1.5`).
+4. Enforces a strict 3D Euclidean safety buffer (e.g. `--buffer-m 2.0`) between partitions and excludes shapes observing cross-split 3D objects, strictly guaranteeing **zero cross-split leaked 3D objects**.
+
+```bash
+# Compute leakage-free 3D spatial split with 2-meter safety buffer
+pixi run raylabel spatial-split --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --annotations-dir data/odm_survey/annotations --output data/odm_survey/spatial_split.json --train-ratio 0.70 --val-ratio 0.15 --test-ratio 0.15 --buffer-m 2.0
+```
+
+#### Exact Spatial Split Output: `data/odm_survey/spatial_split.json`
+
+The generated manifest provides partition rosters, footprints, and zero-leakage verification:
+
+```json
+{
+  "train_images": ["img_000.jpg", "img_001.jpg", "img_002.jpg"],
+  "val_images": ["img_003.jpg"],
+  "test_images": ["img_004.jpg"],
+  "buffer_m": 2.0,
+  "leaked_objects_count": 0,
+  "leaked_3d_objects_before_filter": 2,
+  "spatial_axis_vector": [0.9821, 0.1884],
+  "output_path": "data/odm_survey/spatial_split.json",
+  "view_footprints": [ ... ],
+  "object_footprints": [ ... ],
+  "excluded_shape_indices": { ... }
+}
+```
+
+Downstream commands (`slice`, `train-model`, `prelabel`, `audit-labels`, `eval-3d`) accept `--split-file data/odm_survey/spatial_split.json --split train` to restrict execution to non-overlapping partitions.
+
+---
+
+### Step 4: Offline Multi-Scale Slicing & Model Iteration 1 (Partition-Aware)
 
 RayLabel enforces a strict architectural invariant: **all model training occurs exclusively on raw UAV perspective images**. Orthophotos and DSMs are prohibited and rejected automatically.
 
 ```bash
-# 1. Pre-slice raw UAV images into multi-scale tile pyramids (512x512 and 1024x1024)
-pixi run raylabel slice --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --output-dir data/slices_v1 --slice-sizes 512 1024 --overlap 0.2 --task-type segmentation
+# 1. Pre-slice raw UAV train partition into multi-scale tile pyramids (512x512 and 1024x1024)
+pixi run raylabel slice --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --output-dir data/slices_v1 --slice-sizes 512 1024 --overlap 0.2 --split-file data/odm_survey/spatial_split.json --split train --task-type segmentation
 
 # 2. Self-supervised feature distillation from DINOv3 into lightweight student
 pixi run raylabel train-ssl --data-dir data/slices_v1/512 --output-dir checkpoints/ssl --backbone sat493m --method distill --epochs 10
 
-# 3. Train Supervised Segmentation Model (Iteration 1) on the seed subset
-pixi run raylabel train-model --slices-dir data/slices_v1/512 --output-dir checkpoints/model_v1 --ssl-checkpoint checkpoints/ssl/backbone.pt --epochs 8 --task-type segmentation
+# 3. Train Supervised Segmentation Model (Iteration 1) on the seed train partition
+pixi run raylabel train-model --slices-dir data/slices_v1/512 --output-dir checkpoints/model_v1 --ssl-checkpoint checkpoints/ssl/backbone.pt --epochs 8 --split-file data/odm_survey/spatial_split.json --split train --task-type segmentation
 ```
 
 #### Exact Slicing and Training Outputs
@@ -270,7 +323,7 @@ pixi run raylabel train-model --slices-dir data/slices_v1/512 --output-dir check
 
 ---
 
-### Step 4: Pre-Labeling Remaining Raw UAV Images + Auditing & Correcting FP/FN Predictions
+### Step 5: Pre-Labeling Remaining Raw UAV Images + Auditing & Correcting FP/FN Predictions
 
 Active learning leverages the Iteration-1 model to infer annotations across the remaining unlabeled raw UAV images. RayLabel filters predictions using 3D multi-view raycast consensus across overlapping cameras:
 
@@ -335,7 +388,7 @@ The auditing pass generates a structured machine-readable report recording detec
 
 ---
 
-### Step 5: Retraining on the Full Cleaned Raw UAV Dataset
+### Step 6: Retraining on the Full Cleaned Raw UAV Dataset
 
 With false positives purged and false negatives promoted, re-slice the entire cleaned raw UAV dataset and train Model Iteration 2:
 
@@ -353,11 +406,123 @@ pixi run raylabel embed --slices-dir data/slices_v2/512 --output checkpoints/mod
 pixi run raylabel similar --embeddings checkpoints/model_v2/embeddings.pt --query-image data/slices_v2/512/images/slice_0042.png --top-k 5
 ```
 
-#### Final Output Artifacts
+#### Intermediate Output Artifacts
 
 - `checkpoints/model_v2/model.pt`: Production-ready segmentation model achieving superior mIoU and boundary sharpness due to multi-view consistency.
 - `checkpoints/model_v2/embeddings.pt`: Tensor of 384-dimensional or 768-dimensional L2-normalized tile embeddings.
 - Nearest-neighbor retrieval results ranking dataset tiles by visual and semantic similarity for rapid curation.
+
+---
+
+### Step 7: 2D + 3D DBSCAN Consensus Performance Evaluation (`raylabel eval-3d`)
+
+To quantify how multi-view 3D consensus improves detection reliability over single-view 2D inference, RayLabel performs an exhaustive 3D DBSCAN consensus evaluation:
+1. Conducts a complete 3D hyperparameter grid sweep across neighborhood radius $\epsilon \in \{0.5, 1.0, 1.5, 2.0, 3.0, 5.0\}$ meters, confidence thresholds $\tau_{\mathrm{conf}} \in [0.05, 0.95]$ (19 steps), and 3D IoU thresholds $\tau_{\mathrm{IoU}} \in \{0.25, 0.50, 0.75\}$.
+2. Evaluates density thresholds $\min\_samples \in \{1, 2, 3\}$, isolating the noise-rejection power of requiring 2+ or 3+ camera confirmations.
+3. Automatically computes 3D Precision, Recall, F1, mean 3D IoU, Average Precision (AP), and consensus-filtered 2D reprojection F1.
+4. Generates publication-ready vector plots and structured JSON/CSV reports.
+
+```bash
+pixi run raylabel eval-3d --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --model checkpoints/model_v2/model.pt --output-dir eval_3d --split-file data/odm_survey/spatial_split.json
+```
+
+#### Evaluation Directory Tree & Artifacts
+
+```
+eval_3d/
+├── minpts_1/
+│   ├── f1_confidence_curve.png       # F1-Confidence sweep across detection confidences 0.05..0.95
+│   ├── precision_recall_curve.png    # Precision-Recall curve with computed 3D Average Precision (AP)
+│   ├── dbscan_grid_heatmap.png       # 2D heatmap matrix of 3D F1 across eps x IoU thresholds
+│   ├── spatial_clusters_3d.png       # 3D scatter plot of Ground Truth, Consensus Clusters & Noise
+│   ├── metrics_minpts_1.json         # Optimal hyperparameter metrics for min_samples=1
+│   └── grid_search_minpts_1.csv      # Complete grid search parameter sweep log
+├── minpts_2/
+│   ├── f1_confidence_curve.png
+│   ├── precision_recall_curve.png
+│   ├── dbscan_grid_heatmap.png
+│   ├── spatial_clusters_3d.png
+│   ├── metrics_minpts_2.json
+│   └── grid_search_minpts_2.csv
+├── minpts_3/
+│   ├── f1_confidence_curve.png
+│   ├── precision_recall_curve.png
+│   ├── dbscan_grid_heatmap.png
+│   ├── spatial_clusters_3d.png
+│   ├── metrics_minpts_3.json
+│   └── grid_search_minpts_3.csv
+└── summary/
+    ├── minpts_1_2_3_comparison.png  # Multi-panel comparison of minpts=1, 2, 3 vs. 2D baseline
+    ├── eval_3d_summary.csv           # Consolidated comparison across all evaluated settings
+    └── eval_3d_report.json           # Machine-readable evaluation report with overall best parameters
+```
+
+#### Sample Evaluation Summary Report (`eval_3d/summary/eval_3d_report.json`)
+
+```json
+{
+  "timestamp": "2026-10-28T07:15:00.000000+00:00",
+  "baseline_2d": {
+    "precision": 0.8125,
+    "recall": 0.7222,
+    "f1": 0.7647
+  },
+  "overall_best": {
+    "min_samples": 2,
+    "eps": 1.5,
+    "conf_threshold": 0.45,
+    "iou_threshold": 0.5,
+    "f1_3d": 0.9412
+  },
+  "results_by_minpts": {
+    "1": {
+      "best_eps": 1.0,
+      "best_conf_threshold": 0.5,
+      "best_iou_threshold": 0.5,
+      "precision_3d": 0.8889,
+      "recall_3d": 0.8889,
+      "f1_3d": 0.8889,
+      "mean_iou_3d": 0.7421,
+      "ap_3d": 0.895,
+      "precision_2d_consensus": 0.9,
+      "recall_2d_consensus": 0.85,
+      "f1_2d_consensus": 0.8743,
+      "num_clusters": 8,
+      "num_noise_filtered": 2
+    },
+    "2": {
+      "best_eps": 1.5,
+      "best_conf_threshold": 0.45,
+      "best_iou_threshold": 0.5,
+      "precision_3d": 0.9412,
+      "recall_3d": 0.9412,
+      "f1_3d": 0.9412,
+      "mean_iou_3d": 0.8154,
+      "ap_3d": 0.952,
+      "precision_2d_consensus": 0.95,
+      "recall_2d_consensus": 0.9,
+      "f1_2d_consensus": 0.9243,
+      "num_clusters": 8,
+      "num_noise_filtered": 5
+    },
+    "3": {
+      "best_eps": 2.0,
+      "best_conf_threshold": 0.4,
+      "best_iou_threshold": 0.5,
+      "precision_3d": 0.9231,
+      "recall_3d": 0.8571,
+      "f1_3d": 0.8889,
+      "mean_iou_3d": 0.791,
+      "ap_3d": 0.9125,
+      "precision_2d_consensus": 0.945,
+      "recall_2d_consensus": 0.82,
+      "f1_2d_consensus": 0.8781,
+      "num_clusters": 7,
+      "num_noise_filtered": 9
+    }
+  }
+}
+```
 
 ---
 
@@ -612,6 +777,97 @@ $$
 
 Under `--auto-correct`, FN candidates and prelabeled predictions are promoted into verified annotations with `flags: {"verified": true}`.
 
+### 6. Leakage-Free 3D Raycast Spatial Splitting & 3D DBSCAN Consensus Evaluation
+
+#### View Ground Centroid Raycasting & Horizontal Principal Axis
+For each camera view $v$, a uniform $K \times K$ grid of pixel coordinates $\{u_k, v_k\}_{k=1}^{K^2}$ across the image plane is raycast against the 3D surface mesh. Using camera center $C_v$ and world ray directions $d_k = R_v^T d_{\mathrm{cam}, k}$, the surface hit point is:
+
+$$
+P_k = C_v + t_k \, d_k
+$$
+
+The horizontal ground centroid $\bar{P}_v \in \mathbb{R}^2$ is computed by averaging the horizontal coordinates of all unoccluded ray hits:
+
+$$
+\bar{P}_v = \frac{1}{|\mathcal{K}_{\mathrm{hit}}|} \sum_{k \in \mathcal{K}_{\mathrm{hit}}} \begin{bmatrix} P_{k, x} \\ P_{k, y} \end{bmatrix}
+$$
+
+For $N$ views with mean centroid $\mu = \frac{1}{N} \sum_{v=1}^N \bar{P}_v$, the $2 \times 2$ horizontal spatial covariance matrix is:
+
+$$
+\Sigma = \frac{1}{N} \sum_{v=1}^N (\bar{P}_v - \mu)(\bar{P}_v - \mu)^T
+$$
+
+The dominant horizontal principal axis $w_1 \in \mathbb{R}^2$ ($\|w_1\|_2 = 1$) is the eigenvector of $\Sigma$ corresponding to the maximum eigenvalue $\lambda_1$:
+
+$$
+\Sigma \, w_1 = \lambda_1 \, w_1
+$$
+
+Each camera view $v$ is assigned a scalar spatial coordinate along this axis:
+
+$$
+z_v = (\bar{P}_v - \mu)^T w_1
+$$
+
+Sorting views by $z_v$ establishes a contiguous 1D spatial ordering partitioned into non-overlapping index ranges $[0, N_{\mathrm{tr}})$, $[N_{\mathrm{tr}}, N_{\mathrm{tr}} + N_{\mathrm{va}})$, and $[N_{\mathrm{tr}} + N_{\mathrm{va}}, N)$ according to target train, validation, and test split ratios.
+
+#### 3D Object Proximity Clustering & Buffer Enforcement
+2D annotation polygons are raycast onto the mesh to compute 3D object centroids $c_i \in \mathbb{R}^3$. Annotations are grouped into unique 3D reference objects $\mathcal{O}_m$ via Union-Find clustering if their link IDs match or if their 3D Euclidean distance satisfies:
+
+$$
+\|c_i - c_j\|_2 \le \epsilon_{\mathrm{cluster}}
+$$
+
+where $\epsilon_{\mathrm{cluster}} = 1.5\text{ m}$. To prevent cross-split spatial leakage, a 3D Euclidean safety buffer $B$ (default 2.0 m) is enforced between split boundaries:
+
+$$
+\|c_i - c_j\|_2 > B \quad \forall \, \mathcal{O}_i \in \mathrm{Split}_A, \, \mathcal{O}_j \in \mathrm{Split}_B \quad (A \neq B)
+$$
+
+Any shape observing a 3D object that spans multiple splits or lies within buffer distance $B$ of a foreign split is recorded in `excluded_shape_indices` and excluded from training sidecars, guaranteeing:
+
+$$
+N_{\mathrm{leaked}} = 0
+$$
+
+#### 3D DBSCAN Consensus Clustering & Hyperparameter Optimization
+Candidate 2D predictions with model confidence $c_d \ge \tau_{\mathrm{conf}}$ are raycast into 3D, yielding centroid points $p_d \in \mathbb{R}^3$. For each class, 3D DBSCAN groups points using neighborhood radius $\epsilon$ and minimum density threshold $N_{\min}$:
+
+$$
+\mathcal{N}_\epsilon(p) = \{q \in \mathcal{P} \mid \|p - q\|_2 \le \epsilon\}
+$$
+
+$$
+\mathrm{Core}(p) \iff |\mathcal{N}_\epsilon(p)| \ge N_{\min}
+$$
+
+For each consensus cluster $\mathcal{C}_k$, the confidence-weighted 3D centroid is computed as:
+
+$$
+C_k = \frac{\sum_{d \in \mathcal{C}_k} c_d \, p_d}{\sum_{d \in \mathcal{C}_k} c_d}
+$$
+
+and its ground footprint is represented by the 2D convex hull $\Omega(\mathcal{C}_k)$. Consensus clusters are matched greedily against ground-truth 3D objects $\mathcal{G}_m$ using footprint Intersection-over-Union:
+
+$$
+\mathrm{IoU}_{\mathrm{3D}}(\mathcal{C}_k, \mathcal{G}_m) = \frac{\mathrm{Area}(\Omega(\mathcal{C}_k) \cap \Omega(\mathcal{G}_m))}{\mathrm{Area}(\Omega(\mathcal{C}_k) \cup \Omega(\mathcal{G}_m))}
+$$
+
+A true positive match requires:
+
+$$
+\mathrm{IoU}_{\mathrm{3D}} \ge \tau_{\mathrm{IoU}}
+$$
+
+The grid search identifies the optimal parameter tuple:
+
+$$
+(\epsilon^*, \tau_{\mathrm{conf}}^*, \tau_{\mathrm{IoU}}^*) = \arg\max_{\epsilon, \tau_{\mathrm{conf}}, \tau_{\mathrm{IoU}}} F_1(\epsilon, \tau_{\mathrm{conf}}, \tau_{\mathrm{IoU}}; N_{\min})
+$$
+
+evaluated independently across $N_{\min} \in \{1, 2, 3\}$.
+
 ---
 
 ## Hardware Tier Profiling & DINOv3 SSL
@@ -737,12 +993,14 @@ Both `raylabel <command>` and `python -m raylabel <command>` are supported.
 | `raylabel ortho` | Raycast vertical rays to build DSM and synthesize a Cloud-Optimized True Orthophoto. |
 | `raylabel annotate` | Launch interactive Labelme GUI with real-time 3D raycast propagation. |
 | `raylabel propagate` | Headless batch 3D raycast propagation across camera views (supports `--ortho`). |
+| `raylabel spatial-split` | Leakage-free 3D raycast spatial dataset partitioning with zero cross-split object leakage. |
 | `raylabel slice` | Multi-scale SAHI grid tiling on raw UAV frames with Shapely polygon clipping. |
 | `raylabel download-weights` | Download official Meta DINOv3 model checkpoints from Hugging Face into local directory. |
 | `raylabel train-ssl` | Self-supervised learning and DINOv3 knowledge distillation across GPU tiers. |
 | `raylabel train-model` | Supervised segmentation model training on sliced raw UAV tile pyramids. |
 | `raylabel prelabel` | Pre-label unlabeled raw UAV images with sliding-window inference & 3D consensus. |
 | `raylabel audit-labels` | Flag & correct False Positive (FP) and False Negative (FN) annotations across raw images. |
+| `raylabel eval-3d` | 2D vs. 3D DBSCAN consensus grid search & F1-confidence evaluation across minpts=1,2,3. |
 | `raylabel embed` | Extract L2-normalized feature embeddings from tiles into `embeddings.pt`. |
 | `raylabel similar` | Nearest-neighbor tile retrieval ranked by cosine similarity. |
 
