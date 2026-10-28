@@ -21,6 +21,8 @@ from typing import Any, Literal, cast
 
 import numpy as np
 
+from raylabel._typed.raster import read_raster_crs
+from raylabel._typed.split_viz import plot_spatial_split_map
 from raylabel.annotation.raycaster import RaycastingEngine
 from raylabel.annotation.sidecar import (
     load_sidecar,
@@ -33,6 +35,7 @@ from raylabel.types import Float64Array, Points2D, Points3D, as_points2d
 logger = logging.getLogger(__name__)
 
 SplitName = Literal["train", "val", "test"]
+PartitionZone = Literal["train", "val", "test", "buffer"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +44,7 @@ class ViewFootprint3D:
     centroid_world: tuple[float, float, float]
     bounds_xy: tuple[float, float, float, float]
     axis_coord: float
-    split: SplitName
+    split: PartitionZone
     num_ray_hits: int
 
     def to_json(self) -> dict[str, Any]:
@@ -63,7 +66,7 @@ class ViewFootprint3D:
             centroid_world=(float(cw[0]), float(cw[1]), float(cw[2])),
             bounds_xy=(float(bxy[0]), float(bxy[1]), float(bxy[2]), float(bxy[3])),
             axis_coord=float(data["axis_coord"]),
-            split=cast(SplitName, data["split"]),
+            split=cast(PartitionZone, data["split"]),
             num_ray_hits=int(data["num_ray_hits"]),
         )
 
@@ -74,7 +77,7 @@ class ObjectFootprint3D:
     label: str
     centroid_world: tuple[float, float, float]
     radius_m: float
-    split: SplitName
+    split: PartitionZone
     views: tuple[str, ...]
 
     def to_json(self) -> dict[str, Any]:
@@ -96,7 +99,7 @@ class ObjectFootprint3D:
             label=str(data["label"]),
             centroid_world=(float(cw[0]), float(cw[1]), float(cw[2])),
             radius_m=float(data["radius_m"]),
-            split=cast(SplitName, data["split"]),
+            split=cast(PartitionZone, data["split"]),
             views=tuple(str(v) for v in views),
         )
 
@@ -115,6 +118,9 @@ class SpatialSplitConfig:
     object_cluster_eps_m: float = 1.5
     grid_samples_per_side: int = 5
     engine: RaycastingEngine | None = None
+    ortho_path: Path | None = None
+    map_output_path: Path | None = None
+    geojson_output_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +136,11 @@ class SpatialSplitManifest:
     output_path: Path
     leaked_3d_objects_before_filter: int = 0
     spatial_axis_vector: tuple[float, float] = (1.0, 0.0)
+    buffer_excluded_images: tuple[str, ...] = ()
+    map_path: Path | None = None
+    geojson_path: Path | None = None
+    crs_wkt: str = ""
+    u_boundaries: tuple[float, float] = (float("inf"), float("inf"))
 
     def images_for_split(self, split: SplitName) -> set[str]:
         if split == "train":
@@ -140,16 +151,37 @@ class SpatialSplitManifest:
             return set(self.test_images)
         return set()
 
+    def active_images(self, split: SplitName | None = None) -> set[str]:
+        if split is not None:
+            return self.images_for_split(split)
+        return set(self.train_images) | set(self.val_images) | set(self.test_images)
+
+    def split_for_image(self, image_name: str) -> PartitionZone | None:
+        if image_name in self.train_images:
+            return "train"
+        if image_name in self.val_images:
+            return "val"
+        if image_name in self.test_images:
+            return "test"
+        if image_name in self.buffer_excluded_images:
+            return "buffer"
+        return None
+
     def to_json(self) -> dict[str, Any]:
         return {
             "train_images": list(self.train_images),
             "val_images": list(self.val_images),
             "test_images": list(self.test_images),
+            "buffer_excluded_images": list(self.buffer_excluded_images),
             "buffer_m": self.buffer_m,
             "leaked_objects_count": self.leaked_objects_count,
             "leaked_3d_objects_before_filter": self.leaked_3d_objects_before_filter,
             "spatial_axis_vector": list(self.spatial_axis_vector),
+            "u_boundaries": list(self.u_boundaries),
             "output_path": str(self.output_path),
+            "map_path": str(self.map_path) if self.map_path is not None else None,
+            "geojson_path": str(self.geojson_path) if self.geojson_path is not None else None,
+            "crs_wkt": self.crs_wkt,
             "view_footprints": [vf.to_json() for vf in self.view_footprints],
             "object_footprints": [of.to_json() for of in self.object_footprints],
             "excluded_shape_indices": {k: list(v) for k, v in self.excluded_shape_indices.items()},
@@ -170,16 +202,34 @@ class SpatialSplitManifest:
         axis_raw = cast(Sequence[float], payload.get("spatial_axis_vector", [1.0, 0.0]))
         axis_vec = (float(axis_raw[0]), float(axis_raw[1])) if len(axis_raw) >= 2 else (1.0, 0.0)
 
+        ub_raw = cast(Sequence[float], payload.get("u_boundaries", [float("inf"), float("inf")]))
+        u_bounds = (
+            (float(ub_raw[0]), float(ub_raw[1]))
+            if len(ub_raw) >= 2
+            else (float("inf"), float("inf"))
+        )
+
+        map_p_raw = payload.get("map_path")
+        map_p = Path(str(map_p_raw)) if map_p_raw is not None else None
+
+        geo_p_raw = payload.get("geojson_path")
+        geo_p = Path(str(geo_p_raw)) if geo_p_raw is not None else None
+
         return cls(
             train_images=tuple(str(x) for x in payload.get("train_images", [])),
             val_images=tuple(str(x) for x in payload.get("val_images", [])),
             test_images=tuple(str(x) for x in payload.get("test_images", [])),
+            buffer_excluded_images=tuple(str(x) for x in payload.get("buffer_excluded_images", ())),
             view_footprints=tuple(ViewFootprint3D.from_json(item) for item in raw_vf),
             object_footprints=tuple(ObjectFootprint3D.from_json(item) for item in raw_of),
             excluded_shape_indices={k: tuple(int(i) for i in v) for k, v in raw_ex.items()},
             buffer_m=float(payload.get("buffer_m", 0.0)),
             leaked_objects_count=int(payload.get("leaked_objects_count", 0)),
             output_path=resolved_path,
+            map_path=map_p,
+            geojson_path=geo_p,
+            crs_wkt=str(payload.get("crs_wkt", "")),
+            u_boundaries=u_bounds,
             leaked_3d_objects_before_filter=int(payload.get("leaked_3d_objects_before_filter", 0)),
             spatial_axis_vector=axis_vec,
         )
@@ -205,6 +255,210 @@ class _AnnotationObs:
     centroid_3d: Float64Array
     radius_m: float
     points_3d: Points3D
+
+
+def export_spatial_split_geojson(
+    manifest: SpatialSplitManifest,
+    output_path: Path,
+    ortho_path: Path | None = None,
+) -> Path:
+    """Export camera footprints, split zones, and 3D objects as RFC 7946 QGIS-compatible GeoJSON."""
+    epsg: int | None = None
+    if ortho_path is not None and ortho_path.exists():
+        try:
+            _, epsg = read_raster_crs(ortho_path)
+        except Exception:
+            epsg = None
+
+    if epsg is None and manifest.crs_wkt:
+        import re
+
+        m = re.search(r'AUTHORITY\["EPSG",\s*"(\d+)"\]', manifest.crs_wkt)
+        if m:
+            epsg = int(m.group(1))
+
+    features: list[dict[str, Any]] = []
+
+    # 1. Zone Strip Bounding Polygons
+    u_tv, u_vt = manifest.u_boundaries
+    ax_vec = manifest.spatial_axis_vector
+    norm_ax = float(np.hypot(ax_vec[0], ax_vec[1]))
+    unit_ax = (ax_vec[0] / norm_ax, ax_vec[1] / norm_ax) if norm_ax > 1e-9 else (1.0, 0.0)
+    px, py = -unit_ax[1], unit_ax[0]
+
+    xs: list[float] = []
+    ys: list[float] = []
+    for vf in manifest.view_footprints:
+        xs.extend([vf.bounds_xy[0], vf.bounds_xy[2], vf.centroid_world[0]])
+        ys.extend([vf.bounds_xy[1], vf.bounds_xy[3], vf.centroid_world[1]])
+    for of in manifest.object_footprints:
+        xs.append(of.centroid_world[0])
+        ys.append(of.centroid_world[1])
+
+    if not xs:
+        xs, ys = [0.0, 100.0], [0.0, 100.0]
+
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    pad = max(5.0, 0.10 * max(max_x - min_x, max_y - min_y, 10.0))
+    mu_x, mu_y = 0.5 * (min_x + max_x), 0.5 * (min_y + max_y)
+
+    all_u = [vf.axis_coord for vf in manifest.view_footprints]
+    u_min = min(all_u) if all_u else -50.0
+    u_max = max(all_u) if all_u else 50.0
+
+    all_v: list[float] = []
+    for x, y in zip(xs, ys, strict=False):
+        v = (x - mu_x) * px + (y - mu_y) * py
+        all_v.append(v)
+    v_min = (min(all_v) - pad) if all_v else -50.0
+    v_max = (max(all_v) + pad) if all_v else 50.0
+
+    def make_strip_ring(u_start: float, u_end: float) -> list[list[float]]:
+        uvs = [(u_start, v_min), (u_end, v_min), (u_end, v_max), (u_start, v_max), (u_start, v_min)]
+        ring: list[list[float]] = []
+        for u, v in uvs:
+            x = mu_x + u * unit_ax[0] + v * px
+            y = mu_y + u * unit_ax[1] + v * py
+            ring.append([round(float(x), 4), round(float(y), 4)])
+        return ring
+
+    buf_m = manifest.buffer_m
+    zone_style = {
+        "train": {"fill_color": "#10b981", "stroke_color": "#059669", "fill_opacity": 0.20},
+        "val": {"fill_color": "#3b82f6", "stroke_color": "#2563eb", "fill_opacity": 0.20},
+        "test": {"fill_color": "#a855f7", "stroke_color": "#9333ea", "fill_opacity": 0.20},
+        "buffer": {"fill_color": "#f59e0b", "stroke_color": "#d97706", "fill_opacity": 0.35},
+    }
+
+    def add_zone(zone_name: str, u1: float, u2: float) -> None:
+        style = zone_style.get(zone_name, zone_style["train"])
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {"type": "Polygon", "coordinates": [make_strip_ring(u1, u2)]},
+                "properties": {
+                    "feature_type": "split_zone",
+                    "zone": zone_name,
+                    "fill_color": style["fill_color"],
+                    "stroke_color": style["stroke_color"],
+                    "fill_opacity": style["fill_opacity"],
+                    "stroke_width": 2,
+                },
+            }
+        )
+
+    if u_tv != float("inf"):
+        u_tr_end = (u_tv - buf_m) if buf_m > 0 else u_tv
+        add_zone("train", u_min - pad, u_tr_end)
+        if buf_m > 0:
+            add_zone("buffer", u_tv - buf_m, u_tv + buf_m)
+        if u_vt != float("inf"):
+            u_va_start = (u_tv + buf_m) if buf_m > 0 else u_tv
+            u_va_end = (u_vt - buf_m) if buf_m > 0 else u_vt
+            add_zone("val", u_va_start, u_va_end)
+            if buf_m > 0:
+                add_zone("buffer", u_vt - buf_m, u_vt + buf_m)
+            add_zone("test", u_vt + buf_m, u_max + pad)
+        else:
+            u_va_start = (u_tv + buf_m) if buf_m > 0 else u_tv
+            add_zone("val", u_va_start, u_max + pad)
+    else:
+        add_zone("train", u_min - pad, u_max + pad)
+
+    # 2. Camera View Footprint Polygons
+    for vf in manifest.view_footprints:
+        bx0, by0, bx1, by1 = vf.bounds_xy
+        ring = [
+            [round(bx0, 4), round(by0, 4)],
+            [round(bx1, 4), round(by0, 4)],
+            [round(bx1, 4), round(by1, 4)],
+            [round(bx0, 4), round(by1, 4)],
+            [round(bx0, 4), round(by0, 4)],
+        ]
+        style = zone_style.get(vf.split, zone_style["train"])
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {"type": "Polygon", "coordinates": [ring]},
+                "properties": {
+                    "feature_type": "camera_footprint",
+                    "image_name": vf.image_name,
+                    "split": vf.split,
+                    "is_buffer_excluded": vf.split == "buffer",
+                    "axis_coord": round(vf.axis_coord, 3),
+                    "num_ray_hits": vf.num_ray_hits,
+                    "centroid_z": round(vf.centroid_world[2], 3),
+                    "fill_color": style["fill_color"],
+                    "stroke_color": style["stroke_color"],
+                    "fill_opacity": 0.25 if vf.split != "buffer" else 0.35,
+                    "stroke_width": 1.5,
+                },
+            }
+        )
+
+    # 3. Camera Optical Center Points
+    for vf in manifest.view_footprints:
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [round(vf.centroid_world[0], 4), round(vf.centroid_world[1], 4)],
+                },
+                "properties": {
+                    "feature_type": "camera_centroid",
+                    "image_name": vf.image_name,
+                    "split": vf.split,
+                    "axis_coord": round(vf.axis_coord, 3),
+                    "centroid_z": round(vf.centroid_world[2], 3),
+                },
+            }
+        )
+
+    # 4. 3D Annotated Object Footprints
+    for of in manifest.object_footprints:
+        ox, oy, _ = of.centroid_world
+        rad = max(of.radius_m, 0.5)
+        thetas = np.linspace(0, 2.0 * np.pi, 9)
+        oct_ring = [
+            [round(float(ox + rad * np.cos(th)), 4), round(float(oy + rad * np.sin(th)), 4)]
+            for th in thetas
+        ]
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {"type": "Polygon", "coordinates": [oct_ring]},
+                "properties": {
+                    "feature_type": "object_3d",
+                    "object_id": of.object_id,
+                    "label": of.label,
+                    "split": of.split,
+                    "radius_m": round(of.radius_m, 3),
+                    "views": list(of.views),
+                    "fill_color": "#ef4444",
+                    "stroke_color": "#b91c1c",
+                    "fill_opacity": 0.40,
+                    "stroke_width": 2,
+                },
+            }
+        )
+
+    geojson_dict: dict[str, Any] = {
+        "type": "FeatureCollection",
+    }
+    if epsg is not None:
+        geojson_dict["crs"] = {
+            "type": "name",
+            "properties": {
+                "name": f"urn:ogc:def:crs:EPSG::{epsg}",
+            },
+        }
+    geojson_dict["features"] = features
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(geojson_dict, indent=2), encoding="utf-8")
+    return output_path
 
 
 def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
@@ -370,6 +624,34 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
         else float("inf")
     )
 
+    if config.buffer_m > 0 and n_views >= 4:
+        current_counts = {
+            "train": sum(1 for r in view_records if r["split"] == "train"),
+            "val": sum(1 for r in view_records if r["split"] == "val"),
+            "test": sum(1 for r in view_records if r["split"] == "test"),
+        }
+        min_required = {
+            "train": 1,
+            "val": 1 if n_va > 0 else 0,
+            "test": 1 if n_te > 0 else 0,
+        }
+
+        candidates: list[tuple[float, dict[str, Any]]] = []
+        for rec in view_records:
+            u_i = float(rec["axis_coord"])
+            d_tv = abs(u_i - u_train_val) if u_train_val != float("inf") else float("inf")
+            d_vt = abs(u_i - u_val_test) if u_val_test != float("inf") else float("inf")
+            min_dist = min(d_tv, d_vt)
+            if min_dist <= config.buffer_m:
+                candidates.append((min_dist, rec))
+
+        candidates.sort(key=lambda item: item[0])
+        for _, rec in candidates:
+            s = rec["split"]
+            if current_counts[s] > min_required[s]:
+                rec["split"] = "buffer"
+                current_counts[s] -= 1
+
     view_footprints = tuple(
         ViewFootprint3D(
             image_name=rec["image_name"],
@@ -384,7 +666,12 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
     train_images = tuple(rec["image_name"] for rec in view_records if rec["split"] == "train")
     val_images = tuple(rec["image_name"] for rec in view_records if rec["split"] == "val")
     test_images = tuple(rec["image_name"] for rec in view_records if rec["split"] == "test")
-    view_split_map: dict[str, SplitName] = {rec["image_name"]: rec["split"] for rec in view_records}
+    buffer_excluded_images = tuple(
+        rec["image_name"] for rec in view_records if rec["split"] == "buffer"
+    )
+    view_split_map: dict[str, PartitionZone] = {
+        rec["image_name"]: rec["split"] for rec in view_records
+    }
 
     # Raycast annotations from sidecars
     observations: list[_AnnotationObs] = []
@@ -497,7 +784,7 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
         obj_axis = float(np.dot(c_obj[:2] - mu, axis_vec))
 
         if u_val_test != float("inf") and obj_axis >= u_val_test:
-            obj_split: SplitName = "test"
+            obj_split: PartitionZone = "test"
         elif u_train_val != float("inf") and obj_axis >= u_train_val:
             obj_split = "val"
         else:
@@ -581,27 +868,62 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
         img_name: tuple(sorted(set(indices))) for img_name, indices in sorted(excluded_map.items())
     }
 
+    map_output_p = (
+        config.map_output_path
+        if config.map_output_path is not None
+        else config.output_path.with_name(f"{config.output_path.stem}_map.png")
+    )
+    geojson_output_p = (
+        config.geojson_output_path
+        if config.geojson_output_path is not None
+        else config.output_path.with_name(f"{config.output_path.stem}_qgis.geojson")
+    )
+
+    crs_wkt_val = ""
+    if config.ortho_path is not None and config.ortho_path.exists():
+        try:
+            crs_wkt_val, _ = read_raster_crs(config.ortho_path)
+        except Exception:
+            crs_wkt_val = ""
+
     manifest = SpatialSplitManifest(
         train_images=train_images,
         val_images=val_images,
         test_images=test_images,
+        buffer_excluded_images=buffer_excluded_images,
         view_footprints=view_footprints,
         object_footprints=object_footprints,
         excluded_shape_indices=excluded_shape_indices,
         buffer_m=config.buffer_m,
         leaked_objects_count=0,
         output_path=config.output_path,
+        map_path=map_output_p,
+        geojson_path=geojson_output_p,
+        crs_wkt=crs_wkt_val,
+        u_boundaries=(u_train_val, u_val_test),
         leaked_3d_objects_before_filter=leaked_before_count,
         spatial_axis_vector=(float(axis_vec[0]), float(axis_vec[1])),
+    )
+
+    export_spatial_split_geojson(
+        manifest=manifest,
+        output_path=geojson_output_p,
+        ortho_path=config.ortho_path,
+    )
+    plot_spatial_split_map(
+        manifest=manifest,
+        output_path=map_output_p,
+        ortho_path=config.ortho_path,
     )
 
     config.output_path.parent.mkdir(parents=True, exist_ok=True)
     config.output_path.write_text(json.dumps(manifest.to_json(), indent=2), encoding="utf-8")
     logger.info(
-        "Spatial split computed: %d train, %d val, %d test views (0 leaked 3D objects). Saved to %s",
+        "Spatial split computed: %d train, %d val, %d test views, %d buffer views (0 leaked 3D objects). Saved to %s",
         len(train_images),
         len(val_images),
         len(test_images),
+        len(buffer_excluded_images),
         config.output_path,
     )
     return manifest

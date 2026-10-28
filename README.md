@@ -69,40 +69,43 @@ flowchart TD
 
 ---
 
-## Quick Overview: Real-World ODM Aerial Dataset Walkthrough
+## 8-Step Quick Guide: Real-World ODM Aerial Dataset Walkthrough
 
-The following step-by-step walkthrough exercises the complete photogrammetry, 3D raycasting, leakage-free spatial splitting, offline slicing, model distillation, pre-labeling, active-learning audit, and 3D DBSCAN consensus evaluation lifecycle on a real-world OpenDroneMap (ODM) aerial survey.
+The following step-by-step walkthrough exercises the complete photogrammetry, 3D raycasting, leakage-free spatial splitting, offline slicing, model distillation, pre-labeling, active-learning audit, 3D DBSCAN consensus evaluation, and map export lifecycle on an easily downloadable OpenDroneMap (ODM) aerial survey.
 
 ```
-+-------------------------------------------------------------------------------------------------+
-|                                RAYLABEL ACTIVE-LEARNING LIFECYCLE                               |
-|                                                                                                 |
-|   [Step 0] Fetch ODM Images & Weights                                                           |
-|       │                                                                                         |
-|       ▼                                                                                         |
-|   [Step 1] COLMAP SfM ──► Umeyama UTM Georef ──► Open3D Poisson Mesh ──► True Ortho & DSM       |
-|       │                                                                                         |
-|       ▼                                                                                         |
-|   [Step 2] Seed Labeling (1 view) ──► 3D Reverse LOS Raycast ──► Sidecars on Overlapping Views  |
-|       │                                                                                         |
-|       ▼                                                                                         |
-|   [Step 3] 3D Raycast Spatial Split (raylabel spatial-split, 0 Leaked Objects)                  |
-|       │                                                                                         |
-|       ▼                                                                                         |
-|   [Step 4] Offline SAHI Slicing (--split train) ──► DINOv3 Distillation ──► Model Iteration 1   |
-|       │                                                                                         |
-|       ▼                                                                                         |
-|   [Step 5] Pre-Label Unlabeled Raw Views ──► 3D Consensus Audit (Flag FP/FN) ──► Auto-Correct   |
-|       │                                                                                         |
-|       ▼                                                                                         |
-|   [Step 6] Re-slice Cleaned Survey ──► Model Iteration 2 (Retrain on Full Verified Dataset)     |
-|       │                                                                                         |
-|       ▼                                                                                         |
-|   [Step 7] 2D + 3D DBSCAN Consensus Evaluation (raylabel eval-3d across minpts=1, 2, 3)        |
-+-------------------------------------------------------------------------------------------------+
++---------------------------------------------------------------------------------------------------------+
+|                                    RAYLABEL 8-STEP LIFECYCLE WALKTHROUGH                                |
+|                                                                                                         |
+|   [Step 0] Download Drone Survey & DINOv3 Weights (ODM or Synthetic)                                    |
+|       │                                                                                                 |
+|       ▼                                                                                                 |
+|   [Step 1] COLMAP SfM ──► Umeyama UTM Georef ──► Open3D Poisson Mesh ──► True Ortho & DSM               |
+|       │                                                                                                 |
+|       ▼                                                                                                 |
+|   [Step 2] 3D Raycast Spatial Split (raylabel spatial-split, 0 Leaked Objects, QGIS GeoJSON + PNG Map)  |
+|       │                                                                                                 |
+|       ▼                                                                                                 |
+|   [Step 3] Label Non-Buffer Images (raylabel annotate & propagate --split-file ... --split train)       |
+|       │                                                                                                 |
+|       ▼                                                                                                 |
+|   [Step 4] Offline SAHI Slicing (--split train) ──► DINOv3 Distillation ──► Model Iteration 1           |
+|       │                                                                                                 |
+|       ▼                                                                                                 |
+|   [Step 5] Pre-Label Unlabeled Raw Views ──► 3D Consensus Audit (Flag FP/FN) ──► Auto-Correct           |
+|       │                                                                                                 |
+|       ▼                                                                                                 |
+|   [Step 6] Re-slice Cleaned Survey ──► Model Iteration 2 (Retrain on Full Verified Dataset)             |
+|       │                                                                                                 |
+|       ▼                                                                                                 |
+|   [Step 7] 2D + 3D DBSCAN Consensus Evaluation (raylabel eval-3d across minpts=1, 2, 3)                |
+|       │                                                                                                 |
+|       ▼                                                                                                 |
+|   [Step 8] Map Creation: Predictions vs. GT Map or Predictions-Only Map (raylabel export-map)           |
++---------------------------------------------------------------------------------------------------------+
 ```
 
-### Step 0: Download Official DINOv3 Weights & Real-World ODM Sample Dataset
+### Step 0: Download Example Drone Survey & Official DINOv3 Weights
 
 RayLabel integrates official Meta DINOv3 foundation backbones and automated survey fetching:
 
@@ -144,7 +147,7 @@ Each image preserves native EXIF GPS tags (latitude, longitude, altitude) and op
 
 ---
 
-### Step 1: 3D Reconstruction, UTM Georeferencing & True Orthophoto / DSM Creation
+### Step 1: Make the True Orthophoto, DSM & 3D Surface Mesh (`reconstruct`, `georef`, `ortho`)
 
 Transform raw UAV perspective images into calibrated camera poses, a georeferenced metric coordinate frame, a 3D surface mesh, and a true orthophoto:
 
@@ -170,19 +173,65 @@ pixi run raylabel ortho --workspace data/odm_survey --output data/odm_survey/ort
 
 ---
 
-### Step 2: Seed Labeling & 3D Raycast Propagation (segmentation vs. bbox)
+### Step 2: Make the Leakage-Free 3D Raycast Spatial Dataset Split & QGIS Overlay (`spatial-split`)
 
-Label an object once on a single camera view or directly on the orthophoto. RayLabel projects the polygon into 3D, tests for line-of-sight occlusions, clips against viewports, and generates atomic Labelme JSON sidecars for all overlapping raw UAV views.
+In multi-view UAV aerial photogrammetry, standard random splitting causes severe cross-split data leakage: overlapping camera frames and identical physical 3D objects appear in both training and test sets, inflating accuracy metrics.
+
+RayLabel's `spatial-split` command eliminates 3D data leakage:
+1. Raycasts camera viewports onto the 3D surface mesh to compute continuous ground footprints.
+2. Projects footprint centroids along the survey's dominant horizontal principal axis (via 2D PCA on ground centroids).
+3. Raycasts 2D annotation polygons to 3D and clusters them into unique 3D reference objects using Union-Find (`--object-cluster-eps-m 1.5`).
+4. Enforces a strict 3D Euclidean safety buffer (e.g. `--buffer-m 2.0`) between partitions. Views situated inside the buffer zone are sorted out into `buffer_excluded_images` (`split: "buffer"`), strictly guaranteeing **zero cross-split leaked 3D objects**.
 
 ```bash
-# Option A: Launch interactive Labelme GUI with real-time 3D raycast propagation
-pixi run raylabel annotate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0
+# Compute leakage-free 3D spatial split with 2-meter safety buffer and visual map
+pixi run raylabel spatial-split --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --output data/odm_survey/spatial_split.json --buffer-m 2.0
+```
 
-# Option B: Headless propagation with polygon segmentation (default)
-pixi run raylabel propagate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --task-type segmentation
+#### Exact Spatial Split Output: `data/odm_survey/spatial_split.json`
 
-# Option C: Headless propagation with 2-point bounding boxes
-pixi run raylabel propagate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --task-type bbox
+The generated manifest provides partition rosters, footprints, and zero-leakage verification:
+
+```json
+{
+  "train_images": ["img_000.jpg", "img_001.jpg", "img_002.jpg"],
+  "val_images": ["img_003.jpg"],
+  "test_images": ["img_004.jpg"],
+  "buffer_excluded_images": ["img_005.jpg"],
+  "buffer_m": 2.0,
+  "leaked_objects_count": 0,
+  "leaked_3d_objects_before_filter": 2,
+  "spatial_axis_vector": [0.9821, 0.1884],
+  "output_path": "data/odm_survey/spatial_split.json",
+  "map_path": "data/odm_survey/spatial_split_map.png",
+  "geojson_path": "data/odm_survey/spatial_split_qgis.geojson",
+  "view_footprints": [ ... ],
+  "object_footprints": [ ... ],
+  "excluded_shape_indices": { ... }
+}
+```
+
+#### Visual Map & QGIS GeoJSON Inspection
+
+`spatial-split` automatically outputs two companion artifacts alongside the manifest:
+- `spatial_split_map.png`: Publication-grade overview map rendering the split zones (`train` in green, `val` in blue, `test` in purple, and `buffer` in amber) overlaid on the georeferenced orthophoto backdrop.
+- `spatial_split_qgis.geojson`: Standard RFC 7946 GeoJSON overlay containing camera footprint polygons, optical centers, 3D object footprints, and zone strip bounding boxes, ready to drag-and-drop directly into QGIS to visually inspect partitions.
+
+---
+
+### Step 3: Label Only the Non-Buffer Images with 3D Raycast Propagation (`annotate` & `propagate --split-file`)
+
+With the spatial partition established, label objects on a single camera view or the orthophoto. RayLabel projects shapes into 3D, tests for line-of-sight occlusions, clips against viewports, skips `buffer_excluded_images`, and strictly confines propagation within the specified split partition:
+
+```bash
+# Option A: Launch interactive Labelme GUI restricted to train partition (skips buffer views)
+pixi run raylabel annotate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --split-file data/odm_survey/spatial_split.json --split train
+
+# Option B: Headless propagation with polygon segmentation (confined to train split)
+pixi run raylabel propagate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --split train --task-type segmentation
+
+# Option C: Headless propagation with 2-point bounding boxes (confined to train split)
+pixi run raylabel propagate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --split train --task-type bbox
 ```
 
 #### Labelme Sidecar Output: Polygon Segmentation (`img_001.json`)
@@ -257,50 +306,11 @@ When `--task-type bbox` is selected, RayLabel wraps the reprojected 3D vertices 
 }
 ```
 
-Every propagated shape carries `flags.propagated = true`, a shared `group_id`, and a unique `link_id`. Manual human edits are never overwritten.
+Every propagated shape carries `flags.propagated = true`, a shared `group_id`, and a unique `link_id`. Manual human edits are never overwritten, and views inside the 3D buffer zone are never contaminated.
 
 ---
 
-### Step 3: Leakage-Free 3D Raycast Spatial Dataset Split (`raylabel spatial-split`)
-
-In multi-view UAV aerial photogrammetry, standard random splitting causes severe cross-split data leakage: overlapping camera frames and identical physical 3D objects appear in both training and test sets, inflating accuracy metrics.
-
-RayLabel's `spatial-split` command eliminates 3D data leakage:
-1. Raycasts camera viewports onto the 3D surface mesh to compute continuous ground footprints.
-2. Projects footprint centroids along the survey's dominant horizontal principal axis (via 2D PCA on ground centroids).
-3. Raycasts 2D annotation polygons to 3D and clusters them into unique 3D reference objects using Union-Find (`--object-cluster-eps-m 1.5`).
-4. Enforces a strict 3D Euclidean safety buffer (e.g. `--buffer-m 2.0`) between partitions and excludes shapes observing cross-split 3D objects, strictly guaranteeing **zero cross-split leaked 3D objects**.
-
-```bash
-# Compute leakage-free 3D spatial split with 2-meter safety buffer
-pixi run raylabel spatial-split --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --annotations-dir data/odm_survey/annotations --output data/odm_survey/spatial_split.json --train-ratio 0.70 --val-ratio 0.15 --test-ratio 0.15 --buffer-m 2.0
-```
-
-#### Exact Spatial Split Output: `data/odm_survey/spatial_split.json`
-
-The generated manifest provides partition rosters, footprints, and zero-leakage verification:
-
-```json
-{
-  "train_images": ["img_000.jpg", "img_001.jpg", "img_002.jpg"],
-  "val_images": ["img_003.jpg"],
-  "test_images": ["img_004.jpg"],
-  "buffer_m": 2.0,
-  "leaked_objects_count": 0,
-  "leaked_3d_objects_before_filter": 2,
-  "spatial_axis_vector": [0.9821, 0.1884],
-  "output_path": "data/odm_survey/spatial_split.json",
-  "view_footprints": [ ... ],
-  "object_footprints": [ ... ],
-  "excluded_shape_indices": { ... }
-}
-```
-
-Downstream commands (`slice`, `train-model`, `prelabel`, `audit-labels`, `eval-3d`) accept `--split-file data/odm_survey/spatial_split.json --split train` to restrict execution to non-overlapping partitions.
-
----
-
-### Step 4: Offline Multi-Scale Slicing & Model Iteration 1 (Partition-Aware)
+### Step 4: Train a Model (Iteration 1) on the Labeled Non-Buffer Raw UAV Images (`slice`, `train-ssl`, `train-model`)
 
 RayLabel enforces a strict architectural invariant: **all model training occurs exclusively on raw UAV perspective images**. Orthophotos and DSMs are prohibited and rejected automatically.
 
@@ -323,7 +333,7 @@ pixi run raylabel train-model --slices-dir data/slices_v1/512 --output-dir check
 
 ---
 
-### Step 5: Pre-Labeling Remaining Raw UAV Images + Auditing & Correcting FP/FN Predictions
+### Step 5: Enhance Existing Labels & Pre-Label Unlabeled Imagery, Reviewing FP/FN Predictions (`prelabel` & `audit-labels`)
 
 Active learning leverages the Iteration-1 model to infer annotations across the remaining unlabeled raw UAV images. RayLabel filters predictions using 3D multi-view raycast consensus across overlapping cameras:
 
@@ -334,7 +344,7 @@ pixi run raylabel prelabel --images-dir data/odm_survey/images --model checkpoin
 # 2. Audit all annotations (Flag-only mode: inspect candidates without modifying labels)
 pixi run raylabel audit-labels --images-dir data/odm_survey/images --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --fp-threshold 0.35 --fn-threshold 0.60 --flag-only
 
-# 3. Auto-correct: strip unverified FPs and promote high-confidence FNs to verified labels
+# 3. Review flagged shapes in Labelme GUI or execute auto-correct
 pixi run raylabel audit-labels --images-dir data/odm_survey/images --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --auto-correct
 ```
 
@@ -383,12 +393,12 @@ The auditing pass generates a structured machine-readable report recording detec
 
 #### Sidecar Flagging & Automated Correction Mechanism
 
-- **False Positive (FP) Candidates:** Low-confidence shapes whose mean foreground probability is below $\tau_{\mathrm{FP}} = 0.35$ **and** which have no overlapping 3D consensus projection from neighbouring views receive `flags: {"audit_fp_candidate": true}`. Under `--auto-correct`, these false positives are automatically purged.
-- **False Negative (FN) Candidates:** High-confidence model predictions ($\ge \tau_{\mathrm{FN}} = 0.60$) or 3D multi-view consensus projections landing on an unlabeled region receive `flags: {"audit_fn_candidate": true}`. Under `--auto-correct`, they are promoted to verified labels with `flags: {"verified": true}`.
+- **False Positive (FP) Candidates:** Low-confidence shapes whose mean foreground probability is below the threshold and which have no overlapping 3D consensus projection from neighbouring views receive `flags: {"audit_fp_candidate": true}`. Under `--auto-correct`, these false positives are automatically purged.
+- **False Negative (FN) Candidates:** High-confidence model predictions or 3D multi-view consensus projections landing on an unlabeled region receive `flags: {"audit_fn_candidate": true}`. Under `--auto-correct`, they are promoted to verified labels with `flags: {"verified": true}`.
 
 ---
 
-### Step 6: Retraining on the Full Cleaned Raw UAV Dataset
+### Step 6: Save the Reviewed & Reworked Labels and Retrain Model Iteration 2 (`slice` & `train-model`)
 
 With false positives purged and false negatives promoted, re-slice the entire cleaned raw UAV dataset and train Model Iteration 2:
 
@@ -414,16 +424,16 @@ pixi run raylabel similar --embeddings checkpoints/model_v2/embeddings.pt --quer
 
 ---
 
-### Step 7: 2D + 3D DBSCAN Consensus Performance Evaluation (`raylabel eval-3d`)
+### Step 7: 3D DBSCAN Consensus Evaluation — What is Consensus Performance Projected to Map Space? (`eval-3d`)
 
 To quantify how multi-view 3D consensus improves detection reliability over single-view 2D inference, RayLabel performs an exhaustive 3D DBSCAN consensus evaluation:
-1. Conducts a complete 3D hyperparameter grid sweep across neighborhood radius $\epsilon \in \{0.5, 1.0, 1.5, 2.0, 3.0, 5.0\}$ meters, confidence thresholds $\tau_{\mathrm{conf}} \in [0.05, 0.95]$ (19 steps), and 3D IoU thresholds $\tau_{\mathrm{IoU}} \in \{0.25, 0.50, 0.75\}$.
-2. Evaluates density thresholds $\min\_samples \in \{1, 2, 3\}$, isolating the noise-rejection power of requiring 2+ or 3+ camera confirmations.
-3. Automatically computes 3D Precision, Recall, F1, mean 3D IoU, Average Precision (AP), and consensus-filtered 2D reprojection F1.
-4. Generates publication-ready vector plots and structured JSON/CSV reports.
+1. Overlapping 2D image predictions are raycast onto the 3D surface mesh into map space $(X, Y, Z)$.
+2. Clusters points with 3D DBSCAN across the full parameter grid: neighborhood radius $\epsilon \in \{0.5, 1.0, 1.5, 2.0, 3.0, 5.0\}$ meters, confidence thresholds $\tau_{\mathrm{conf}} \in [0.05, 0.95]$ (19 steps), and 3D IoU thresholds $\tau_{\mathrm{IoU}} \in \{0.25, 0.50, 0.75\}$ for density thresholds $\min\_samples \in \{1, 2, 3\}$.
+3. Computes 3D Precision, Recall, F1, mean 3D IoU, Average Precision (AP), and consensus-filtered 2D reprojection F1 along the F1-Confidence curve.
+4. Generates publication-ready vector plots, structured JSON/CSV reports, and map-space predictions vs. GT visual overlays.
 
 ```bash
-pixi run raylabel eval-3d --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --model checkpoints/model_v2/model.pt --output-dir eval_3d --split-file data/odm_survey/spatial_split.json
+pixi run raylabel eval-3d --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --model checkpoints/model_v2/model.pt --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --output-dir eval_3d
 ```
 
 #### Evaluation Directory Tree & Artifacts
@@ -433,28 +443,26 @@ eval_3d/
 ├── minpts_1/
 │   ├── f1_confidence_curve.png       # F1-Confidence sweep across detection confidences 0.05..0.95
 │   ├── precision_recall_curve.png    # Precision-Recall curve with computed 3D Average Precision (AP)
-│   ├── dbscan_grid_heatmap.png       # 2D heatmap matrix of 3D F1 across eps x IoU thresholds
+│   ├── dbscan_grid_heatmap.png       # Heatmap matrix of 3D F1 across eps x IoU thresholds
 │   ├── spatial_clusters_3d.png       # 3D scatter plot of Ground Truth, Consensus Clusters & Noise
+│   ├── map_predictions_vs_gt.png     # Map-space overlay of consensus predictions vs. ground truth
+│   ├── map_predictions_only.png      # Map-space overlay of predictions only
+│   ├── predictions_vs_gt.geojson     # QGIS GeoJSON of predictions vs. ground truth
+│   ├── predictions_only.geojson      # QGIS GeoJSON of predictions only
 │   ├── metrics_minpts_1.json         # Optimal hyperparameter metrics for min_samples=1
 │   └── grid_search_minpts_1.csv      # Complete grid search parameter sweep log
 ├── minpts_2/
-│   ├── f1_confidence_curve.png
-│   ├── precision_recall_curve.png
-│   ├── dbscan_grid_heatmap.png
-│   ├── spatial_clusters_3d.png
-│   ├── metrics_minpts_2.json
-│   └── grid_search_minpts_2.csv
+│   └── ...
 ├── minpts_3/
-│   ├── f1_confidence_curve.png
-│   ├── precision_recall_curve.png
-│   ├── dbscan_grid_heatmap.png
-│   ├── spatial_clusters_3d.png
-│   ├── metrics_minpts_3.json
-│   └── grid_search_minpts_3.csv
+│   └── ...
 └── summary/
     ├── minpts_1_2_3_comparison.png  # Multi-panel comparison of minpts=1, 2, 3 vs. 2D baseline
     ├── eval_3d_summary.csv           # Consolidated comparison across all evaluated settings
-    └── eval_3d_report.json           # Machine-readable evaluation report with overall best parameters
+    ├── eval_3d_report.json           # Machine-readable evaluation report with overall best parameters
+    ├── map_predictions_vs_gt.png     # Best setting map predictions vs. GT overlay
+    ├── map_predictions_only.png      # Best setting predictions-only overlay
+    ├── predictions_vs_gt.geojson     # Best setting QGIS GeoJSON overlay
+    └── predictions_only.geojson      # Best setting predictions-only QGIS GeoJSON
 ```
 
 #### Sample Evaluation Summary Report (`eval_3d/summary/eval_3d_report.json`)
@@ -473,6 +481,17 @@ eval_3d/
     "conf_threshold": 0.45,
     "iou_threshold": 0.5,
     "f1_3d": 0.9412
+  },
+  "map_space_consensus": {
+    "map_precision": 0.9412,
+    "map_recall": 0.9412,
+    "map_f1": 0.9412,
+    "map_mean_iou": 0.8154,
+    "map_ap": 0.952,
+    "map_predictions_vs_gt_png": "map_predictions_vs_gt.png",
+    "map_predictions_only_png": "map_predictions_only.png",
+    "predictions_vs_gt_geojson": "predictions_vs_gt.geojson",
+    "predictions_only_geojson": "predictions_only.geojson"
   },
   "results_by_minpts": {
     "1": {
@@ -521,6 +540,104 @@ eval_3d/
       "num_noise_filtered": 9
     }
   }
+}
+```
+
+---
+
+### Step 8: Create a Map with Predictions vs. Ground Truth — or a Predictions-Only Map (`export-map`)
+
+Export high-resolution map overlays and standard QGIS GeoJSON vector layers directly from 3D multi-view consensus. This supports both verified surveys with Ground Truth labels and unlabeled production flights:
+
+#### Mode 1: Predictions vs. Ground Truth Map (PNG + QGIS GeoJSON)
+
+Compare model consensus detections directly against ground-truth annotations draped on the orthophoto:
+
+```bash
+pixi run raylabel export-map --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --model checkpoints/model_v2/model.pt --annotations-dir data/odm_survey/annotations --ortho data/odm_survey/ortho.tif --output-dir eval_3d/map
+```
+
+Generates:
+- `eval_3d/map/map_predictions_vs_gt.png`: High-resolution cartographic map rendering True Positives (green), False Positives (red), and False Negatives / missed objects (amber) with confidence labels.
+- `eval_3d/map/predictions_vs_gt.geojson`: QGIS-compatible GeoJSON layer with full attribution.
+- `eval_3d/map/map_predictions_only.png`: Standalone prediction layer.
+- `eval_3d/map/predictions_only.geojson`: Standalone prediction GeoJSON.
+
+#### Mode 2: Predictions-Only Map (PNG + QGIS GeoJSON for Unlabeled Surveys)
+
+When running inference on brand new, unlabeled aerial surveys where ground-truth sidecars do not exist, pass `--predictions-only`:
+
+```bash
+pixi run raylabel export-map --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --model checkpoints/model_v2/model.pt --ortho data/odm_survey/ortho.tif --predictions-only --output-dir eval_3d/map_pred_only
+```
+
+Generates:
+- `eval_3d/map_pred_only/map_predictions_only.png`: Orthophoto map with draped consensus polygons color-coded by class and confidence.
+- `eval_3d/map_pred_only/predictions_only.geojson`: Ready-to-import GIS layer with camera support counts and 3D centroid elevations.
+
+#### Exact QGIS GeoJSON Structure (`predictions_vs_gt.geojson`)
+
+```json
+{
+  "type": "FeatureCollection",
+  "crs": {
+    "type": "name",
+    "properties": {
+      "name": "urn:ogc:def:crs:EPSG::32632"
+    }
+  },
+  "features": [
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [450123.45, 5234567.89],
+            [450135.21, 5234568.12],
+            [450134.88, 5234580.45],
+            [450123.11, 5234580.20],
+            [450123.45, 5234567.89]
+          ]
+        ]
+      },
+      "properties": {
+        "feature_type": "consensus_prediction",
+        "cluster_id": 0,
+        "label": "roof",
+        "confidence": 0.924,
+        "num_views": 4,
+        "is_true_positive": true,
+        "centroid_world": [450129.16, 5234574.16, 125.4],
+        "fill_color": "#10b981",
+        "stroke_color": "#059669"
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [450122.90, 5234567.50],
+            [450135.50, 5234567.90],
+            [450135.10, 5234580.90],
+            [450122.50, 5234580.50],
+            [450122.90, 5234567.50]
+          ]
+        ]
+      },
+      "properties": {
+        "feature_type": "ground_truth",
+        "object_id": "gt_obj_0001",
+        "label": "roof",
+        "matched": true,
+        "centroid_world": [450129.0, 5234574.2, 125.3],
+        "fill_color": "#3b82f6",
+        "stroke_color": "#2563eb"
+      }
+    }
+  ]
 }
 ```
 
@@ -1001,6 +1118,7 @@ Both `raylabel <command>` and `python -m raylabel <command>` are supported.
 | `raylabel prelabel` | Pre-label unlabeled raw UAV images with sliding-window inference & 3D consensus. |
 | `raylabel audit-labels` | Flag & correct False Positive (FP) and False Negative (FN) annotations across raw images. |
 | `raylabel eval-3d` | 2D vs. 3D DBSCAN consensus grid search & F1-confidence evaluation across minpts=1,2,3. |
+| `raylabel export-map` | Generate map-space consensus predictions and optional predictions vs. GT map overlays. |
 | `raylabel embed` | Extract L2-normalized feature embeddings from tiles into `embeddings.pt`. |
 | `raylabel similar` | Nearest-neighbor tile retrieval ranked by cosine similarity. |
 

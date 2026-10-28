@@ -1,0 +1,439 @@
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+"""Typed matplotlib and raster rendering adapter for spatial dataset split maps."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+os.environ.setdefault("MPLCONFIGDIR", tempfile.gettempdir())
+
+import matplotlib  # type: ignore[import-untyped]
+
+matplotlib.use("Agg")
+import matplotlib.patches as patches  # type: ignore[import-untyped]
+import matplotlib.pyplot as plt  # type: ignore[import-untyped]
+import numpy as np
+
+from raylabel._typed.raster import RasterReader, read_geotransform
+
+if TYPE_CHECKING:
+    from raylabel.training.spatial_split import SpatialSplitManifest
+
+# Palette definitions for spatial split zones
+ZONE_COLORS: dict[str, dict[str, Any]] = {
+    "train": {
+        "fill": "#10b981",
+        "edge": "#059669",
+        "alpha_zone": 0.15,
+        "alpha_fp": 0.25,
+        "hatch": None,
+        "label": "Train",
+    },
+    "val": {
+        "fill": "#3b82f6",
+        "edge": "#2563eb",
+        "alpha_zone": 0.15,
+        "alpha_fp": 0.25,
+        "hatch": None,
+        "label": "Val",
+    },
+    "test": {
+        "fill": "#a855f7",
+        "edge": "#9333ea",
+        "alpha_zone": 0.15,
+        "alpha_fp": 0.25,
+        "hatch": None,
+        "label": "Test",
+    },
+    "buffer": {
+        "fill": "#f59e0b",
+        "edge": "#d97706",
+        "alpha_zone": 0.30,
+        "alpha_fp": 0.35,
+        "hatch": "//",
+        "label": "Buffer (Excluded)",
+    },
+}
+
+
+def _compute_strip_corners(
+    u_start: float,
+    u_end: float,
+    v_min: float,
+    v_max: float,
+    mu: tuple[float, float],
+    axis_vec: tuple[float, float],
+) -> list[tuple[float, float]]:
+    """Convert (u, v) strip bounds into (x, y) closed polygon vertices."""
+    ax, ay = axis_vec
+    # Orthogonal axis vector a_perp = (-ay, ax)
+    px, py = -ay, ax
+    mx, my = mu
+
+    uv_corners = [
+        (u_start, v_min),
+        (u_end, v_min),
+        (u_end, v_max),
+        (u_start, v_max),
+    ]
+    xy_pts: list[tuple[float, float]] = []
+    for u, v in uv_corners:
+        x = mx + u * ax + v * px
+        y = my + u * ay + v * py
+        xy_pts.append((float(x), float(y)))
+    return xy_pts
+
+
+def plot_spatial_split_map(
+    manifest: SpatialSplitManifest,
+    output_path: Path,
+    ortho_path: Path | None = None,
+) -> Path:
+    """Render a publication-grade spatial dataset split map showing camera footprints and buffer zones.
+
+    Args:
+        manifest: SpatialSplitManifest with footprints and partition information.
+        output_path: Destination PNG file path.
+        ortho_path: Optional georeferenced orthophoto for background visualization.
+
+    Returns:
+        The output path of the saved figure.
+    """
+    fig, ax = plt.subplots(figsize=(12, 10), dpi=200)
+
+    # 1. Background orthophoto if available
+    has_ortho = False
+    ortho_extent: tuple[float, float, float, float] | None = None
+    if ortho_path is not None and ortho_path.exists():
+        try:
+            with RasterReader(ortho_path) as rr:
+                step = max(1, max(rr.width, rr.height) // 2048)
+                rgb = rr.read_rgb(0, 0, rr.width, rr.height)
+                if step > 1:
+                    rgb = rgb[::step, ::step]
+                gt = read_geotransform(ortho_path)
+                x0, dx, _, y0, _, dy = gt
+                x_min = float(x0)
+                x_max = float(x0 + rr.width * dx)
+                y_min = float(min(y0, y0 + rr.height * dy))
+                y_max = float(max(y0, y0 + rr.height * dy))
+                ortho_extent = (x_min, x_max, y_min, y_max)
+                origin_val = "upper" if dy < 0 else "lower"
+                ax.imshow(rgb, extent=ortho_extent, origin=origin_val, alpha=0.75, zorder=1)
+                has_ortho = True
+        except Exception:
+            has_ortho = False
+
+    # Collect geometry bounds
+    xs: list[float] = []
+    ys: list[float] = []
+    for vf in manifest.view_footprints:
+        xs.extend([vf.bounds_xy[0], vf.bounds_xy[2], vf.centroid_world[0]])
+        ys.extend([vf.bounds_xy[1], vf.bounds_xy[3], vf.centroid_world[1]])
+    for of in manifest.object_footprints:
+        xs.append(of.centroid_world[0])
+        ys.append(of.centroid_world[1])
+
+    if not xs and ortho_extent:
+        xs = [ortho_extent[0], ortho_extent[1]]
+        ys = [ortho_extent[2], ortho_extent[3]]
+    elif not xs:
+        xs = [0.0, 100.0]
+        ys = [0.0, 100.0]
+
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    pad = max(5.0, 0.10 * max(max_x - min_x, max_y - min_y, 10.0))
+
+    # Compute center mu and axis
+    ax_vec = manifest.spatial_axis_vector
+    norm_ax = float(np.hypot(ax_vec[0], ax_vec[1]))
+    unit_ax = (ax_vec[0] / norm_ax, ax_vec[1] / norm_ax) if norm_ax > 1e-9 else (1.0, 0.0)
+
+    all_u = [vf.axis_coord for vf in manifest.view_footprints]
+    if all_u:
+        u_min, u_max = min(all_u), max(all_u)
+    else:
+        u_min, u_max = -50.0, 50.0
+
+    mu_x = 0.5 * (min_x + max_x)
+    mu_y = 0.5 * (min_y + max_y)
+    mu = (mu_x, mu_y)
+
+    # Orthogonal projection coordinates
+    px, py = -unit_ax[1], unit_ax[0]
+    all_v: list[float] = []
+    for x, y in zip(xs, ys, strict=False):
+        v = (x - mu_x) * px + (y - mu_y) * py
+        all_v.append(v)
+    v_min = (min(all_v) - pad) if all_v else -50.0
+    v_max = (max(all_v) + pad) if all_v else 50.0
+
+    buf_m = manifest.buffer_m
+    u_tv, u_vt = manifest.u_boundaries
+
+    # 2. Draw partition zone strips
+    if u_tv != float("inf"):
+        # Train zone
+        u_tr_end = (u_tv - buf_m) if buf_m > 0 else u_tv
+        train_poly = _compute_strip_corners(u_min - pad, u_tr_end, v_min, v_max, mu, unit_ax)
+        t_patch = patches.Polygon(
+            train_poly,
+            closed=True,
+            facecolor=ZONE_COLORS["train"]["fill"],
+            edgecolor=ZONE_COLORS["train"]["edge"],
+            alpha=ZONE_COLORS["train"]["alpha_zone"],
+            linestyle="--",
+            linewidth=1.2,
+            zorder=2,
+        )
+        ax.add_patch(t_patch)
+
+        # Buffer zone between train and val
+        if buf_m > 0:
+            buf1_poly = _compute_strip_corners(
+                u_tv - buf_m, u_tv + buf_m, v_min, v_max, mu, unit_ax
+            )
+            b1_patch = patches.Polygon(
+                buf1_poly,
+                closed=True,
+                facecolor=ZONE_COLORS["buffer"]["fill"],
+                edgecolor=ZONE_COLORS["buffer"]["edge"],
+                alpha=ZONE_COLORS["buffer"]["alpha_zone"],
+                hatch=ZONE_COLORS["buffer"]["hatch"],
+                linestyle="-",
+                linewidth=1.5,
+                zorder=3,
+            )
+            ax.add_patch(b1_patch)
+
+        # Val zone
+        u_va_start = (u_tv + buf_m) if buf_m > 0 else u_tv
+        if u_vt != float("inf"):
+            u_va_end = (u_vt - buf_m) if buf_m > 0 else u_vt
+            val_poly = _compute_strip_corners(u_va_start, u_va_end, v_min, v_max, mu, unit_ax)
+            v_patch = patches.Polygon(
+                val_poly,
+                closed=True,
+                facecolor=ZONE_COLORS["val"]["fill"],
+                edgecolor=ZONE_COLORS["val"]["edge"],
+                alpha=ZONE_COLORS["val"]["alpha_zone"],
+                linestyle="--",
+                linewidth=1.2,
+                zorder=2,
+            )
+            ax.add_patch(v_patch)
+
+            # Buffer zone between val and test
+            if buf_m > 0:
+                buf2_poly = _compute_strip_corners(
+                    u_vt - buf_m, u_vt + buf_m, v_min, v_max, mu, unit_ax
+                )
+                b2_patch = patches.Polygon(
+                    buf2_poly,
+                    closed=True,
+                    facecolor=ZONE_COLORS["buffer"]["fill"],
+                    edgecolor=ZONE_COLORS["buffer"]["edge"],
+                    alpha=ZONE_COLORS["buffer"]["alpha_zone"],
+                    hatch=ZONE_COLORS["buffer"]["hatch"],
+                    linestyle="-",
+                    linewidth=1.5,
+                    zorder=3,
+                )
+                ax.add_patch(b2_patch)
+
+            # Test zone
+            u_te_start = (u_vt + buf_m) if buf_m > 0 else u_vt
+            test_poly = _compute_strip_corners(u_te_start, u_max + pad, v_min, v_max, mu, unit_ax)
+            te_patch = patches.Polygon(
+                test_poly,
+                closed=True,
+                facecolor=ZONE_COLORS["test"]["fill"],
+                edgecolor=ZONE_COLORS["test"]["edge"],
+                alpha=ZONE_COLORS["test"]["alpha_zone"],
+                linestyle="--",
+                linewidth=1.2,
+                zorder=2,
+            )
+            ax.add_patch(te_patch)
+        else:
+            val_poly = _compute_strip_corners(u_va_start, u_max + pad, v_min, v_max, mu, unit_ax)
+            v_patch = patches.Polygon(
+                val_poly,
+                closed=True,
+                facecolor=ZONE_COLORS["val"]["fill"],
+                edgecolor=ZONE_COLORS["val"]["edge"],
+                alpha=ZONE_COLORS["val"]["alpha_zone"],
+                linestyle="--",
+                linewidth=1.2,
+                zorder=2,
+            )
+            ax.add_patch(v_patch)
+
+    # 3. Camera view footprint rectangles and optical centers
+    for vf in manifest.view_footprints:
+        z_col = ZONE_COLORS.get(vf.split, ZONE_COLORS["train"])
+        bx0, by0, bx1, by1 = vf.bounds_xy
+        width = max(bx1 - bx0, 0.5)
+        height = max(by1 - by0, 0.5)
+        rect = patches.Rectangle(
+            (bx0, by0),
+            width,
+            height,
+            linewidth=1.2,
+            edgecolor=z_col["edge"],
+            facecolor=z_col["fill"],
+            alpha=z_col["alpha_fp"],
+            hatch=z_col["hatch"],
+            zorder=4,
+        )
+        ax.add_patch(rect)
+
+        # Centroid dot
+        cx, cy, _ = vf.centroid_world
+        ax.scatter(
+            [cx],
+            [cy],
+            color=z_col["edge"],
+            edgecolor="white",
+            linewidth=0.8,
+            s=40,
+            zorder=5,
+        )
+        # Centroid label
+        short_name = Path(vf.image_name).stem
+        ax.annotate(
+            short_name,
+            (cx, cy),
+            textcoords="offset points",
+            xytext=(3, 3),
+            fontsize=7,
+            color="#1e293b",
+            fontweight="bold",
+            zorder=6,
+        )
+
+    # 4. 3D Ground Object Footprints
+    for of in manifest.object_footprints:
+        ox, oy, _ = of.centroid_world
+        rad = max(of.radius_m, 0.5)
+        circle = patches.Circle(
+            (ox, oy),
+            rad,
+            facecolor="#ef4444",
+            edgecolor="#b91c1c",
+            alpha=0.45,
+            linewidth=1.2,
+            linestyle=":",
+            zorder=7,
+        )
+        ax.add_patch(circle)
+        ax.scatter([ox], [oy], color="#b91c1c", marker="*", s=50, zorder=8)
+        ax.annotate(
+            f"{of.label} ({of.object_id})",
+            (ox, oy),
+            textcoords="offset points",
+            xytext=(4, -4),
+            fontsize=6.5,
+            color="#7f1d1d",
+            zorder=9,
+        )
+
+    # 5. Styling & Labels
+    ax.set_xlim(min_x - pad, max_x + pad)
+    ax.set_ylim(min_y - pad, max_y + pad)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlabel("World X / Easting (m)", fontsize=11, fontweight="semibold")
+    ax.set_ylabel("World Y / Northing (m)", fontsize=11, fontweight="semibold")
+    ax.set_title(
+        "RayLabel 3D Raycast Spatial Dataset Split", fontsize=14, fontweight="bold", pad=12
+    )
+    ax.grid(True, linestyle=":", alpha=0.45, zorder=0)
+
+    # Legend handles
+    legend_elements: list[Any] = [
+        patches.Patch(
+            facecolor=ZONE_COLORS["train"]["fill"],
+            edgecolor=ZONE_COLORS["train"]["edge"],
+            label=f"Train ({len(manifest.train_images)} views)",
+            alpha=0.6,
+        ),
+        patches.Patch(
+            facecolor=ZONE_COLORS["val"]["fill"],
+            edgecolor=ZONE_COLORS["val"]["edge"],
+            label=f"Val ({len(manifest.val_images)} views)",
+            alpha=0.6,
+        ),
+    ]
+    if manifest.test_images:
+        legend_elements.append(
+            patches.Patch(
+                facecolor=ZONE_COLORS["test"]["fill"],
+                edgecolor=ZONE_COLORS["test"]["edge"],
+                label=f"Test ({len(manifest.test_images)} views)",
+                alpha=0.6,
+            )
+        )
+    if manifest.buffer_excluded_images:
+        legend_elements.append(
+            patches.Patch(
+                facecolor=ZONE_COLORS["buffer"]["fill"],
+                edgecolor=ZONE_COLORS["buffer"]["edge"],
+                hatch="//",
+                label=f"Buffer Excluded ({len(manifest.buffer_excluded_images)} views)",
+                alpha=0.6,
+            )
+        )
+    if manifest.object_footprints:
+        legend_elements.append(
+            patches.Patch(
+                facecolor="#ef4444",
+                edgecolor="#b91c1c",
+                label=f"3D Objects ({len(manifest.object_footprints)})",
+                alpha=0.6,
+            )
+        )
+    if has_ortho:
+        legend_elements.append(
+            patches.Patch(
+                facecolor="#94a3b8",
+                edgecolor="#64748b",
+                label="Orthophoto Background",
+                alpha=0.6,
+            )
+        )
+
+    ax.legend(handles=legend_elements, loc="upper right", framealpha=0.92, fontsize=8.5)
+
+    # Summary Statistics Box
+    stats_text = (
+        f"Total Views: {len(manifest.view_footprints)}\n"
+        f"Train: {len(manifest.train_images)} | Val: {len(manifest.val_images)} | Test: {len(manifest.test_images)}\n"
+        f"Buffer Excluded: {len(manifest.buffer_excluded_images)}\n"
+        f"Buffer Distance: {manifest.buffer_m:.1f} m\n"
+        f"3D Ground Objects: {len(manifest.object_footprints)}\n"
+        f"Cross-Split Leaked: {manifest.leaked_objects_count} (Zero Leakage)"
+    )
+    ax.text(
+        0.02,
+        0.02,
+        stats_text,
+        transform=ax.transAxes,
+        fontsize=8.5,
+        verticalalignment="bottom",
+        bbox={
+            "boxstyle": "round,pad=0.5",
+            "facecolor": "white",
+            "edgecolor": "#cbd5e1",
+            "alpha": 0.92,
+        },
+        zorder=10,
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    return output_path

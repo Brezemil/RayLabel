@@ -15,6 +15,7 @@ Provides commands for:
 * Semi-supervised pre-labeling with 3D consensus (prelabel)
 * Label and FP/FN prediction auditing (audit-labels)
 * 3D DBSCAN consensus model evaluation (eval-3d)
+* Standalone map creation and spatial overlays (export-map)
 * Frozen embedding extraction (embed)
 * Cosine similarity nearest neighbor search (similar)
 """
@@ -47,6 +48,7 @@ from raylabel.tiers import PROFILES, GpuTier, resolve_profile
 from raylabel.training import (
     AuditConfig,
     ConsensusEvalConfig,
+    ExportMapConfig,
     PrelabelConfig,
     SpatialSplitConfig,
     SplitName,
@@ -56,6 +58,7 @@ from raylabel.training import (
     audit_dataset_labels,
     compute_spatial_split,
     evaluate_3d_consensus,
+    export_prediction_map,
     prelabel_raw_images,
     query_similar,
     train_ssl,
@@ -448,6 +451,20 @@ def annotate(
             help="Annotation & model task type: 'segmentation' (polygons) or 'bbox' (bounding boxes).",
         ),
     ] = "segmentation",
+    split_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--split-file",
+            help="Path to spatial_split.json to skip buffer-excluded images and prevent cross-split propagation.",
+        ),
+    ] = None,
+    split: Annotated[
+        SplitName | None,
+        typer.Option(
+            "--split",
+            help="Target split ('train', 'val', or 'test') to label/propagate.",
+        ),
+    ] = None,
 ) -> None:
     """Launch Labelme GUI with real-time 3D raycast polygon propagation."""
     if not is_gui_available() and not headless:
@@ -464,6 +481,8 @@ def annotate(
         annotations_dir=annotations_dir,
         headless=headless,
         task_type=task_type,
+        split_file=split_file,
+        split=split,
     )
     exit_code = launch_annotator(config)
     if exit_code != 0:
@@ -541,6 +560,20 @@ def propagate(
             help="Annotation & model task type: 'segmentation' (polygons) or 'bbox' (bounding boxes).",
         ),
     ] = "segmentation",
+    split_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--split-file",
+            help="Path to spatial_split.json to skip buffer-excluded images and prevent cross-split propagation.",
+        ),
+    ] = None,
+    split: Annotated[
+        SplitName | None,
+        typer.Option(
+            "--split",
+            help="Target split ('train', 'val', or 'test') to label/propagate.",
+        ),
+    ] = None,
 ) -> None:
     """Propagate 2D polygon annotations across camera views using 3D raycasting."""
     console.print(f"[bold]Propagating polygon annotations across views in {images_dir}...[/bold]")
@@ -551,6 +584,8 @@ def propagate(
         simplify_tol_px=simplify_tol,
         min_visible_ratio=min_visible_ratio,
         task_type=task_type,
+        split_file=split_file,
+        split=split,
     )
     engine = RaycastingEngine(scene=scene, views=rec.views, config=config)
     summary = propagate_dataset(
@@ -646,6 +681,27 @@ def spatial_split_cmd(
             help="Clustering distance in meters for grouping 2D annotations into unique 3D objects.",
         ),
     ] = 1.5,
+    ortho: Annotated[
+        Path | None,
+        typer.Option(
+            "--ortho",
+            help="Optional orthophoto GeoTIFF backdrop for the spatial split visual map and CRS extraction.",
+        ),
+    ] = None,
+    map_output: Annotated[
+        Path | None,
+        typer.Option(
+            "--map-output",
+            help="Output PNG path for the spatial split map (default: <stem>_map.png).",
+        ),
+    ] = None,
+    geojson_output: Annotated[
+        Path | None,
+        typer.Option(
+            "--geojson-output",
+            help="Output QGIS GeoJSON path (default: <stem>_qgis.geojson).",
+        ),
+    ] = None,
 ) -> None:
     """Compute a leakage-free 3D raycast spatial dataset split for multi-view UAV aerial photogrammetry."""
     console.print(f"[bold]Computing leakage-free 3D spatial split for {images_dir}...[/bold]")
@@ -660,6 +716,9 @@ def spatial_split_cmd(
         test_ratio=test_ratio,
         buffer_m=buffer_m,
         object_cluster_eps_m=object_cluster_eps_m,
+        ortho_path=ortho,
+        map_output_path=map_output,
+        geojson_output_path=geojson_output,
     )
     try:
         manifest = compute_spatial_split(config)
@@ -673,10 +732,15 @@ def spatial_split_cmd(
     table.add_row("Train Views", str(len(manifest.train_images)))
     table.add_row("Val Views", str(len(manifest.val_images)))
     table.add_row("Test Views", str(len(manifest.test_images)))
+    table.add_row("Buffer-Excluded Views", str(len(manifest.buffer_excluded_images)))
     table.add_row("3D Objects Tracked", str(len(manifest.object_footprints)))
     table.add_row("Buffer (m)", f"{manifest.buffer_m:.1f} m")
     table.add_row("Cross-Split Leaked Objects", str(manifest.leaked_objects_count))
     table.add_row("Manifest Path", str(manifest.output_path))
+    table.add_row("Visual Split Map", str(manifest.map_path) if manifest.map_path else "N/A")
+    table.add_row(
+        "QGIS GeoJSON Overlay", str(manifest.geojson_path) if manifest.geojson_path else "N/A"
+    )
     console.print(table)
 
 
@@ -1533,6 +1597,13 @@ def eval_3d_cmd(
             help="Override GPU tier profile.",
         ),
     ] = None,
+    ortho: Annotated[
+        Path | None,
+        typer.Option(
+            "--ortho",
+            help="Optional orthophoto GeoTIFF backdrop for map-space prediction vs. GT overlays.",
+        ),
+    ] = None,
 ) -> None:
     """Evaluate 2D detections vs 3D DBSCAN consensus and run hyperparameter grid search across minpts 1, 2, 3."""
     console.print(f"[bold]Evaluating 3D consensus performance on {images_dir}...[/bold]")
@@ -1554,6 +1625,7 @@ def eval_3d_cmd(
         overlap=overlap,
         task_type=task_type,
         gpu_tier=gpu_tier,
+        ortho_path=ortho,
     )
     try:
         summary = evaluate_3d_consensus(config)
@@ -1617,6 +1689,10 @@ def eval_3d_cmd(
         f"iou={summary.overall_best_iou:.2f} "
         f"(3D F1 = [bold green]{summary.overall_best_f1_3d:.4f}[/bold green])\n"
         f"[bold]Baseline 2D F1:[/bold] {summary.baseline_2d_f1:.4f}\n"
+        f"[bold]Map-Space F1:[/bold] {summary.map_space_f1:.4f}\n"
+        f"[bold]Map Predictions vs. GT Overlay:[/bold] {summary.map_predictions_vs_gt_path}\n"
+        f"[bold]Map Predictions-Only Overlay:[/bold] {summary.map_predictions_only_path}\n"
+        f"[bold]QGIS GeoJSON Path:[/bold] {summary.geojson_predictions_vs_gt_path}\n"
         f"[bold]Summary Report Path:[/bold] {summary.report_path}\n"
         f"[bold]Summary Report & Plots Path:[/bold] {summary.summary_plot_path}"
     )
@@ -1627,6 +1703,205 @@ def eval_3d_cmd(
             border_style="green",
         )
     )
+
+
+@app.command("export-map")
+def export_map_cmd(
+    images_dir: Annotated[
+        Path,
+        typer.Option(
+            "--images-dir",
+            "-i",
+            help="Directory containing full-resolution raw UAV aerial survey images.",
+        ),
+    ],
+    mesh: Annotated[
+        Path,
+        typer.Option(
+            "--mesh",
+            "-m",
+            help="Path to 3D surface mesh (mesh.ply).",
+        ),
+    ],
+    colmap_dir: Annotated[
+        Path,
+        typer.Option(
+            "--colmap-dir",
+            "-c",
+            help="Path to COLMAP sparse model directory.",
+        ),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            help="Output directory for generated prediction maps and GeoJSON overlays.",
+        ),
+    ] = Path("eval_3d/map"),
+    model: Annotated[
+        Path | None,
+        typer.Option(
+            "--model",
+            help="Trained model.pt checkpoint for sliding-window inference.",
+        ),
+    ] = None,
+    predictions_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--predictions-dir",
+            "-p",
+            help="Optional directory containing candidate prediction JSON sidecars.",
+        ),
+    ] = None,
+    annotations_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--annotations-dir",
+            "-a",
+            help="Directory for Ground Truth Labelme JSON sidecars (defaults to images_dir).",
+        ),
+    ] = None,
+    ortho: Annotated[
+        Path | None,
+        typer.Option(
+            "--ortho",
+            help="Optional orthophoto GeoTIFF backdrop.",
+        ),
+    ] = None,
+    split_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--split-file",
+            help="Optional path to spatial_split.json to filter views.",
+        ),
+    ] = None,
+    split: Annotated[
+        SplitName | None,
+        typer.Option(
+            "--split",
+            help="Dataset partition to process ('train', 'val', or 'test').",
+        ),
+    ] = None,
+    min_samples: Annotated[
+        int,
+        typer.Option(
+            "--min-samples",
+            help="DBSCAN min_samples (minpts) for multi-view 3D consensus.",
+        ),
+    ] = 2,
+    eps: Annotated[
+        float,
+        typer.Option(
+            "--eps",
+            help="DBSCAN 3D clustering radius in meters.",
+        ),
+    ] = 1.5,
+    confidence_threshold: Annotated[
+        float,
+        typer.Option(
+            "--confidence-threshold",
+            help="Confidence threshold for candidate detections.",
+        ),
+    ] = 0.45,
+    iou_threshold: Annotated[
+        float,
+        typer.Option(
+            "--iou-threshold",
+            help="IoU match threshold for map-space consensus vs Ground Truth.",
+        ),
+    ] = 0.25,
+    predictions_only: Annotated[
+        bool,
+        typer.Option(
+            "--predictions-only",
+            help="Generate only the predictions map without Ground Truth comparison.",
+        ),
+    ] = False,
+    slice_size: Annotated[
+        int,
+        typer.Option(
+            "--slice-size",
+            help="Tile resolution for sliding-window model inference.",
+        ),
+    ] = 512,
+    overlap: Annotated[
+        float,
+        typer.Option(
+            "--overlap",
+            help="Sliding-window overlap ratio.",
+        ),
+    ] = 0.2,
+    task_type: Annotated[
+        TaskType,
+        typer.Option(
+            "--task-type",
+            "-t",
+            help="Annotation & model task type: 'segmentation' (polygons) or 'bbox' (bounding boxes).",
+        ),
+    ] = "segmentation",
+    gpu_tier: Annotated[
+        GpuTier | None,
+        typer.Option(
+            "--gpu-tier",
+            help="Override GPU tier profile.",
+        ),
+    ] = None,
+) -> None:
+    """Generate map-space consensus predictions and optional predictions vs. GT map overlays."""
+    console.print(f"[bold]Generating map-space prediction map for {images_dir}...[/bold]")
+    config = ExportMapConfig(
+        images_dir=images_dir,
+        mesh_path=mesh,
+        colmap_dir=colmap_dir,
+        output_dir=output_dir,
+        model_path=model,
+        predictions_dir=predictions_dir,
+        annotations_dir=annotations_dir,
+        ortho_path=ortho,
+        split_file=split_file,
+        split=split,
+        min_samples=min_samples,
+        eps=eps,
+        confidence_threshold=confidence_threshold,
+        iou_threshold=iou_threshold,
+        predictions_only=predictions_only,
+        slice_size=slice_size,
+        overlap=overlap,
+        task_type=task_type,
+        gpu_tier=gpu_tier,
+    )
+    try:
+        summary = export_prediction_map(config)
+    except Exception as exc:
+        console.print(f"[bold red]Error generating prediction map: {exc}[/bold red]")
+        raise typer.Exit(code=1) from None
+
+    table = Table(title="Map-Space Prediction Map Summary")
+    table.add_column("Property", style="cyan")
+    table.add_column("Value", style="green")
+    table.add_row("Consensus Predictions", str(summary.num_consensus_predictions))
+    table.add_row("Ground Truth Objects", str(summary.num_gt_objects))
+    if summary.f1_map is not None:
+        prec_str = f"{summary.precision_map:.4f}" if summary.precision_map is not None else "N/A"
+        rec_str = f"{summary.recall_map:.4f}" if summary.recall_map is not None else "N/A"
+        f1_str = f"{summary.f1_map:.4f}"
+        iou_str = f"{summary.mean_iou_map:.4f}" if summary.mean_iou_map is not None else "N/A"
+        table.add_row(
+            "Map-Space Precision / Recall / F1 / IoU",
+            f"{prec_str} / {rec_str} / {f1_str} / {iou_str}",
+        )
+    table.add_row(
+        "Predictions vs. GT Map (PNG & GeoJSON)",
+        f"{summary.map_predictions_vs_gt_png} & {summary.predictions_vs_gt_geojson}"
+        if summary.map_predictions_vs_gt_png and summary.predictions_vs_gt_geojson
+        else "N/A",
+    )
+    table.add_row(
+        "Predictions-Only Map (PNG & GeoJSON)",
+        f"{summary.map_predictions_only_png} & {summary.predictions_only_geojson}",
+    )
+    console.print(table)
 
 
 @app.command("download-weights")

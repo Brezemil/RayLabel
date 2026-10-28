@@ -835,12 +835,44 @@ def test_cli_spatial_split_and_eval_3d_workflow(tmp_path: Path) -> None:
     )
     assert res_split.exit_code == 0, res_split.output
     assert split_file.is_file()
+    assert (tmp_path / "data" / "spatial_split_map.png").is_file()
+    assert (tmp_path / "data" / "spatial_split_qgis.geojson").is_file()
+    assert "Buffer-Excluded Views" in res_split.output
     split_meta = json.loads(split_file.read_text(encoding="utf-8"))
     assert split_meta["leaked_objects_count"] == 0
     assert len(split_meta["train_images"]) > 0
     assert len(split_meta["val_images"]) > 0
 
-    # 3. Run raylabel slice --split-file ... --split train
+    # 3. Run raylabel propagate with --split-file and --split train
+    res_prop = runner.invoke(
+        app,
+        [
+            "propagate",
+            "--images-dir",
+            str(images_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--annotations-dir",
+            str(ann_dir),
+            "--split-file",
+            str(split_file),
+            "--split",
+            "train",
+        ],
+    )
+    assert res_prop.exit_code == 0, res_prop.output
+    assert "Propagated Shapes" in res_prop.output
+
+    buffer_views = split_meta.get("buffer_excluded_images", [])
+    for b_view in buffer_views:
+        b_sc = ann_dir / f"{Path(b_view).stem}.json"
+        if b_sc.is_file():
+            sc_obj = load_sidecar(b_sc)
+            assert not any(p.propagated for p in sc_obj.polygons)
+
+    # 4. Run raylabel slice --split-file ... --split train
     slices_dir = tmp_path / "slices_train"
     res_slice = runner.invoke(
         app,
@@ -864,7 +896,7 @@ def test_cli_spatial_split_and_eval_3d_workflow(tmp_path: Path) -> None:
     coco_path = slices_dir / "256" / "coco.json"
     assert coco_path.is_file()
 
-    # 4. Run raylabel eval-3d via CliRunner
+    # 5. Run raylabel eval-3d via CliRunner
     eval_dir = tmp_path / "eval_3d"
     res_eval = runner.invoke(
         app,
@@ -910,7 +942,67 @@ def test_cli_spatial_split_and_eval_3d_workflow(tmp_path: Path) -> None:
         assert (m_dir / f"metrics_minpts_{m}.json").is_file()
         assert (m_dir / f"grid_search_minpts_{m}.csv").is_file()
 
-    # Check summary folder
+    # Check summary folder includes map overlays and geojson
     assert (eval_dir / "summary" / "minpts_1_2_3_comparison.png").is_file()
     assert (eval_dir / "summary" / "eval_3d_summary.csv").is_file()
     assert (eval_dir / "summary" / "eval_3d_report.json").is_file()
+    assert (eval_dir / "summary" / "map_predictions_vs_gt.png").is_file()
+    assert (eval_dir / "summary" / "map_predictions_only.png").is_file()
+    assert (eval_dir / "summary" / "predictions_vs_gt.geojson").is_file()
+    assert (eval_dir / "summary" / "predictions_only.geojson").is_file()
+
+    # 6. Run raylabel export-map in default mode (Predictions vs. GT + Predictions-Only)
+    map_dir = tmp_path / "eval_3d" / "map"
+    res_export = runner.invoke(
+        app,
+        [
+            "export-map",
+            "--images-dir",
+            str(images_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--annotations-dir",
+            str(ann_dir),
+            "--output-dir",
+            str(map_dir),
+            "--split-file",
+            str(split_file),
+            "--slice-size",
+            "256",
+        ],
+    )
+    assert res_export.exit_code == 0, res_export.output
+    assert "Map-Space Prediction Map Summary" in res_export.output
+    assert (map_dir / "map_predictions_vs_gt.png").is_file()
+    assert (map_dir / "map_predictions_only.png").is_file()
+    assert (map_dir / "predictions_vs_gt.geojson").is_file()
+    assert (map_dir / "predictions_only.geojson").is_file()
+
+    # 7. Run raylabel export-map with --predictions-only
+    map_pred_dir = tmp_path / "eval_3d" / "map_pred_only"
+    res_export_only = runner.invoke(
+        app,
+        [
+            "export-map",
+            "--images-dir",
+            str(images_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--output-dir",
+            str(map_pred_dir),
+            "--split-file",
+            str(split_file),
+            "--predictions-only",
+            "--slice-size",
+            "256",
+        ],
+    )
+    assert res_export_only.exit_code == 0, res_export_only.output
+    assert "Map-Space Prediction Map Summary" in res_export_only.output
+    assert (map_pred_dir / "map_predictions_only.png").is_file()
+    assert (map_pred_dir / "predictions_only.geojson").is_file()
+    assert not (map_pred_dir / "map_predictions_vs_gt.png").exists()

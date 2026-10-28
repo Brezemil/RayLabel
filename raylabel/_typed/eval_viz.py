@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +26,15 @@ import numpy as np
 from shapely.geometry import MultiPoint, Polygon  # type: ignore[import-untyped]
 from sklearn.cluster import DBSCAN  # type: ignore[import-untyped]
 
-from raylabel.types import Float64Array, Int64Array, Points2D, Points3D, as_points2d, as_points3d
+from raylabel.types import (
+    Float64Array,
+    Int64Array,
+    Points2D,
+    Points3D,
+    UInt8Image,
+    as_points2d,
+    as_points3d,
+)
 
 # ---------------------------------------------------------------------------
 # 1. 3D DBSCAN Clustering
@@ -670,6 +678,483 @@ def plot_minpts_comparison_summary(
             ax.spines[spine].set_visible(False)
         for spine in ["left", "bottom"]:
             ax.spines[spine].set_color("#64748b")
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# 4. Map-Space Consensus Overlays & Standalone Map Creation
+# ---------------------------------------------------------------------------
+
+
+def load_ortho_backdrop(
+    ortho_path: Path | None,
+) -> tuple[UInt8Image, tuple[float, float, float, float]] | None:
+    """Load an orthophoto raster as an RGB image and its bounding box extent (xmin, xmax, ymin, ymax).
+
+    Returns None if ortho_path is None, does not exist, or cannot be read.
+    """
+    if ortho_path is None or not ortho_path.exists():
+        return None
+    try:
+        from raylabel._typed.raster import RasterReader, read_geotransform
+
+        gt = read_geotransform(ortho_path)
+        with RasterReader(ortho_path) as reader:
+            w, h = reader.width, reader.height
+            if w <= 0 or h <= 0:
+                return None
+            step = max(1, max(w // 2048, h // 2048))
+            rgb = reader.read_rgb(0, 0, w, h)
+            if step > 1:
+                rgb = np.ascontiguousarray(rgb[::step, ::step])
+
+        x0, res_x, _, y0, _, res_y = gt
+        xmin = float(x0)
+        xmax = float(x0 + w * res_x)
+        ymin = float(y0 + h * res_y)
+        ymax = float(y0)
+        if xmin > xmax:
+            xmin, xmax = xmax, xmin
+        if ymin > ymax:
+            ymin, ymax = ymax, ymin
+        return rgb, (xmin, xmax, ymin, ymax)
+    except Exception:
+        return None
+
+
+def plot_map_predictions_vs_gt(
+    gt_footprints: Sequence[Points2D],
+    gt_labels: Sequence[str],
+    gt_matched: Sequence[bool],
+    pred_footprints: Sequence[Points2D],
+    pred_labels: Sequence[str],
+    pred_confidences: Sequence[float],
+    pred_support_views: Sequence[int],
+    pred_is_tp: Sequence[bool],
+    out_path: Path,
+    ortho_path: Path | None = None,
+    title: str = "Map-Space Consensus Predictions vs. Ground Truth",
+) -> Path:
+    """Render Ground Truth footprints vs. 3D Consensus predictions in map coordinates."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(10.0, 9.0), dpi=200)
+
+    backdrop = load_ortho_backdrop(ortho_path)
+
+    all_x: list[float] = []
+    all_y: list[float] = []
+    for fp in gt_footprints:
+        if len(fp) > 0:
+            all_x.extend(float(pt[0]) for pt in fp)
+            all_y.extend(float(pt[1]) for pt in fp)
+    for fp in pred_footprints:
+        if len(fp) > 0:
+            all_x.extend(float(pt[0]) for pt in fp)
+            all_y.extend(float(pt[1]) for pt in fp)
+
+    if backdrop is not None:
+        rgb, (b_xmin, b_xmax, b_ymin, b_ymax) = backdrop
+        ax.imshow(
+            rgb, extent=(b_xmin, b_xmax, b_ymin, b_ymax), origin="upper", alpha=0.88, zorder=1
+        )
+        if all_x:
+            fp_xmin, fp_xmax = min(all_x), max(all_x)
+            fp_ymin, fp_ymax = min(all_y), max(all_y)
+            span_x = max(fp_xmax - fp_xmin, 10.0)
+            span_y = max(fp_ymax - fp_ymin, 10.0)
+            pad_x = span_x * 0.15
+            pad_y = span_y * 0.15
+            view_xmin = max(b_xmin, fp_xmin - pad_x)
+            view_xmax = min(b_xmax, fp_xmax + pad_x)
+            view_ymin = max(b_ymin, fp_ymin - pad_y)
+            view_ymax = min(b_ymax, fp_ymax + pad_y)
+            if view_xmax <= view_xmin:
+                view_xmin, view_xmax = b_xmin, b_xmax
+            if view_ymax <= view_ymin:
+                view_ymin, view_ymax = b_ymin, b_ymax
+            ax.set_xlim(view_xmin, view_xmax)
+            ax.set_ylim(view_ymin, view_ymax)
+        else:
+            ax.set_xlim(b_xmin, b_xmax)
+            ax.set_ylim(b_ymin, b_ymax)
+    else:
+        ax.set_facecolor("#f8fafc")
+        ax.grid(True, linestyle="--", alpha=0.35, color="#94a3b8", zorder=1)
+        if all_x:
+            fp_xmin, fp_xmax = min(all_x), max(all_x)
+            fp_ymin, fp_ymax = min(all_y), max(all_y)
+            span_x = max(fp_xmax - fp_xmin, 10.0)
+            span_y = max(fp_ymax - fp_ymin, 10.0)
+            pad_x = span_x * 0.15
+            pad_y = span_y * 0.15
+            ax.set_xlim(fp_xmin - pad_x, fp_xmax + pad_x)
+            ax.set_ylim(fp_ymin - pad_y, fp_ymax + pad_y)
+        else:
+            ax.set_xlim(0.0, 100.0)
+            ax.set_ylim(0.0, 100.0)
+
+    # 1. Ground Truth footprints
+    for fp, _lbl, matched in zip(gt_footprints, gt_labels, gt_matched, strict=False):
+        pts = as_points2d(fp)
+        if len(pts) < 3:
+            pts = compute_convex_hull_2d(pts, buffer_radius=0.5)
+        if len(pts) < 3:
+            continue
+        if matched:
+            poly = patches.Polygon(
+                pts,
+                closed=True,
+                facecolor="#10b981",
+                edgecolor="#059669",
+                linewidth=2.0,
+                alpha=0.25,
+                zorder=3,
+            )
+        else:
+            poly = patches.Polygon(
+                pts,
+                closed=True,
+                facecolor="#f59e0b",
+                edgecolor="#d97706",
+                linewidth=2.2,
+                linestyle="--",
+                hatch="//",
+                alpha=0.20,
+                zorder=3,
+            )
+        ax.add_patch(poly)
+
+    # 2. Consensus Prediction footprints
+    for fp, lbl, conf, views, is_tp in zip(
+        pred_footprints, pred_labels, pred_confidences, pred_support_views, pred_is_tp, strict=False
+    ):
+        pts = as_points2d(fp)
+        if len(pts) < 3:
+            pts = compute_convex_hull_2d(pts, buffer_radius=0.5)
+        if len(pts) < 3:
+            continue
+        if is_tp:
+            poly = patches.Polygon(
+                pts,
+                closed=True,
+                facecolor="#06b6d4",
+                edgecolor="#0891b2",
+                linewidth=2.2,
+                alpha=0.30,
+                zorder=4,
+            )
+            badge_color = "#0e7490"
+            badge_bg = "#ecfeff"
+        else:
+            poly = patches.Polygon(
+                pts,
+                closed=True,
+                facecolor="#ef4444",
+                edgecolor="#dc2626",
+                linewidth=2.2,
+                alpha=0.28,
+                zorder=4,
+            )
+            badge_color = "#b91c1c"
+            badge_bg = "#fef2f2"
+        ax.add_patch(poly)
+
+        cx = float(np.mean(pts[:, 0]))
+        cy = float(np.mean(pts[:, 1]))
+        badge_txt = f"{lbl} {conf:.2f} ({views}v)"
+        ax.annotate(
+            badge_txt,
+            xy=(cx, cy),
+            ha="center",
+            va="center",
+            fontsize=7.5,
+            fontweight="semibold",
+            color=badge_color,
+            bbox=dict(
+                boxstyle="round,pad=0.25",
+                fc=badge_bg,
+                ec=badge_color,
+                lw=0.9,
+                alpha=0.90,
+            ),
+            zorder=6,
+        )
+
+    # 3. Metrics banner
+    tp_count = sum(1 for tp in pred_is_tp if tp)
+    fp_count = len(pred_is_tp) - tp_count
+    fn_count = sum(1 for m in gt_matched if not m)
+    map_prec = tp_count / (tp_count + fp_count) if (tp_count + fp_count) > 0 else 0.0
+    map_rec = tp_count / (tp_count + fn_count) if (tp_count + fn_count) > 0 else 0.0
+    denom_f1 = map_prec + map_rec
+    map_f1 = (2.0 * map_prec * map_rec / denom_f1) if denom_f1 > 0 else 0.0
+
+    banner_txt = (
+        f"Map Prec: {map_prec:.3f} | Map Rec: {map_rec:.3f} | "
+        f"Map F1: {map_f1:.3f}  [TP: {tp_count}, FP: {fp_count}, FN: {fn_count}]"
+    )
+
+    # 4. North arrow indicator
+    ax.annotate(
+        "",
+        xy=(0.96, 0.94),
+        xytext=(0.96, 0.86),
+        arrowprops=dict(
+            facecolor="#0f172a",
+            edgecolor="#0f172a",
+            width=2.5,
+            headwidth=8.0,
+            headlength=8.0,
+        ),
+        xycoords="axes fraction",
+        zorder=10,
+    )
+    ax.text(
+        0.96,
+        0.955,
+        "N",
+        ha="center",
+        va="bottom",
+        fontsize=10,
+        fontweight="bold",
+        color="#0f172a",
+        transform=ax.transAxes,
+        zorder=10,
+    )
+
+    # 5. Legend
+    legend_elements = [
+        patches.Patch(
+            facecolor="#10b981",
+            edgecolor="#059669",
+            alpha=0.35,
+            label=f"GT Matched TP ({sum(1 for m in gt_matched if m)})",
+        ),
+        patches.Patch(
+            facecolor="#f59e0b",
+            edgecolor="#d97706",
+            hatch="//",
+            alpha=0.30,
+            label=f"GT Missed FN ({fn_count})",
+        ),
+        patches.Patch(
+            facecolor="#06b6d4",
+            edgecolor="#0891b2",
+            alpha=0.40,
+            label=f"Consensus Pred TP ({tp_count})",
+        ),
+        patches.Patch(
+            facecolor="#ef4444",
+            edgecolor="#dc2626",
+            alpha=0.38,
+            label=f"Consensus Pred FP ({fp_count})",
+        ),
+    ]
+    ax.legend(
+        handles=legend_elements,
+        loc="lower left",
+        frameon=True,
+        facecolor="#ffffff",
+        edgecolor="#cbd5e1",
+        fontsize=8.5,
+    )
+
+    ax.set_aspect("equal")
+    ax.set_xlabel("Map X (meters)", fontsize=10, fontweight="medium", color="#1e293b")
+    ax.set_ylabel("Map Y (meters)", fontsize=10, fontweight="medium", color="#1e293b")
+    ax.set_title(f"{title}\n{banner_txt}", fontsize=11, fontweight="bold", color="#0f172a", pad=10)
+
+    for spine in ["top", "right"]:
+        ax.spines[spine].set_visible(False)
+    for spine in ["left", "bottom"]:
+        ax.spines[spine].set_color("#64748b")
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_map_predictions_only(
+    pred_footprints: Sequence[Points2D],
+    pred_labels: Sequence[str],
+    pred_confidences: Sequence[float],
+    pred_support_views: Sequence[int],
+    out_path: Path,
+    ortho_path: Path | None = None,
+    title: str = "Map-Space Multi-View Consensus Predictions",
+) -> Path:
+    """Render 3D Consensus predictions colored by class in map coordinates."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(10.0, 9.0), dpi=200)
+
+    backdrop = load_ortho_backdrop(ortho_path)
+
+    all_x: list[float] = []
+    all_y: list[float] = []
+    for fp in pred_footprints:
+        if len(fp) > 0:
+            all_x.extend(float(pt[0]) for pt in fp)
+            all_y.extend(float(pt[1]) for pt in fp)
+
+    if backdrop is not None:
+        rgb, (b_xmin, b_xmax, b_ymin, b_ymax) = backdrop
+        ax.imshow(
+            rgb, extent=(b_xmin, b_xmax, b_ymin, b_ymax), origin="upper", alpha=0.88, zorder=1
+        )
+        if all_x:
+            fp_xmin, fp_xmax = min(all_x), max(all_x)
+            fp_ymin, fp_ymax = min(all_y), max(all_y)
+            span_x = max(fp_xmax - fp_xmin, 10.0)
+            span_y = max(fp_ymax - fp_ymin, 10.0)
+            pad_x = span_x * 0.15
+            pad_y = span_y * 0.15
+            view_xmin = max(b_xmin, fp_xmin - pad_x)
+            view_xmax = min(b_xmax, fp_xmax + pad_x)
+            view_ymin = max(b_ymin, fp_ymin - pad_y)
+            view_ymax = min(b_ymax, fp_ymax + pad_y)
+            if view_xmax <= view_xmin:
+                view_xmin, view_xmax = b_xmin, b_xmax
+            if view_ymax <= view_ymin:
+                view_ymin, view_ymax = b_ymin, b_ymax
+            ax.set_xlim(view_xmin, view_xmax)
+            ax.set_ylim(view_ymin, view_ymax)
+        else:
+            ax.set_xlim(b_xmin, b_xmax)
+            ax.set_ylim(b_ymin, b_ymax)
+    else:
+        ax.set_facecolor("#f8fafc")
+        ax.grid(True, linestyle="--", alpha=0.35, color="#94a3b8", zorder=1)
+        if all_x:
+            fp_xmin, fp_xmax = min(all_x), max(all_x)
+            fp_ymin, fp_ymax = min(all_y), max(all_y)
+            span_x = max(fp_xmax - fp_xmin, 10.0)
+            span_y = max(fp_ymax - fp_ymin, 10.0)
+            pad_x = span_x * 0.15
+            pad_y = span_y * 0.15
+            ax.set_xlim(fp_xmin - pad_x, fp_xmax + pad_x)
+            ax.set_ylim(fp_ymin - pad_y, fp_ymax + pad_y)
+        else:
+            ax.set_xlim(0.0, 100.0)
+            ax.set_ylim(0.0, 100.0)
+
+    palette = [
+        "#0284c7",  # Sky blue
+        "#10b981",  # Emerald
+        "#f59e0b",  # Amber
+        "#8b5cf6",  # Purple
+        "#ec4899",  # Pink
+        "#06b6d4",  # Cyan
+        "#f97316",  # Orange
+        "#14b8a6",  # Teal
+    ]
+    unique_labels = sorted(set(pred_labels))
+    label_to_color = {lbl: palette[i % len(palette)] for i, lbl in enumerate(unique_labels)}
+
+    for fp, lbl, conf, views in zip(
+        pred_footprints, pred_labels, pred_confidences, pred_support_views, strict=False
+    ):
+        pts = as_points2d(fp)
+        if len(pts) < 3:
+            pts = compute_convex_hull_2d(pts, buffer_radius=0.5)
+        if len(pts) < 3:
+            continue
+        c = label_to_color.get(lbl, "#0284c7")
+        poly = patches.Polygon(
+            pts,
+            closed=True,
+            facecolor=c,
+            edgecolor=c,
+            linewidth=2.0,
+            alpha=0.35,
+            zorder=4,
+        )
+        ax.add_patch(poly)
+
+        cx = float(np.mean(pts[:, 0]))
+        cy = float(np.mean(pts[:, 1]))
+        badge_txt = f"{lbl} {conf:.2f} ({views}v)"
+        ax.annotate(
+            badge_txt,
+            xy=(cx, cy),
+            ha="center",
+            va="center",
+            fontsize=7.5,
+            fontweight="semibold",
+            color="#0f172a",
+            bbox=dict(
+                boxstyle="round,pad=0.25",
+                fc="#ffffff",
+                ec=c,
+                lw=1.0,
+                alpha=0.90,
+            ),
+            zorder=6,
+        )
+
+    # North arrow indicator
+    ax.annotate(
+        "",
+        xy=(0.96, 0.94),
+        xytext=(0.96, 0.86),
+        arrowprops=dict(
+            facecolor="#0f172a",
+            edgecolor="#0f172a",
+            width=2.5,
+            headwidth=8.0,
+            headlength=8.0,
+        ),
+        xycoords="axes fraction",
+        zorder=10,
+    )
+    ax.text(
+        0.96,
+        0.955,
+        "N",
+        ha="center",
+        va="bottom",
+        fontsize=10,
+        fontweight="bold",
+        color="#0f172a",
+        transform=ax.transAxes,
+        zorder=10,
+    )
+
+    legend_elements = [
+        patches.Patch(
+            facecolor=label_to_color.get(lbl, "#0284c7"),
+            edgecolor=label_to_color.get(lbl, "#0284c7"),
+            alpha=0.40,
+            label=f"{lbl} (n={sum(1 for pl in pred_labels if pl == lbl)})",
+        )
+        for lbl in unique_labels
+    ]
+    if legend_elements:
+        ax.legend(
+            handles=legend_elements,
+            loc="lower left",
+            frameon=True,
+            facecolor="#ffffff",
+            edgecolor="#cbd5e1",
+            fontsize=8.5,
+        )
+
+    subtitle = (
+        f"Total 3D Consensus Predictions: {len(pred_footprints)} | Classes: {len(unique_labels)}"
+    )
+    ax.set_aspect("equal")
+    ax.set_xlabel("Map X (meters)", fontsize=10, fontweight="medium", color="#1e293b")
+    ax.set_ylabel("Map Y (meters)", fontsize=10, fontweight="medium", color="#1e293b")
+    ax.set_title(f"{title}\n{subtitle}", fontsize=11, fontweight="bold", color="#0f172a", pad=10)
+
+    for spine in ["top", "right"]:
+        ax.spines[spine].set_visible(False)
+    for spine in ["left", "bottom"]:
+        ax.spines[spine].set_color("#64748b")
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=200, bbox_inches="tight")

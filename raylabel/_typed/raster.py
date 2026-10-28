@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import tempfile
 from dataclasses import dataclass
@@ -282,3 +283,20 @@ def read_geotransform(path: Path) -> tuple[float, float, float, float, float, fl
         float(gt[4]),
         float(gt[5]),
     )
+
+
+def read_raster_crs(path: Path) -> tuple[str, int | None]:
+    """Read CRS WKT and EPSG code (if available) from a raster dataset."""
+    ds: Any = gdal.Open(str(path), gdal.GA_ReadOnly)
+    if ds is None:
+        raise FileNotFoundError(path)
+    wkt = str(ds.GetProjectionRef() or ds.GetProjection() or "")
+    epsg: int | None = None
+    if wkt:
+        srs: Any = osr.SpatialReference()
+        srs.ImportFromWkt(wkt)
+        code: Any = srs.GetAuthorityCode(None)
+        if code is not None:
+            with contextlib.suppress(ValueError, TypeError):
+                epsg = int(code)
+    return wkt, epsg

@@ -14,10 +14,13 @@ from raylabel._typed.eval_viz import (
     plot_3d_spatial_clusters,
     plot_f1_confidence_curves,
     plot_grid_search_heatmap,
+    plot_map_predictions_only,
+    plot_map_predictions_vs_gt,
     plot_minpts_comparison_summary,
     plot_precision_recall_curve,
     run_dbscan_3d,
 )
+from raylabel._typed.raster import GeoGrid, GeoTiffWriter
 from raylabel.annotation.raycaster import PropagationConfig, RaycastingEngine, propagate_dataset
 from raylabel.annotation.sidecar import (
     PolygonShape,
@@ -30,9 +33,12 @@ from raylabel.slicing.slicer import SliceConfig, slice_dataset
 from raylabel.training.active_learning import SupervisedConfig, train_supervised_model
 from raylabel.training.consensus_eval import (
     ConsensusEvalConfig,
+    ExportMapConfig,
+    ExportMapSummary,
     evaluate_3d_consensus,
+    export_prediction_map,
 )
-from raylabel.types import Float64Array, Points3D
+from raylabel.types import Float64Array, Points2D, Points3D
 
 # ---------------------------------------------------------------------------
 # 1. 3D DBSCAN Adapter Unit Tests
@@ -208,6 +214,47 @@ def test_eval_viz_plotting_functions(tmp_path: Path) -> None:
     assert p5.exists()
     assert p5.stat().st_size > 1000
 
+    # 6. Map-space Predictions vs. GT overlay
+    gt_fps: list[Points2D] = [
+        np.array([[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0]], dtype=np.float64),
+        np.array([[10.0, 10.0], [15.0, 10.0], [15.0, 15.0], [10.0, 15.0]], dtype=np.float64),
+    ]
+    gt_lbls = ["car", "tree"]
+    gt_matched = [True, False]
+    pred_fps: list[Points2D] = [
+        np.array([[0.2, 0.1], [5.1, 0.0], [5.0, 5.1], [0.1, 4.9]], dtype=np.float64),
+        np.array([[20.0, 20.0], [22.0, 20.0], [22.0, 22.0], [20.0, 22.0]], dtype=np.float64),
+    ]
+    pred_lbls = ["car", "car"]
+    pred_confs = [0.92, 0.65]
+    pred_views = [3, 1]
+    pred_is_tp = [True, False]
+
+    p6 = plot_map_predictions_vs_gt(
+        gt_footprints=gt_fps,
+        gt_labels=gt_lbls,
+        gt_matched=gt_matched,
+        pred_footprints=pred_fps,
+        pred_labels=pred_lbls,
+        pred_confidences=pred_confs,
+        pred_support_views=pred_views,
+        pred_is_tp=pred_is_tp,
+        out_path=tmp_path / "map_vs_gt.png",
+    )
+    assert p6.exists()
+    assert p6.stat().st_size > 1000
+
+    # 7. Map-space Predictions Only overlay
+    p7 = plot_map_predictions_only(
+        pred_footprints=pred_fps,
+        pred_labels=pred_lbls,
+        pred_confidences=pred_confs,
+        pred_support_views=pred_views,
+        out_path=tmp_path / "map_only.png",
+    )
+    assert p7.exists()
+    assert p7.stat().st_size > 1000
+
 
 # ---------------------------------------------------------------------------
 # 3. Orthophoto / DSM Input Rejection Guard Test
@@ -331,6 +378,29 @@ def test_evaluate_3d_consensus_synthetic_with_noise(tmp_path: Path) -> None:
     assert res_2.precision_3d >= res_1.precision_3d
 
     # 6. Verify directory tree and files for all minpts and summary
+    assert summary.map_predictions_vs_gt_path is not None
+    assert summary.map_predictions_vs_gt_path.exists()
+    assert summary.map_predictions_vs_gt_path.stat().st_size > 1000
+    assert summary.map_predictions_only_path is not None
+    assert summary.map_predictions_only_path.exists()
+    assert summary.map_predictions_only_path.stat().st_size > 1000
+    assert summary.geojson_predictions_vs_gt_path is not None
+    assert summary.geojson_predictions_vs_gt_path.exists()
+    assert summary.geojson_predictions_only_path is not None
+    assert summary.geojson_predictions_only_path.exists()
+
+    geojson_vs_gt_content = json.loads(
+        summary.geojson_predictions_vs_gt_path.read_text(encoding="utf-8")
+    )
+    assert geojson_vs_gt_content["type"] == "FeatureCollection"
+    assert len(geojson_vs_gt_content["features"]) > 0
+
+    geojson_only_content = json.loads(
+        summary.geojson_predictions_only_path.read_text(encoding="utf-8")
+    )
+    assert geojson_only_content["type"] == "FeatureCollection"
+    assert len(geojson_only_content["features"]) > 0
+
     for minpts in (1, 2, 3):
         folder = eval_out_dir / f"minpts_{minpts}"
         assert folder.is_dir()
@@ -338,6 +408,10 @@ def test_evaluate_3d_consensus_synthetic_with_noise(tmp_path: Path) -> None:
         assert (folder / "precision_recall_curve.png").stat().st_size > 1000
         assert (folder / "dbscan_grid_heatmap.png").stat().st_size > 1000
         assert (folder / "spatial_clusters_3d.png").stat().st_size > 1000
+        assert (folder / "map_predictions_vs_gt.png").stat().st_size > 1000
+        assert (folder / "map_predictions_only.png").stat().st_size > 1000
+        assert (folder / "predictions_vs_gt.geojson").exists()
+        assert (folder / "predictions_only.geojson").exists()
 
         metrics_json = folder / f"metrics_minpts_{minpts}.json"
         assert metrics_json.exists()
@@ -346,6 +420,10 @@ def test_evaluate_3d_consensus_synthetic_with_noise(tmp_path: Path) -> None:
         assert "f1_3d" in metrics_data
         assert "precision_3d" in metrics_data
         assert "recall_3d" in metrics_data
+        assert "map_space_precision" in metrics_data
+        assert "map_space_recall" in metrics_data
+        assert "map_space_f1" in metrics_data
+        assert "map_space_mean_iou" in metrics_data
 
         grid_csv = folder / f"grid_search_minpts_{minpts}.csv"
         assert grid_csv.exists()
@@ -356,6 +434,18 @@ def test_evaluate_3d_consensus_synthetic_with_noise(tmp_path: Path) -> None:
     assert (summary_dir / "minpts_1_2_3_comparison.png").stat().st_size > 1000
     assert (summary_dir / "eval_3d_summary.csv").stat().st_size > 100
     assert (summary_dir / "eval_3d_report.json").stat().st_size > 100
+
+    report_content = json.loads((summary_dir / "eval_3d_report.json").read_text(encoding="utf-8"))
+    assert "map_space_consensus" in report_content
+    msc = report_content["map_space_consensus"]
+    assert "map_precision" in msc
+    assert "map_recall" in msc
+    assert "map_f1" in msc
+    assert "map_mean_iou" in msc
+    assert "map_predictions_vs_gt_png" in msc
+    assert "map_predictions_only_png" in msc
+    assert "predictions_vs_gt_geojson" in msc
+    assert "predictions_only_geojson" in msc
 
 
 def test_evaluate_3d_consensus_with_spatial_split(tmp_path: Path) -> None:
@@ -449,3 +539,131 @@ def test_evaluate_3d_consensus_with_trained_model(tmp_path: Path) -> None:
     assert summary.output_dir == eval_out_dir
     assert summary.report_path.exists()
     assert 1 in summary.results_by_minpts
+
+
+# ---------------------------------------------------------------------------
+# 5. Standalone Map Creation Tests (Predictions vs. GT & Predictions Only)
+# ---------------------------------------------------------------------------
+
+
+def test_export_prediction_map_predictions_vs_gt(tmp_path: Path) -> None:
+    # 1. Generate minimal synthetic survey (4 cameras, 256x256 image size)
+    survey_dir = tmp_path / "survey"
+    survey_info = generate_synthetic_drone_dataset(
+        output_dir=survey_dir,
+        num_images=4,
+        image_size=256,
+    )
+    images_dir = survey_info["images"]
+    annotations_dir = survey_info["annotations"]
+    sparse_dir = survey_info["sparse"]
+    mesh_path = survey_info["mesh"]
+
+    # 2. Propagate dataset to create GT annotations
+    engine = RaycastingEngine.from_files(
+        mesh_path=mesh_path,
+        colmap_dir=sparse_dir,
+        config=PropagationConfig(densify_step_px=10.0, min_visible_ratio=0.1),
+    )
+    propagate_dataset(engine, images_dir=images_dir, annotations_dir=annotations_dir)
+
+    # 3. Create a synthetic orthophoto GeoTIFF backdrop
+    grid = GeoGrid(x0=0.0, y0=50.0, res=0.1, width=200, height=200, epsg=32632)
+    ortho_path = tmp_path / "ortho.tif"
+    writer = GeoTiffWriter(ortho_path, grid=grid, bands=3, dtype="uint8")
+    rgb_tile = np.full((200, 200, 3), 100, dtype=np.uint8)
+    writer.write_block(0, 0, rgb_tile)
+    writer.finalize(cog=False)
+
+    # 4. Export prediction map in Predictions vs. GT mode
+    map_out = tmp_path / "map_out"
+    config = ExportMapConfig(
+        images_dir=images_dir,
+        mesh_path=mesh_path,
+        colmap_dir=sparse_dir,
+        annotations_dir=annotations_dir,
+        ortho_path=ortho_path,
+        output_dir=map_out,
+        min_samples=1,
+        eps=2.0,
+        confidence_threshold=0.5,
+        iou_threshold=0.25,
+        predictions_only=False,
+    )
+    summary = export_prediction_map(config)
+
+    assert isinstance(summary, ExportMapSummary)
+    assert summary.output_dir == map_out
+    assert summary.num_gt_objects >= 1
+    assert summary.num_consensus_predictions >= 1
+
+    # Verify Predictions vs. GT outputs
+    assert summary.map_predictions_vs_gt_png is not None
+    assert summary.map_predictions_vs_gt_png.exists()
+    assert summary.map_predictions_vs_gt_png.stat().st_size > 1000
+
+    assert summary.predictions_vs_gt_geojson is not None
+    assert summary.predictions_vs_gt_geojson.exists()
+    geojson_vs_gt = json.loads(summary.predictions_vs_gt_geojson.read_text(encoding="utf-8"))
+    assert geojson_vs_gt["type"] == "FeatureCollection"
+    assert len(geojson_vs_gt["features"]) >= 2
+    types = {f["properties"]["feature_type"] for f in geojson_vs_gt["features"]}
+    assert "ground_truth" in types
+    assert "consensus_prediction" in types
+
+    # Verify Predictions Only outputs
+    assert summary.map_predictions_only_png.exists()
+    assert summary.map_predictions_only_png.stat().st_size > 1000
+    assert summary.predictions_only_geojson.exists()
+    geojson_only = json.loads(summary.predictions_only_geojson.read_text(encoding="utf-8"))
+    assert geojson_only["type"] == "FeatureCollection"
+    assert len(geojson_only["features"]) >= 1
+
+    # Verify metrics are populated
+    assert summary.precision_map is not None
+    assert summary.recall_map is not None
+    assert summary.f1_map is not None
+    assert summary.mean_iou_map is not None
+
+
+def test_export_prediction_map_predictions_only(tmp_path: Path) -> None:
+    # 1. Generate minimal synthetic survey
+    survey_dir = tmp_path / "survey"
+    survey_info = generate_synthetic_drone_dataset(
+        output_dir=survey_dir,
+        num_images=3,
+        image_size=128,
+    )
+    images_dir = survey_info["images"]
+    annotations_dir = survey_info["annotations"]
+    sparse_dir = survey_info["sparse"]
+    mesh_path = survey_info["mesh"]
+
+    # 2. Run in predictions_only=True mode
+    map_out = tmp_path / "map_only_out"
+    config = ExportMapConfig(
+        images_dir=images_dir,
+        mesh_path=mesh_path,
+        colmap_dir=sparse_dir,
+        annotations_dir=annotations_dir,
+        output_dir=map_out,
+        min_samples=1,
+        predictions_only=True,
+    )
+    summary = export_prediction_map(config)
+
+    assert isinstance(summary, ExportMapSummary)
+    assert summary.output_dir == map_out
+    assert summary.map_predictions_vs_gt_png is None
+    assert summary.predictions_vs_gt_geojson is None
+    assert summary.precision_map is None
+    assert summary.recall_map is None
+    assert summary.f1_map is None
+    assert summary.mean_iou_map is None
+
+    assert summary.map_predictions_only_png.exists()
+    assert summary.map_predictions_only_png.stat().st_size > 1000
+    assert summary.predictions_only_geojson.exists()
+    fc = json.loads(summary.predictions_only_geojson.read_text(encoding="utf-8"))
+    assert fc["type"] == "FeatureCollection"
+    assert len(fc["features"]) >= 1

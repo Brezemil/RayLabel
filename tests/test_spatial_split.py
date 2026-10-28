@@ -8,11 +8,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from raylabel._typed.raster import write_image
-from raylabel.annotation.raycaster import RaycastingEngine
+from raylabel._typed.raster import GeoGrid, GeoTiffWriter, write_image
+from raylabel.annotation.raycaster import RaycastingEngine, propagate_dataset
 from raylabel.annotation.sidecar import (
     PolygonShape,
     Sidecar,
+    load_sidecar,
     new_link_id,
     write_sidecar,
 )
@@ -116,7 +117,10 @@ def test_spatial_split_synthetic_survey(tmp_path: Path) -> None:
     assert train_set.isdisjoint(val_set)
     assert train_set.isdisjoint(test_set)
     assert val_set.isdisjoint(test_set)
-    assert (train_set | val_set | test_set) == set(all_raw_images)
+    assert (train_set | val_set | test_set | set(manifest.buffer_excluded_images)) == set(
+        all_raw_images
+    )
+    assert manifest.active_images() == (train_set | val_set | test_set)
 
     # 2. Footprint checks
     assert len(manifest.view_footprints) == 6
@@ -125,7 +129,7 @@ def test_spatial_split_synthetic_survey(tmp_path: Path) -> None:
         assert len(vf.centroid_world) == 3
         assert vf.bounds_xy[0] <= vf.bounds_xy[2]
         assert vf.bounds_xy[1] <= vf.bounds_xy[3]
-        assert vf.split in ("train", "val", "test")
+        assert vf.split in ("train", "val", "test", "buffer")
 
     # 3. Object footprints & 0 cross-split leakage
     assert manifest.leaked_objects_count == 0
@@ -135,14 +139,19 @@ def test_spatial_split_synthetic_survey(tmp_path: Path) -> None:
     assert len(roof_obj.centroid_world) == 3
     assert roof_obj.radius_m > 0
 
-    # 4. JSON file written and loadable
+    # 4. JSON file written and loadable, map and geojson generated
     assert split_path.is_file()
+    assert manifest.map_path is not None and manifest.map_path.is_file()
+    assert manifest.geojson_path is not None and manifest.geojson_path.is_file()
     loaded = load_spatial_split(split_path)
     assert loaded.train_images == manifest.train_images
     assert loaded.val_images == manifest.val_images
     assert loaded.test_images == manifest.test_images
+    assert loaded.buffer_excluded_images == manifest.buffer_excluded_images
     assert loaded.buffer_m == manifest.buffer_m
     assert loaded.leaked_objects_count == 0
+    assert loaded.map_path == manifest.map_path
+    assert loaded.geojson_path == manifest.geojson_path
     assert len(loaded.view_footprints) == len(manifest.view_footprints)
     assert len(loaded.object_footprints) == len(manifest.object_footprints)
 
@@ -176,6 +185,11 @@ def test_spatial_split_manifest_roundtrip_json(tmp_path: Path) -> None:
         output_path=tmp_path / "out.json",
         leaked_3d_objects_before_filter=1,
         spatial_axis_vector=(0.6, 0.8),
+        buffer_excluded_images=("test_03.jpg",),
+        map_path=tmp_path / "out_map.png",
+        geojson_path=tmp_path / "out_qgis.geojson",
+        crs_wkt="EPSG:32632",
+        u_boundaries=(12.0, 18.0),
     )
 
     data = manifest.to_json()
@@ -184,16 +198,27 @@ def test_spatial_split_manifest_roundtrip_json(tmp_path: Path) -> None:
     assert reconstructed.train_images == ("test_01.jpg",)
     assert reconstructed.val_images == ("test_02.jpg",)
     assert reconstructed.test_images == ()
+    assert reconstructed.buffer_excluded_images == ("test_03.jpg",)
     assert reconstructed.buffer_m == 2.5
     assert reconstructed.leaked_objects_count == 0
     assert reconstructed.leaked_3d_objects_before_filter == 1
     assert reconstructed.spatial_axis_vector == (0.6, 0.8)
+    assert reconstructed.map_path == tmp_path / "out_map.png"
+    assert reconstructed.geojson_path == tmp_path / "out_qgis.geojson"
+    assert reconstructed.crs_wkt == "EPSG:32632"
+    assert reconstructed.u_boundaries == (12.0, 18.0)
     assert reconstructed.excluded_shape_indices == {"test_02.jpg": (0, 1)}
     assert len(reconstructed.view_footprints) == 1
     assert reconstructed.view_footprints[0].centroid_world == (10.0, 20.0, 5.0)
     assert reconstructed.images_for_split("train") == {"test_01.jpg"}
     assert reconstructed.images_for_split("val") == {"test_02.jpg"}
     assert reconstructed.images_for_split("test") == set()
+    assert reconstructed.active_images() == {"test_01.jpg", "test_02.jpg"}
+    assert reconstructed.active_images("train") == {"test_01.jpg"}
+    assert reconstructed.split_for_image("test_01.jpg") == "train"
+    assert reconstructed.split_for_image("test_02.jpg") == "val"
+    assert reconstructed.split_for_image("test_03.jpg") == "buffer"
+    assert reconstructed.split_for_image("unknown.jpg") is None
 
 
 # ---------------------------------------------------------------------------
@@ -554,3 +579,245 @@ def test_spatial_split_two_view_edge_case(tmp_path: Path) -> None:
 def test_load_spatial_split_nonexistent(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="not found"):
         load_spatial_split(tmp_path / "non_existent.json")
+
+
+def test_buffer_excluded_images_sorting_at_boundary(tmp_path: Path) -> None:
+    raw_images_dir = tmp_path / "images"
+    raw_images_dir.mkdir()
+
+    # 8 views along X axis
+    xs = [0.0, 3.0, 5.5, 6.5, 9.5, 10.5, 13.0, 16.0]
+    views = _create_linear_flight_views(xs)
+    for name in views:
+        write_image(raw_images_dir / name, np.full((128, 128, 3), 70, dtype=np.uint8))
+
+    scene = MockPlanarScene(diagonal=40.0, plane_z=5.0)
+    engine = RaycastingEngine(scene=scene, views=views)
+
+    split_path = tmp_path / "split_buf.json"
+    config = SpatialSplitConfig(
+        images_dir=raw_images_dir,
+        mesh_path=tmp_path / "mesh.ply",
+        colmap_dir=tmp_path / "colmap",
+        output_path=split_path,
+        train_ratio=0.50,
+        val_ratio=0.50,
+        test_ratio=0.0,
+        buffer_m=2.0,
+        engine=engine,
+    )
+    manifest = compute_spatial_split(config)
+
+    # Initial partition had 4 in train (0, 3, 5.5, 6.5) and 4 in val (9.5, 10.5, 13, 16).
+    # Boundary is u = 0.5 * (6.5 + 9.5) = 8.0.
+    # Distances to boundary:
+    # drone_003 (x=6.5): |6.5 - 8.0| = 1.5 <= 2.0 (train)
+    # drone_004 (x=9.5): |9.5 - 8.0| = 1.5 <= 2.0 (val)
+    # Both are within buffer_m and train/val both retain >= 1 view!
+    assert "drone_003.png" in manifest.buffer_excluded_images
+    assert "drone_004.png" in manifest.buffer_excluded_images
+    assert manifest.split_for_image("drone_003.png") == "buffer"
+    assert manifest.split_for_image("drone_004.png") == "buffer"
+    assert manifest.split_for_image("drone_000.png") == "train"
+    assert manifest.split_for_image("drone_007.png") == "val"
+
+    # Active images should not contain buffer-excluded views
+    assert "drone_003.png" not in manifest.active_images()
+    assert "drone_004.png" not in manifest.active_images()
+    assert len(manifest.active_images("train")) == 3
+    assert len(manifest.active_images("val")) == 3
+    assert len(manifest.train_images) == 3
+    assert len(manifest.val_images) == 3
+    assert len(manifest.buffer_excluded_images) == 2
+
+
+def test_spatial_split_qgis_geojson_and_visual_map(tmp_path: Path) -> None:
+    raw_images_dir = tmp_path / "images"
+    raw_images_dir.mkdir()
+    annotations_dir = tmp_path / "annotations"
+    annotations_dir.mkdir()
+
+    xs = [0.0, 5.0, 10.0, 15.0]
+    views = _create_linear_flight_views(xs)
+    for name in views:
+        write_image(raw_images_dir / name, np.full((128, 128, 3), 80, dtype=np.uint8))
+
+    # Add a 3D object annotation
+    uv_0, _ = views["drone_000.png"].project(np.array([[0.0, 0.0, 5.0]]))
+    poly = PolygonShape(
+        label="solar_panel",
+        points=np.array([[uv_0[0, 0] - 5, uv_0[0, 1] - 5], [uv_0[0, 0] + 5, uv_0[0, 1] + 5]]),
+        shape_type="rectangle",
+    )
+    write_sidecar(
+        annotations_dir / "drone_000.json",
+        Sidecar(image_path="drone_000.png", image_width=128, image_height=128, polygons=[poly]),
+    )
+
+    # Create a synthetic georeferenced orthophoto
+    ortho_path = tmp_path / "ortho.tif"
+    grid = GeoGrid(x0=-5.0, y0=25.0, res=0.25, width=100, height=100, epsg=32632)
+    writer = GeoTiffWriter(ortho_path, grid, bands=3, dtype="uint8")
+    tile_rgb = np.full((100, 100, 3), 120, dtype=np.uint8)
+    writer.write_block(0, 0, tile_rgb)
+    writer.finalize(cog=False)
+
+    scene = MockPlanarScene(diagonal=30.0, plane_z=5.0)
+    engine = RaycastingEngine(scene=scene, views=views)
+
+    split_path = tmp_path / "spatial_split.json"
+    config = SpatialSplitConfig(
+        images_dir=raw_images_dir,
+        mesh_path=tmp_path / "mesh.ply",
+        colmap_dir=tmp_path / "colmap",
+        annotations_dir=annotations_dir,
+        output_path=split_path,
+        ortho_path=ortho_path,
+        train_ratio=0.50,
+        val_ratio=0.50,
+        test_ratio=0.0,
+        buffer_m=1.0,
+        engine=engine,
+    )
+    manifest = compute_spatial_split(config)
+
+    # 1. Map file validation
+    assert manifest.map_path is not None
+    assert manifest.map_path.is_file()
+    assert manifest.map_path.stat().st_size > 1000
+
+    # 2. GeoJSON validation
+    assert manifest.geojson_path is not None
+    assert manifest.geojson_path.is_file()
+    geo_data = json.loads(manifest.geojson_path.read_text(encoding="utf-8"))
+    assert geo_data["type"] == "FeatureCollection"
+    assert "crs" in geo_data
+    assert "32632" in str(geo_data["crs"])
+
+    features = geo_data["features"]
+    assert len(features) > 0
+
+    split_zones = [f for f in features if f["properties"].get("feature_type") == "split_zone"]
+    assert len(split_zones) >= 2
+    for sz in split_zones:
+        assert sz["properties"]["zone"] in ("train", "val", "test", "buffer")
+        assert "fill_color" in sz["properties"]
+        assert sz["geometry"]["type"] == "Polygon"
+        coords = sz["geometry"]["coordinates"][0]
+        assert len(coords) == 5  # 4 corners + closed point
+        assert coords[0] == coords[-1]
+
+    camera_footprints = [
+        f for f in features if f["properties"].get("feature_type") == "camera_footprint"
+    ]
+    assert len(camera_footprints) == 4
+    for cf in camera_footprints:
+        assert cf["properties"]["split"] in ("train", "val", "test", "buffer")
+        assert cf["geometry"]["type"] == "Polygon"
+        assert len(cf["geometry"]["coordinates"][0]) == 5
+
+    camera_centroids = [
+        f for f in features if f["properties"].get("feature_type") == "camera_centroid"
+    ]
+    assert len(camera_centroids) == 4
+    for cc in camera_centroids:
+        assert cc["geometry"]["type"] == "Point"
+        assert len(cc["geometry"]["coordinates"]) == 2
+
+    object_3ds = [f for f in features if f["properties"].get("feature_type") == "object_3d"]
+    assert len(object_3ds) == 1
+    assert object_3ds[0]["properties"]["label"] == "solar_panel"
+    assert object_3ds[0]["geometry"]["type"] == "Polygon"
+    assert len(object_3ds[0]["geometry"]["coordinates"][0]) == 9  # octagon closed ring
+
+
+def test_buffer_aware_split_aware_propagation(tmp_path: Path) -> None:
+    raw_images_dir = tmp_path / "images"
+    raw_images_dir.mkdir()
+    annotations_dir = tmp_path / "annotations"
+    annotations_dir.mkdir()
+
+    xs = [0.0, 4.0, 6.0, 8.0, 10.0, 14.0]
+    views = _create_linear_flight_views(xs)
+    for name in views:
+        write_image(raw_images_dir / name, np.full((128, 128, 3), 90, dtype=np.uint8))
+
+    scene = MockPlanarScene(diagonal=30.0, plane_z=5.0)
+    engine = RaycastingEngine(scene=scene, views=views)
+
+    split_path = tmp_path / "split.json"
+    config = SpatialSplitConfig(
+        images_dir=raw_images_dir,
+        mesh_path=tmp_path / "mesh.ply",
+        colmap_dir=tmp_path / "colmap",
+        output_path=split_path,
+        train_ratio=0.50,
+        val_ratio=0.50,
+        test_ratio=0.0,
+        buffer_m=2.5,
+        engine=engine,
+    )
+    manifest = compute_spatial_split(config)
+    assert set(manifest.train_images) == {"drone_000.png", "drone_001.png"}
+    assert set(manifest.buffer_excluded_images) == {"drone_002.png", "drone_003.png"}
+    assert set(manifest.val_images) == {"drone_004.png", "drone_005.png"}
+
+    # Add a manual annotation on drone_000 (train view)
+    # The object is near X=2.0, which projects into drone_000 and drone_001
+    uv_0, _ = views["drone_000.png"].project(np.array([[1.8, -0.2, 5.0], [2.2, 0.2, 5.0]]))
+    poly = PolygonShape(
+        label="target_box",
+        points=np.array([[uv_0[0, 0], uv_0[0, 1]], [uv_0[1, 0], uv_0[1, 1]]]),
+        shape_type="rectangle",
+    )
+    write_sidecar(
+        annotations_dir / "drone_000.json",
+        Sidecar(image_path="drone_000.png", image_width=128, image_height=128, polygons=[poly]),
+    )
+
+    # Run buffer-aware and split-aware propagation with split="train"
+    engine.config.split_file = split_path
+    engine.config.split = "train"
+
+    res = propagate_dataset(
+        engine=engine,
+        images_dir=raw_images_dir,
+        annotations_dir=annotations_dir,
+    )
+    assert res["source_polygons"] >= 1
+
+    # Verify:
+    # 1. drone_001 (train view) received the propagated polygon
+    sc_001_p = annotations_dir / "drone_001.json"
+    assert sc_001_p.exists()
+    sc_001 = load_sidecar(sc_001_p)
+    assert len(sc_001.polygons) >= 1
+    assert sc_001.polygons[0].propagated is True
+
+    # 2. drone_002 and drone_003 (buffer views) must NEVER receive propagated annotations
+    assert not (annotations_dir / "drone_002.json").exists()
+    assert not (annotations_dir / "drone_003.json").exists()
+
+    # 3. drone_004 and drone_005 (val views) must NEVER receive propagated annotations from train
+    assert not (annotations_dir / "drone_004.json").exists()
+    assert not (annotations_dir / "drone_005.json").exists()
+
+    # Now add an annotation directly to a buffer view (drone_002) and verify it is skipped
+    poly_buf = PolygonShape(
+        label="buffer_box",
+        points=np.array([[20.0, 20.0], [40.0, 40.0]]),
+        shape_type="rectangle",
+    )
+    write_sidecar(
+        annotations_dir / "drone_002.json",
+        Sidecar(image_path="drone_002.png", image_width=128, image_height=128, polygons=[poly_buf]),
+    )
+    propagate_dataset(
+        engine=engine,
+        images_dir=raw_images_dir,
+        annotations_dir=annotations_dir,
+    )
+    # The buffer view must be skipped as a source
+    # And no annotations should have been propagated from it to val views
+    sc_004_p = annotations_dir / "drone_004.json"
+    assert not sc_004_p.exists()

@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -25,6 +25,8 @@ from raylabel._typed.eval_viz import (
     plot_3d_spatial_clusters,
     plot_f1_confidence_curves,
     plot_grid_search_heatmap,
+    plot_map_predictions_only,
+    plot_map_predictions_vs_gt,
     plot_minpts_comparison_summary,
     plot_precision_recall_curve,
     run_dbscan_3d,
@@ -45,7 +47,7 @@ from raylabel.training.active_learning import (
     predict_raw_image,
     validate_raw_uav_images,
 )
-from raylabel.types import Float64Array, Points2D, Points3D, Vec3, as_points3d
+from raylabel.types import Float64Array, Points2D, Points3D, Vec3, as_points2d, as_points3d
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +76,7 @@ class ConsensusEvalConfig:
     overlap: float = 0.2
     task_type: TaskType = "segmentation"
     gpu_tier: GpuTier | None = None
+    ortho_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +99,14 @@ class MinPtsEvalResult:
     num_noise_filtered: int
     subfolder: Path
     plots: tuple[Path, ...]
+    map_space_precision: float = 0.0
+    map_space_recall: float = 0.0
+    map_space_f1: float = 0.0
+    map_space_mean_iou: float = 0.0
+    map_predictions_vs_gt_png: Path | None = None
+    map_predictions_only_png: Path | None = None
+    predictions_vs_gt_geojson: Path | None = None
+    predictions_only_geojson: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +125,56 @@ class ConsensusEvalSummary:
     overall_best_iou: float
     overall_best_f1_3d: float
     results_by_minpts: dict[int, MinPtsEvalResult]
+    map_predictions_vs_gt_path: Path | None = None
+    map_predictions_only_path: Path | None = None
+    geojson_predictions_vs_gt_path: Path | None = None
+    geojson_predictions_only_path: Path | None = None
+    map_space_precision: float = 0.0
+    map_space_recall: float = 0.0
+    map_space_f1: float = 0.0
+    map_space_mean_iou: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class ExportMapConfig:
+    """Configuration for standalone or integrated map creation."""
+
+    images_dir: Path
+    mesh_path: Path
+    colmap_dir: Path
+    output_dir: Path = Path("eval_3d/map")
+    model_path: Path | None = None
+    predictions_dir: Path | None = None
+    annotations_dir: Path | None = None
+    ortho_path: Path | None = None
+    split_file: Path | None = None
+    split: Literal["train", "val", "test"] | None = None
+    min_samples: int = 2
+    eps: float = 1.5
+    confidence_threshold: float = 0.45
+    iou_threshold: float = 0.25
+    predictions_only: bool = False
+    slice_size: int = 512
+    overlap: float = 0.2
+    task_type: TaskType = "segmentation"
+    gpu_tier: GpuTier | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExportMapSummary:
+    """Output summary of map creation and spatial overlays."""
+
+    output_dir: Path
+    num_consensus_predictions: int
+    num_gt_objects: int
+    map_predictions_only_png: Path
+    predictions_only_geojson: Path
+    map_predictions_vs_gt_png: Path | None
+    predictions_vs_gt_geojson: Path | None
+    precision_map: float | None
+    recall_map: float | None
+    f1_map: float | None
+    mean_iou_map: float | None
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +217,117 @@ class _ConsensusCluster:
     confidence: float
     num_views: int
     members: list[_RaycastDetection]
+
+
+def _ring_to_coords(ring: Points2D) -> list[list[float]]:
+    pts = as_points2d(ring)
+    if len(pts) < 3:
+        pts = compute_convex_hull_2d(pts, buffer_radius=0.5)
+    coords: list[list[float]] = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in pts]
+    if len(coords) > 0 and coords[0] != coords[-1]:
+        coords.append(coords[0])
+    return coords
+
+
+def _export_predictions_vs_gt_geojson(
+    gt_objects: list[_GroundTruth3DObject],
+    gt_matched_ids: set[int],
+    clusters: list[_ConsensusCluster],
+    cluster_is_tp: dict[int, bool],
+    out_path: Path,
+) -> Path:
+    features: list[dict[str, Any]] = []
+
+    # 1. Ground Truth features
+    for gt in gt_objects:
+        is_matched = gt.object_id in gt_matched_ids
+        coords = _ring_to_coords(gt.footprint_xy)
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [coords],
+                },
+                "properties": {
+                    "feature_type": "ground_truth",
+                    "status": "matched_tp" if is_matched else "missed_fn",
+                    "object_id": gt.object_id,
+                    "label": gt.label,
+                    "member_views": list(gt.member_views),
+                    "centroid_3d": [round(float(c), 3) for c in gt.centroid_3d],
+                },
+            }
+        )
+
+    # 2. Consensus prediction features
+    for c in clusters:
+        is_tp = cluster_is_tp.get(c.cluster_id, False)
+        coords = _ring_to_coords(c.footprint_xy)
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [coords],
+                },
+                "properties": {
+                    "feature_type": "consensus_prediction",
+                    "status": "true_positive" if is_tp else "false_positive",
+                    "cluster_id": c.cluster_id,
+                    "label": c.label,
+                    "confidence": round(float(c.confidence), 4),
+                    "num_supporting_views": c.num_views,
+                    "supporting_views": sorted({m.view_name for m in c.members}),
+                    "centroid_3d": [round(float(pt), 3) for pt in c.centroid_3d],
+                },
+            }
+        )
+
+    feature_collection = {
+        "type": "FeatureCollection",
+        "name": "predictions_vs_gt",
+        "features": features,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(feature_collection, indent=2), encoding="utf-8")
+    return out_path
+
+
+def _export_predictions_only_geojson(
+    clusters: list[_ConsensusCluster],
+    out_path: Path,
+) -> Path:
+    features: list[dict[str, Any]] = []
+
+    for c in clusters:
+        coords = _ring_to_coords(c.footprint_xy)
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [coords],
+                },
+                "properties": {
+                    "cluster_id": c.cluster_id,
+                    "label": c.label,
+                    "confidence": round(float(c.confidence), 4),
+                    "num_supporting_views": c.num_views,
+                    "supporting_views": sorted({m.view_name for m in c.members}),
+                    "centroid_3d": [round(float(pt), 3) for pt in c.centroid_3d],
+                },
+            }
+        )
+
+    feature_collection = {
+        "type": "FeatureCollection",
+        "name": "predictions_only",
+        "features": features,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(feature_collection, indent=2), encoding="utf-8")
+    return out_path
 
 
 # ---------------------------------------------------------------------------
@@ -523,6 +695,8 @@ def _evaluate_candidate_setting(
     all_matched_ious: list[float] = []
 
     cluster_id_counter = 0
+    matched_gt_obj_ids: set[int] = set()
+    cluster_is_tp: dict[int, bool] = {}
 
     for label in sorted(distinct_labels):
         class_dets = [d for d in filtered_dets if d.label == label]
@@ -601,9 +775,12 @@ def _evaluate_candidate_setting(
             if best_gt_idx is not None and best_match_score >= iou_thresh:
                 total_tp_3d += 1
                 matched_gt_indices.add(best_gt_idx)
+                matched_gt_obj_ids.add(class_gts[best_gt_idx].object_id)
+                cluster_is_tp[c_obj.cluster_id] = True
                 all_matched_ious.append(best_match_score)
             else:
                 total_fp_3d += 1
+                cluster_is_tp[c_obj.cluster_id] = False
 
         total_fn_3d += len(class_gts) - len(matched_gt_indices)
 
@@ -710,6 +887,12 @@ def _evaluate_candidate_setting(
         "num_noise_filtered": num_noise,
         "clusters": clusters,
         "accepted_indices": accepted_consensus_indices,
+        "cluster_is_tp": cluster_is_tp,
+        "gt_matched_ids": matched_gt_obj_ids,
+        "map_space_precision": precision_3d,
+        "map_space_recall": recall_3d,
+        "map_space_f1": f1_3d,
+        "map_space_mean_iou": mean_iou_3d,
     }
 
 
@@ -975,6 +1158,52 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
             out_path=minpts_folder / "spatial_clusters_3d.png",
         )
 
+        # 5. Map-space overlays & GeoJSON exports
+        best_gt_matched_ids = best_eval_res.get("gt_matched_ids", set())
+        best_cluster_is_tp = best_eval_res.get("cluster_is_tp", {})
+
+        gt_footprints = [g.footprint_xy for g in gt_objects]
+        gt_labels = [g.label for g in gt_objects]
+        gt_matched = [g.object_id in best_gt_matched_ids for g in gt_objects]
+
+        pred_footprints = [c.footprint_xy for c in accepted_clusters]
+        pred_labels = [c.label for c in accepted_clusters]
+        pred_confs = [c.confidence for c in accepted_clusters]
+        pred_views = [c.num_views for c in accepted_clusters]
+        pred_is_tp = [best_cluster_is_tp.get(c.cluster_id, False) for c in accepted_clusters]
+
+        p5 = plot_map_predictions_vs_gt(
+            gt_footprints=gt_footprints,
+            gt_labels=gt_labels,
+            gt_matched=gt_matched,
+            pred_footprints=pred_footprints,
+            pred_labels=pred_labels,
+            pred_confidences=pred_confs,
+            pred_support_views=pred_views,
+            pred_is_tp=pred_is_tp,
+            out_path=minpts_folder / "map_predictions_vs_gt.png",
+            ortho_path=config.ortho_path,
+        )
+        p6 = plot_map_predictions_only(
+            pred_footprints=pred_footprints,
+            pred_labels=pred_labels,
+            pred_confidences=pred_confs,
+            pred_support_views=pred_views,
+            out_path=minpts_folder / "map_predictions_only.png",
+            ortho_path=config.ortho_path,
+        )
+        geojson_vs_gt = _export_predictions_vs_gt_geojson(
+            gt_objects=gt_objects,
+            gt_matched_ids=best_gt_matched_ids,
+            clusters=accepted_clusters,
+            cluster_is_tp=best_cluster_is_tp,
+            out_path=minpts_folder / "predictions_vs_gt.geojson",
+        )
+        geojson_only = _export_predictions_only_geojson(
+            clusters=accepted_clusters,
+            out_path=minpts_folder / "predictions_only.geojson",
+        )
+
         # Save Metrics JSON
         metrics_dict: dict[str, Any] = {
             "min_samples": minpts,
@@ -985,6 +1214,10 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
             "recall_3d": round(float(final_eval_record["recall_3d"]), 4),
             "f1_3d": round(float(final_eval_record["f1_3d"]), 4),
             "mean_iou_3d": round(float(final_eval_record["mean_iou_3d"]), 4),
+            "map_space_precision": round(float(final_eval_record["precision_3d"]), 4),
+            "map_space_recall": round(float(final_eval_record["recall_3d"]), 4),
+            "map_space_f1": round(float(final_eval_record["f1_3d"]), 4),
+            "map_space_mean_iou": round(float(final_eval_record["mean_iou_3d"]), 4),
             "ap_3d": round(ap_score, 4),
             "precision_2d_consensus": round(float(final_eval_record["precision_2d_consensus"]), 4),
             "recall_2d_consensus": round(float(final_eval_record["recall_2d_consensus"]), 4),
@@ -1041,7 +1274,15 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
             num_clusters=int(final_eval_record["num_clusters"]),
             num_noise_filtered=int(final_eval_record["num_noise_filtered"]),
             subfolder=minpts_folder,
-            plots=(p1, p2, p3, p4),
+            plots=(p1, p2, p3, p4, p5, p6),
+            map_space_precision=float(final_eval_record["precision_3d"]),
+            map_space_recall=float(final_eval_record["recall_3d"]),
+            map_space_f1=float(final_eval_record["f1_3d"]),
+            map_space_mean_iou=float(final_eval_record["mean_iou_3d"]),
+            map_predictions_vs_gt_png=p5,
+            map_predictions_only_png=p6,
+            predictions_vs_gt_geojson=geojson_vs_gt,
+            predictions_only_geojson=geojson_only,
         )
         results_by_minpts[minpts] = res_obj
 
@@ -1119,6 +1360,26 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
             )
 
     # Save overall report JSON
+    summary_map_vs_gt = summary_folder / "map_predictions_vs_gt.png"
+    summary_map_only = summary_folder / "map_predictions_only.png"
+    summary_geojson_vs_gt = summary_folder / "predictions_vs_gt.geojson"
+    summary_geojson_only = summary_folder / "predictions_only.geojson"
+
+    if overall_best_res.map_predictions_vs_gt_png is not None:
+        summary_map_vs_gt.write_bytes(overall_best_res.map_predictions_vs_gt_png.read_bytes())
+    if overall_best_res.map_predictions_only_png is not None:
+        summary_map_only.write_bytes(overall_best_res.map_predictions_only_png.read_bytes())
+    if overall_best_res.predictions_vs_gt_geojson is not None:
+        summary_geojson_vs_gt.write_text(
+            overall_best_res.predictions_vs_gt_geojson.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    if overall_best_res.predictions_only_geojson is not None:
+        summary_geojson_only.write_text(
+            overall_best_res.predictions_only_geojson.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
     report_json_path = summary_folder / "eval_3d_report.json"
     report_dict: dict[str, Any] = {
         "timestamp": datetime.now(UTC).isoformat(),
@@ -1133,6 +1394,17 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
             "conf_threshold": round(overall_best_res.best_conf_threshold, 3),
             "iou_threshold": round(overall_best_res.best_iou_threshold, 3),
             "f1_3d": round(overall_best_res.f1_3d, 4),
+        },
+        "map_space_consensus": {
+            "map_precision": round(overall_best_res.map_space_precision, 4),
+            "map_recall": round(overall_best_res.map_space_recall, 4),
+            "map_f1": round(overall_best_res.map_space_f1, 4),
+            "map_mean_iou": round(overall_best_res.map_space_mean_iou, 4),
+            "map_ap": round(overall_best_res.ap_3d, 4),
+            "map_predictions_vs_gt_png": str(summary_map_vs_gt.name),
+            "map_predictions_only_png": str(summary_map_only.name),
+            "predictions_vs_gt_geojson": str(summary_geojson_vs_gt.name),
+            "predictions_only_geojson": str(summary_geojson_only.name),
         },
         "results_by_minpts": {
             str(m): {
@@ -1168,4 +1440,181 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
         overall_best_iou=overall_best_res.best_iou_threshold,
         overall_best_f1_3d=overall_best_res.f1_3d,
         results_by_minpts=results_by_minpts,
+        map_predictions_vs_gt_path=summary_map_vs_gt,
+        map_predictions_only_path=summary_map_only,
+        geojson_predictions_vs_gt_path=summary_geojson_vs_gt,
+        geojson_predictions_only_path=summary_geojson_only,
+        map_space_precision=overall_best_res.map_space_precision,
+        map_space_recall=overall_best_res.map_space_recall,
+        map_space_f1=overall_best_res.map_space_f1,
+        map_space_mean_iou=overall_best_res.map_space_mean_iou,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Standalone & Integrated Map Creation
+# ---------------------------------------------------------------------------
+
+
+def export_prediction_map(config: ExportMapConfig) -> ExportMapSummary:
+    """Generate map-space consensus predictions and optional predictions vs. GT map overlays.
+
+    Raycasts overlapping raw UAV image predictions onto the 3D mesh into map space (X, Y, Z),
+    clusters them with 3D DBSCAN (min_samples, eps), computes their map-space footprint polygons,
+    and exports high-resolution PNG map overlays and QGIS GeoJSON files.
+    """
+    raw_images = validate_raw_uav_images(config.images_dir)
+
+    if not config.mesh_path.exists():
+        raise FileNotFoundError(f"Mesh file not found at '{config.mesh_path}'.")
+    if not config.colmap_dir.exists():
+        raise FileNotFoundError(f"COLMAP directory not found at '{config.colmap_dir}'.")
+
+    engine = RaycastingEngine.from_files(config.mesh_path, config.colmap_dir)
+    engine.config.task_type = config.task_type
+
+    # Handle split filter if provided
+    selected_views: set[str] | None = None
+    if config.split_file is not None and config.split_file.is_file() and config.split is not None:
+        try:
+            split_dict = json.loads(config.split_file.read_text(encoding="utf-8"))
+            view_list = split_dict.get(config.split, [])
+            if view_list:
+                selected_views = {Path(p).name for p in view_list}
+                raw_images = [img for img in raw_images if img.name in selected_views]
+        except Exception as e:
+            logger.warning("Failed to filter by split %s: %s", config.split, e)
+
+    # Gather candidate predictions
+    eval_cfg = ConsensusEvalConfig(
+        images_dir=config.images_dir,
+        mesh_path=config.mesh_path,
+        colmap_dir=config.colmap_dir,
+        model_path=config.model_path,
+        predictions_dir=config.predictions_dir,
+        annotations_dir=config.annotations_dir,
+        slice_size=config.slice_size,
+        overlap=config.overlap,
+        task_type=config.task_type,
+        gpu_tier=config.gpu_tier,
+    )
+    candidate_dets = _gather_candidate_predictions(eval_cfg, engine, raw_images)
+    if selected_views is not None:
+        candidate_dets = [d for d in candidate_dets if d.view_name in selected_views]
+
+    # Gather Ground Truth if not predictions_only and annotations exist
+    gt_objects: list[_GroundTruth3DObject] = []
+    gt_2d_by_view: dict[str, list[PolygonShape]] = {}
+    has_gt = False
+
+    if not config.predictions_only:
+        ann_dir = (
+            config.annotations_dir if config.annotations_dir is not None else config.images_dir
+        )
+        if ann_dir.is_dir() and any(ann_dir.glob("*.json")):
+            gt_objects, gt_2d_by_view = _build_ground_truth_3d_objects(
+                engine=engine,
+                images_dir=config.images_dir,
+                annotations_dir=config.annotations_dir,
+                merge_eps_m=2.0,
+            )
+            if selected_views is not None:
+                gt_objects = [
+                    g for g in gt_objects if any(v in selected_views for v in g.member_views)
+                ]
+                gt_2d_by_view = {k: v for k, v in gt_2d_by_view.items() if k in selected_views}
+            if len(gt_objects) > 0:
+                has_gt = True
+
+    eval_res = _evaluate_candidate_setting(
+        detections=candidate_dets,
+        gt_objects=gt_objects,
+        gt_2d_by_view=gt_2d_by_view,
+        min_samples=config.min_samples,
+        eps=config.eps,
+        conf_thresh=config.confidence_threshold,
+        iou_thresh=config.iou_threshold,
+    )
+
+    clusters: list[_ConsensusCluster] = eval_res["clusters"]
+    cluster_is_tp: dict[int, bool] = eval_res.get("cluster_is_tp", {})
+    gt_matched_ids: set[int] = eval_res.get("gt_matched_ids", set())
+
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Predictions-Only Map & GeoJSON
+    pred_only_png = config.output_dir / "map_predictions_only.png"
+    pred_only_geojson = config.output_dir / "predictions_only.geojson"
+
+    pred_footprints = [c.footprint_xy for c in clusters]
+    pred_labels = [c.label for c in clusters]
+    pred_confs = [c.confidence for c in clusters]
+    pred_views = [c.num_views for c in clusters]
+
+    plot_map_predictions_only(
+        pred_footprints=pred_footprints,
+        pred_labels=pred_labels,
+        pred_confidences=pred_confs,
+        pred_support_views=pred_views,
+        out_path=pred_only_png,
+        ortho_path=config.ortho_path,
+        title="Map-Space Multi-View Consensus Predictions",
+    )
+    _export_predictions_only_geojson(clusters, pred_only_geojson)
+
+    # 2. Predictions vs. GT Map & GeoJSON (if GT is present and not predictions_only)
+    map_vs_gt_png: Path | None = None
+    vs_gt_geojson: Path | None = None
+    prec_map: float | None = None
+    rec_map: float | None = None
+    f1_map: float | None = None
+    iou_map: float | None = None
+
+    if has_gt:
+        map_vs_gt_png = config.output_dir / "map_predictions_vs_gt.png"
+        vs_gt_geojson = config.output_dir / "predictions_vs_gt.geojson"
+
+        gt_footprints = [g.footprint_xy for g in gt_objects]
+        gt_labels = [g.label for g in gt_objects]
+        gt_matched = [g.object_id in gt_matched_ids for g in gt_objects]
+        pred_is_tp_list = [cluster_is_tp.get(c.cluster_id, False) for c in clusters]
+
+        plot_map_predictions_vs_gt(
+            gt_footprints=gt_footprints,
+            gt_labels=gt_labels,
+            gt_matched=gt_matched,
+            pred_footprints=pred_footprints,
+            pred_labels=pred_labels,
+            pred_confidences=pred_confs,
+            pred_support_views=pred_views,
+            pred_is_tp=pred_is_tp_list,
+            out_path=map_vs_gt_png,
+            ortho_path=config.ortho_path,
+            title="Map-Space Consensus Predictions vs. Ground Truth",
+        )
+        _export_predictions_vs_gt_geojson(
+            gt_objects=gt_objects,
+            gt_matched_ids=gt_matched_ids,
+            clusters=clusters,
+            cluster_is_tp=cluster_is_tp,
+            out_path=vs_gt_geojson,
+        )
+
+        prec_map = float(eval_res["precision_3d"])
+        rec_map = float(eval_res["recall_3d"])
+        f1_map = float(eval_res["f1_3d"])
+        iou_map = float(eval_res["mean_iou_3d"])
+
+    return ExportMapSummary(
+        output_dir=config.output_dir,
+        num_consensus_predictions=len(clusters),
+        num_gt_objects=len(gt_objects),
+        map_predictions_only_png=pred_only_png,
+        predictions_only_geojson=pred_only_geojson,
+        map_predictions_vs_gt_png=map_vs_gt_png,
+        predictions_vs_gt_geojson=vs_gt_geojson,
+        precision_map=prec_map,
+        recall_map=rec_map,
+        f1_map=f1_map,
+        mean_iou_map=iou_map,
     )
