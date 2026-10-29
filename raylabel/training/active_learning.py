@@ -324,6 +324,9 @@ class SupervisedConfig:
     lr: float = 1e-3
     image_size: int = 224
     task_type: TaskType = "segmentation"
+    split_file: Path | None = None
+    split: Literal["train", "val", "test"] | None = None
+    split_name: Literal["train", "val", "test"] | None = None
 
 
 @dataclass(slots=True)
@@ -341,6 +344,21 @@ class SupervisedSummary:
 def train_supervised_model(config: SupervisedConfig) -> SupervisedSummary:
     """Train a supervised segmentation model on sliced raw UAV tiles."""
     tile_paths = validate_raw_uav_slices(config.slices_dir)
+    target_split = config.split if config.split is not None else config.split_name
+    if config.split_file is not None and target_split is not None:
+        from raylabel.training.spatial_split import load_spatial_split
+
+        manifest = load_spatial_split(config.split_file)
+        allowed_stems = {Path(img).stem for img in manifest.images_for_split(target_split)}
+        tile_paths = [
+            tp
+            for tp in tile_paths
+            if any(tp.stem.startswith(f"{stem}_s") or tp.stem == stem for stem in allowed_stems)
+        ]
+        if not tile_paths:
+            raise ValueError(
+                f"No sliced raw UAV tiles matched split '{target_split}' from '{config.split_file}'."
+            )
     num_tiles = len(tile_paths)
 
     # Discover classes and count labeled tiles
@@ -555,6 +573,9 @@ class PrelabelConfig:
     only_unlabeled: bool = True
     engine: RaycastingEngine | None = None
     task_type: TaskType = "segmentation"
+    split_file: Path | None = None
+    split: Literal["train", "val", "test"] | None = None
+    split_name: Literal["train", "val", "test"] | None = None
 
 
 @dataclass(slots=True)
@@ -570,6 +591,17 @@ class PrelabelSummary:
 def prelabel_raw_images(config: PrelabelConfig) -> PrelabelSummary:
     """Pre-label unlabeled raw UAV images using model inference and multi-view raycast consensus."""
     raw_images = validate_raw_uav_images(config.images_dir)
+    target_split = config.split if config.split is not None else config.split_name
+    if config.split_file is not None and target_split is not None:
+        from raylabel.training.spatial_split import load_spatial_split
+
+        manifest = load_spatial_split(config.split_file)
+        allowed_names = manifest.images_for_split(target_split)
+        raw_images = [p for p in raw_images if p.name in allowed_names]
+        if not raw_images:
+            raise ValueError(
+                f"No raw UAV images matched split '{target_split}' from '{config.split_file}'."
+            )
     processed_count = len(raw_images)
 
     _profile, dev_info = resolve_profile()
@@ -697,6 +729,9 @@ class AuditConfig:
     report_path: Path | None = None
     engine: RaycastingEngine | None = None
     task_type: TaskType = "segmentation"
+    split_file: Path | None = None
+    split: Literal["train", "val", "test"] | None = None
+    split_name: Literal["train", "val", "test"] | None = None
 
 
 @dataclass(slots=True)
@@ -713,6 +748,17 @@ class AuditSummary:
 def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
     """Audit all raw UAV images in the dataset for False Positive and False Negative labels."""
     raw_images = validate_raw_uav_images(config.images_dir)
+    target_split = config.split if config.split is not None else config.split_name
+    if config.split_file is not None and target_split is not None:
+        from raylabel.training.spatial_split import load_spatial_split
+
+        manifest = load_spatial_split(config.split_file)
+        allowed_names = manifest.images_for_split(target_split)
+        raw_images = [p for p in raw_images if p.name in allowed_names]
+        if not raw_images:
+            raise ValueError(
+                f"No raw UAV images matched split '{target_split}' from '{config.split_file}'."
+            )
     audited_images = len(raw_images)
 
     report_path = (

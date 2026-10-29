@@ -1,4 +1,4 @@
-"""Self-Supervised Learning (SSL), Active Learning, and Model Training module."""
+"""Self-Supervised Learning (SSL), Active Learning, Spatial Splitting, and Model Evaluation module."""
 
 from __future__ import annotations
 
@@ -13,6 +13,26 @@ from raylabel.training.active_learning import (
     predict_raw_image,
     prelabel_raw_images,
     train_supervised_model,
+)
+from raylabel.training.consensus_eval import (
+    ConsensusEvalConfig,
+    ConsensusEvalSummary,
+    ExportMapConfig,
+    ExportMapSummary,
+    MinPtsEvalResult,
+    evaluate_3d_consensus,
+    export_prediction_map,
+)
+from raylabel.training.spatial_split import (
+    ObjectFootprint3D,
+    PartitionZone,
+    SpatialSplitConfig,
+    SpatialSplitManifest,
+    SplitName,
+    ViewFootprint3D,
+    compute_spatial_split,
+    export_spatial_split_geojson,
+    load_spatial_split,
 )
 from raylabel.training.trainer import (
     DINOV3_MODELS,
@@ -33,18 +53,34 @@ __all__ = [
     "DINOV3_MODELS",
     "AuditConfig",
     "AuditSummary",
+    "ConsensusEvalConfig",
+    "ConsensusEvalSummary",
+    "ExportMapConfig",
+    "ExportMapSummary",
+    "MinPtsEvalResult",
+    "ObjectFootprint3D",
+    "PartitionZone",
     "PrelabelConfig",
     "PrelabelSummary",
+    "SpatialSplitConfig",
+    "SpatialSplitManifest",
+    "SplitName",
     "SslConfig",
     "SslMethod",
     "SupervisedConfig",
     "SupervisedSummary",
     "TileDataset",
     "TrainSummary",
+    "ViewFootprint3D",
     "audit_dataset_labels",
+    "compute_spatial_split",
     "download_dinov3_weights",
+    "evaluate_3d_consensus",
+    "export_prediction_map",
+    "export_spatial_split_geojson",
     "extract_embeddings",
     "find_tile_images",
+    "load_spatial_split",
     "predict_raw_image",
     "prelabel_raw_images",
     "query_similar",

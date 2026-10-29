@@ -18,7 +18,12 @@ from raylabel._typed.labelme_gui import (
     refresh_canvas_window,
     update_canvas_shape_metadata,
 )
-from raylabel.annotation.raycaster import PropagationConfig, RaycastingEngine, propagate_dataset
+from raylabel.annotation.raycaster import (
+    PropagationConfig,
+    RaycastingEngine,
+    SplitName,
+    propagate_dataset,
+)
 from raylabel.annotation.sidecar import (
     TaskType,
     load_or_create_sidecar,
@@ -42,6 +47,8 @@ class AnnotateConfig:
     annotations_dir: Path | None = None
     headless: bool = False
     task_type: TaskType = "segmentation"
+    split_file: Path | None = None
+    split: SplitName | None = None
 
 
 class RayLabelMainWindow(LabelmeMainWindow):
@@ -96,6 +103,20 @@ class RayLabelMainWindow(LabelmeMainWindow):
         if source_name is None:
             return
 
+        manifest = None
+        allowed_images = None
+        src_split = None
+        if self.engine.config.split_file is not None:
+            from raylabel.training.spatial_split import load_spatial_split
+
+            manifest = load_spatial_split(self.engine.config.split_file)
+            allowed_images = manifest.active_images(self.engine.config.split)
+            if source_name in manifest.buffer_excluded_images or source_name not in allowed_images:
+                return
+            src_split = manifest.split_for_image(source_name)
+            if src_split is None or src_split == "buffer":
+                return
+
         canvas_shapes = get_canvas_shapes(self)
         for shape in canvas_shapes:
             poly = extract_polygon_shape(shape)
@@ -110,6 +131,10 @@ class RayLabelMainWindow(LabelmeMainWindow):
             for target_name, target_shapes in propagated.items():
                 if not target_shapes:
                     continue
+                if manifest is not None and src_split is not None:
+                    tgt_split = manifest.split_for_image(target_name)
+                    if tgt_split != src_split:
+                        continue
                 target_view = self.engine.views[target_name]
                 target_img_p = self.images_dir / target_name
                 target_sc_p = sidecar_path(target_img_p, annotations_dir=self.annotations_dir)
@@ -197,7 +222,11 @@ def launch_annotator(config: AnnotateConfig) -> int:
     Returns:
         0 on success, or non-zero exit code.
     """
-    prop_config = PropagationConfig(task_type=config.task_type)
+    prop_config = PropagationConfig(
+        task_type=config.task_type,
+        split_file=config.split_file,
+        split=config.split,
+    )
     engine = RaycastingEngine.from_files(
         mesh_path=config.mesh_path,
         colmap_dir=config.colmap_dir,

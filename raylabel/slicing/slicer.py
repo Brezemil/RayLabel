@@ -12,7 +12,7 @@ import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -68,6 +68,9 @@ class SliceConfig:
     skip_empty_alpha: bool = True
     """Skip tiles that are entirely transparent (orthophoto no-data)."""
     task_type: TaskType = "segmentation"
+    split_file: Path | None = None
+    split_name: Literal["train", "val", "test"] | None = None
+    split: Literal["train", "val", "test"] | None = None
 
 
 @dataclass(slots=True)
@@ -259,6 +262,16 @@ def slice_dataset(
         output_dir/<size>/images/<stem>_s<size>_x<x0>_y<y0>.json   (Labelme, tile-local)
         output_dir/<size>/coco.json
     """
+    manifest = None
+    if config.split_file is not None:
+        from raylabel.training.spatial_split import load_spatial_split
+
+        manifest = load_spatial_split(config.split_file)
+        target_split = config.split_name if config.split_name is not None else config.split
+        if target_split is not None:
+            allowed = manifest.images_for_split(target_split)
+            images = [p for p in images if p.name in allowed]
+
     stats = SliceStats()
     cocos: dict[int, _Coco] = {}
     for image_path in images:
@@ -268,6 +281,22 @@ def slice_dataset(
             )
         sc_path = sidecar_path(image_path, annotations_dir)
         sc = load_sidecar(sc_path) if sc_path.exists() else None
+        if (
+            sc is not None
+            and manifest is not None
+            and image_path.name in manifest.excluded_shape_indices
+        ):
+            excluded = set(manifest.excluded_shape_indices[image_path.name])
+            if excluded:
+                sc = Sidecar(
+                    image_path=sc.image_path,
+                    image_width=sc.image_width,
+                    image_height=sc.image_height,
+                    polygons=[p for idx, p in enumerate(sc.polygons) if idx not in excluded],
+                    other_shapes=list(sc.other_shapes),
+                    flags=dict(sc.flags),
+                    extra=dict(sc.extra),
+                )
         slice_image(
             image_path,
             sc,

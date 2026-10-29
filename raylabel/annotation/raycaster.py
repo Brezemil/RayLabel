@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 import numpy as np
 
@@ -46,6 +46,9 @@ class RaycasterSceneProtocol(Protocol):
     def cast_rays(self, origins: Points3D, directions: Points3D) -> Float64Array: ...
 
 
+SplitName = Literal["train", "val", "test"]
+
+
 @dataclass(slots=True)
 class PropagationConfig:
     """Configuration parameters for 3D polygon propagation and occlusion culling."""
@@ -56,6 +59,8 @@ class PropagationConfig:
     occlusion_eps_scale: float = 1e-3
     occlusion_eps: float | None = None
     task_type: TaskType = "segmentation"
+    split_file: Path | None = None
+    split: SplitName | None = None
 
     def resolve_occlusion_eps(self, scene_diagonal: float) -> float:
         """Return explicit occlusion margin or scale relative to scene bounding diagonal."""
@@ -430,6 +435,14 @@ def propagate_dataset(
     search_dir = annotations_dir if annotations_dir is not None else images_dir
     json_paths = sorted(search_dir.glob("*.json"))
 
+    manifest: Any | None = None
+    allowed_images: set[str] | None = None
+    if engine.config.split_file is not None:
+        from raylabel.training.spatial_split import load_spatial_split
+
+        manifest = load_spatial_split(engine.config.split_file)
+        allowed_images = manifest.active_images(engine.config.split)
+
     loaded_sidecars: dict[Path, Sidecar] = {}
     modified_paths: set[Path] = set()
     total_source_polygons = 0
@@ -506,6 +519,12 @@ def propagate_dataset(
                 for target_name, target_shapes in propagated_by_target.items():
                     if not target_shapes:
                         continue
+                    if manifest is not None:
+                        tgt_split = manifest.split_for_image(target_name)
+                        if tgt_split is None or tgt_split == "buffer":
+                            continue
+                        if engine.config.split is not None and tgt_split != engine.config.split:
+                            continue
                     total_propagated_shapes += len(target_shapes)
                     target_view = engine.views[target_name]
                     target_img_p = images_dir / target_name
@@ -532,6 +551,15 @@ def propagate_dataset(
             pass
 
     for source_name, source_jp, source_sc in sidecars_by_view:
+        if manifest is not None and allowed_images is not None:
+            if source_name in manifest.buffer_excluded_images or source_name not in allowed_images:
+                continue
+            src_split = manifest.split_for_image(source_name)
+            if src_split is None or src_split == "buffer":
+                continue
+        else:
+            src_split = None
+
         source_dirty = False
         for poly in list(source_sc.polygons):
             if poly.propagated:
@@ -545,6 +573,10 @@ def propagate_dataset(
             for target_name, target_shapes in propagated_by_target.items():
                 if not target_shapes:
                     continue
+                if manifest is not None and src_split is not None:
+                    tgt_split = manifest.split_for_image(target_name)
+                    if tgt_split != src_split:
+                        continue
                 total_propagated_shapes += len(target_shapes)
                 target_view = engine.views[target_name]
                 target_img_p = images_dir / target_name
