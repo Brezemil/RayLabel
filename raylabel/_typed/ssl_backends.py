@@ -599,33 +599,35 @@ def load_student_backbone(name: str = "yolo-n") -> BackboneBundle:
     """
     clean_name = name.lower()
 
-    if clean_name in ("yolo-n", "yolon", "yolo11n", "yolo"):
-        try:
-            from ultralytics.nn.tasks import DetectionModel  # type: ignore
+    if clean_name in ("yolo-n", "yolon", "yolo11n", "yolo", "yolo-n-fallback"):
+        if clean_name != "yolo-n-fallback":
+            try:
+                from ultralytics.nn.tasks import DetectionModel  # type: ignore
 
-            yolo_det: Any = DetectionModel(cfg="yolo11n.yaml")  # type: ignore
-            # Backbone consists of modules 0..9 in YOLO architecture
-            backbone_layers = [yolo_det.model[i] for i in range(min(10, len(yolo_det.model)))]  # type: ignore
-            extractor = nn.Sequential(*backbone_layers)  # type: ignore
-            embed_dim = 256
-            return BackboneBundle(
-                module=StudentConvWrapper(extractor, embed_dim),
-                embed_dim=embed_dim,
-                name="yolo-n",
-                has_patch_tokens=False,
-            )
-        except Exception:
-            logger.info("Ultralytics not available or failed to load. Using MobileNetV3-Small.")
-            import torchvision.models as models  # type: ignore
+                yolo_det: Any = DetectionModel(cfg="yolo11n.yaml")  # type: ignore
+                # Backbone consists of modules 0..9 in YOLO architecture
+                backbone_layers = [yolo_det.model[i] for i in range(min(10, len(yolo_det.model)))]  # type: ignore
+                extractor = nn.Sequential(*backbone_layers)  # type: ignore
+                embed_dim = 256
+                return BackboneBundle(
+                    module=StudentConvWrapper(extractor, embed_dim),
+                    embed_dim=embed_dim,
+                    name="yolo-n",
+                    has_patch_tokens=False,
+                )
+            except Exception:
+                pass
+        logger.info("Using MobileNetV3-Small for YOLO student backbone.")
+        import torchvision.models as models  # type: ignore
 
-            mb = models.mobilenet_v3_small(weights=None)  # type: ignore
-            embed_dim = 576
-            return BackboneBundle(
-                module=StudentConvWrapper(mb.features, embed_dim),  # type: ignore
-                embed_dim=embed_dim,
-                name="yolo-n-fallback",
-                has_patch_tokens=False,
-            )
+        mb = models.mobilenet_v3_small(weights=None)  # type: ignore
+        embed_dim = 576
+        return BackboneBundle(
+            module=StudentConvWrapper(mb.features, embed_dim),  # type: ignore
+            embed_dim=embed_dim,
+            name="yolo-n-fallback",
+            has_patch_tokens=False,
+        )
 
     if clean_name == "resnet18":
         import torchvision.models as models  # type: ignore

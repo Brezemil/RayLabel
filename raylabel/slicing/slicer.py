@@ -280,7 +280,27 @@ def slice_dataset(
                 f"Model training and slicing must use raw UAV input imagery, not orthophoto/DSM rasters: {image_path}"
             )
         sc_path = sidecar_path(image_path, annotations_dir)
-        sc = load_sidecar(sc_path) if sc_path.exists() else None
+        img_sc_path = image_path.with_suffix(".json")
+        effective_path: Path | None = None
+        if sc_path.exists():
+            effective_path = sc_path
+            if (
+                img_sc_path.exists()
+                and img_sc_path.resolve() != sc_path.resolve()
+                and img_sc_path.stat().st_mtime > sc_path.stat().st_mtime
+            ):
+                effective_path = img_sc_path
+        elif img_sc_path.exists():
+            effective_path = img_sc_path
+        elif annotations_dir is None and (image_path.parent.parent / "annotations").is_dir():
+            alt = image_path.parent.parent / "annotations" / f"{image_path.stem}.json"
+            if alt.exists():
+                effective_path = alt
+        sc = (
+            load_sidecar(effective_path)
+            if effective_path is not None and effective_path.exists()
+            else None
+        )
         if (
             sc is not None
             and manifest is not None

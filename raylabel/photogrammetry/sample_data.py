@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from raylabel.annotation.sidecar import (
     write_sidecar,
 )
 from raylabel.camera import PinholeIntrinsics, View, look_at
-from raylabel.types import Float64Array, Int64Array, Points3D, UInt8Image
+from raylabel.types import BoolMask, Float64Array, Int64Array, Points3D, UInt8Image
 
 
 def save_jpeg_with_gps(
@@ -57,60 +58,29 @@ def save_jpeg_with_gps(
     im.save(out_path, format="JPEG", quality=92, exif=exif)
 
 
-def build_procedural_scene_mesh(
-    mesh_path: Path,
-    ground_size: float = 35.0,
-    building_w: float = 12.0,
-    building_l: float = 10.0,
-    building_h: float = 4.0,
-) -> tuple[Path, Points3D, UInt8Image]:
-    """Create a procedural triangle mesh with ground terrain and an elevated building.
+logger = logging.getLogger(__name__)
 
-    Returns:
-        (mesh_path, sample_points3d, sample_colors)
-    """
-    verts_list: list[Float64Array] = []
-    tris_list: list[Int64Array] = []
 
-    # 1. Ground terrain grid (11x11 vertices)
-    grid_n = 11
-    xs = np.linspace(-ground_size, ground_size, grid_n)
-    ys = np.linspace(-ground_size, ground_size, grid_n)
-    gx, gy = np.meshgrid(xs, ys)
-    gz = 0.15 * np.sin(gx / 7.0) * np.cos(gy / 7.0)
-    ground_v = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
-
-    ground_tris: list[list[int]] = []
-    for r in range(grid_n - 1):
-        for c in range(grid_n - 1):
-            i0 = r * grid_n + c
-            i1 = i0 + 1
-            i2 = (r + 1) * grid_n + c
-            i3 = i2 + 1
-            ground_tris.append([i0, i1, i2])
-            ground_tris.append([i1, i3, i2])
-
-    verts_list.append(ground_v)
-    tris_list.append(np.array(ground_tris, dtype=np.int64))
-
-    # 2. Elevated box building at center
-    bx = building_w / 2.0
-    by = building_l / 2.0
-    bz = building_h
+def _make_box_mesh(
+    cx: float, cy: float, w: float, length: float, h: float, offset: int
+) -> tuple[Float64Array, Int64Array]:
+    """Generate vertices and triangle indices for an elevated box building."""
+    bx = w / 2.0
+    by = length / 2.0
     box_v = np.array(
         [
-            [-bx, -by, 0.0],
-            [bx, -by, 0.0],
-            [bx, by, 0.0],
-            [-bx, by, 0.0],
-            [-bx, -by, bz],
-            [bx, -by, bz],
-            [bx, by, bz],
-            [-bx, by, bz],
+            [cx - bx, cy - by, 0.0],
+            [cx + bx, cy - by, 0.0],
+            [cx + bx, cy + by, 0.0],
+            [cx - bx, cy + by, 0.0],
+            [cx - bx, cy - by, h],
+            [cx + bx, cy - by, h],
+            [cx + bx, cy + by, h],
+            [cx - bx, cy + by, h],
         ],
         dtype=np.float64,
     )
-    b_off = len(ground_v)
+    b_off = offset
     box_tris = np.array(
         [
             # Roof
@@ -131,18 +101,75 @@ def build_procedural_scene_mesh(
         ],
         dtype=np.int64,
     )
-    verts_list.append(box_v)
-    tris_list.append(box_tris)
+    return box_v, box_tris
+
+
+def build_procedural_scene_mesh(
+    mesh_path: Path,
+    ground_size: float = 35.0,
+    building_w: float = 12.0,
+    building_l: float = 10.0,
+    building_h: float = 4.0,
+    extra_buildings: bool = True,
+) -> tuple[Path, Points3D, UInt8Image]:
+    """Create a procedural triangle mesh with ground terrain and elevated buildings.
+
+    Returns:
+        (mesh_path, sample_points3d, sample_colors)
+    """
+    verts_list: list[Float64Array] = []
+    tris_list: list[Int64Array] = []
+
+    # 1. Ground terrain grid (15x15 vertices)
+    grid_n = 15
+    xs = np.linspace(-ground_size, ground_size, grid_n)
+    ys = np.linspace(-ground_size, ground_size, grid_n)
+    gx, gy = np.meshgrid(xs, ys)
+    gz = 0.20 * np.sin(gx / 7.0) * np.cos(gy / 7.0) + 0.05 * np.sin(gx / 3.0)
+    ground_v = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+
+    ground_tris: list[list[int]] = []
+    for r in range(grid_n - 1):
+        for c in range(grid_n - 1):
+            i0 = r * grid_n + c
+            i1 = i0 + 1
+            i2 = (r + 1) * grid_n + c
+            i3 = i2 + 1
+            ground_tris.append([i0, i1, i2])
+            ground_tris.append([i1, i3, i2])
+
+    verts_list.append(ground_v)
+    tris_list.append(np.array(ground_tris, dtype=np.int64))
+
+    # 2. Elevated box buildings
+    b1_v, b1_t = _make_box_mesh(0.0, 0.0, building_w, building_l, building_h, len(ground_v))
+    verts_list.append(b1_v)
+    tris_list.append(b1_t)
+
+    all_building_v: list[Float64Array] = [b1_v]
+    if extra_buildings:
+        b2_v, b2_t = _make_box_mesh(-11.0, -6.0, 7.0, 6.0, building_h, len(ground_v) + len(b1_v))
+        verts_list.append(b2_v)
+        tris_list.append(b2_t)
+        all_building_v.append(b2_v)
+
+        b3_v, b3_t = _make_box_mesh(
+            11.0, 6.0, 7.0, 6.0, building_h, len(ground_v) + len(b1_v) + len(b2_v)
+        )
+        verts_list.append(b3_v)
+        tris_list.append(b3_t)
+        all_building_v.append(b3_v)
 
     all_v = np.ascontiguousarray(np.vstack(verts_list))
     all_t = np.ascontiguousarray(np.vstack(tris_list))
     save_mesh(mesh_path, all_v, all_t)
 
     # Sample 3D sparse points: building corners + ground grid
-    sample_pts = np.vstack([box_v, ground_v[::2]])
+    stacked_buildings = np.vstack(all_building_v)
+    sample_pts = np.vstack([stacked_buildings, ground_v[::2]])
     sample_colors = np.zeros((len(sample_pts), 3), dtype=np.uint8)
-    sample_colors[:8] = [185, 70, 50]  # building roof/corners
-    sample_colors[8:] = [75, 135, 60]  # ground
+    sample_colors[: len(stacked_buildings)] = [185, 70, 50]  # building roof/corners
+    sample_colors[len(stacked_buildings) :] = [75, 135, 60]  # ground
 
     return mesh_path, sample_pts, sample_colors
 
@@ -225,21 +252,31 @@ def generate_synthetic_drone_dataset(
         if hit_mask.any():
             hit_p = origins[hit_mask] + t_hit[hit_mask, None] * directions[hit_mask]
             hit_n = normals[hit_mask]
-            diffuse = np.maximum(0.12, np.sum(hit_n * sun_dir, axis=1))
+            diffuse = np.maximum(0.18, np.sum(hit_n * sun_dir, axis=1))
 
             cols = np.zeros((len(hit_p), 3), dtype=np.float64)
-            is_roof = hit_p[:, 2] > 3.8
-            is_wall = (hit_p[:, 2] > 0.1) & (~is_roof)
-            is_ground = ~is_roof & ~is_wall
+            is_roof: BoolMask = np.asarray(hit_p[:, 2] > 3.8, dtype=np.bool_)
+            is_wall: BoolMask = np.asarray((hit_p[:, 2] > 0.1) & (~is_roof), dtype=np.bool_)
+            is_ground: BoolMask = np.asarray(~is_roof & ~is_wall, dtype=np.bool_)
 
-            cols[is_roof] = [185.0, 65.0, 50.0]
-            cols[is_wall] = [180.0, 175.0, 165.0]
+            roof_x = hit_p[is_roof, 0]
+            roof_y = hit_p[is_roof, 1]
+            tile_pat = 0.92 + 0.08 * np.sin(roof_x * 8.0) * np.cos(roof_y * 8.0)
+            cols[is_roof] = np.array([185.0, 65.0, 50.0]) * tile_pat[:, None]
 
-            checker = (
-                np.floor(hit_p[is_ground, 0] / 2.5) + np.floor(hit_p[is_ground, 1] / 2.5)
-            ) % 2 == 0
-            ground_cols = np.where(checker[:, None], [80.0, 140.0, 65.0], [65.0, 125.0, 55.0])
-            cols[is_ground] = ground_cols
+            wall_z = hit_p[is_wall, 2]
+            wall_pat = 0.94 + 0.06 * np.sin(wall_z * 10.0)
+            cols[is_wall] = np.array([180.0, 175.0, 165.0]) * wall_pat[:, None]
+
+            gx_p = hit_p[is_ground, 0]
+            gy_p = hit_p[is_ground, 1]
+            checker = (np.floor(gx_p / 2.5) + np.floor(gy_p / 2.5)) % 2 == 0
+            base_ground = np.where(checker[:, None], [80.0, 140.0, 65.0], [65.0, 125.0, 55.0])
+            grain = 0.88 + 0.12 * (
+                0.6 * np.sin(gx_p * 3.1) * np.cos(gy_p * 2.7)
+                + 0.4 * np.sin(gx_p * 7.9 + gy_p * 5.3)
+            )
+            cols[is_ground] = base_ground * grain[:, None]
 
             cols = np.clip(cols * diffuse[:, None], 15.0, 255.0)
             img_rgb[hit_mask] = cols.astype(np.uint8)
@@ -264,17 +301,31 @@ def generate_synthetic_drone_dataset(
     sparse_cols = np.full((len(sparse_pts), 3), 128, dtype=np.uint8)
     save_synthetic_reconstruction(sparse_dir, views=views, points3d=sparse_pts, colors=sparse_cols)
 
-    # 4. Save georef.json
+    # 4. Save georef.json and georef_report.json
+    origin_utm = [float(utm_x0), float(utm_y0), float(alt0)]
     georef_json = output_dir / "georef.json"
     georef_data = {
         "epsg": epsg,
         "num_aligned_images": len(views),
         "scale": 1.0,
+        "origin_utm": origin_utm,
     }
     georef_json.write_text(json.dumps(georef_data, indent=2), encoding="utf-8")
 
-    # 5. Save sample Labelme polygon on image 0 (building roof)
-    roof_3d = np.array(
+    report_path = output_dir / "georef_report.json"
+    report_data = {
+        "epsg": epsg,
+        "num_aligned_images": len(views),
+        "scale": 1.0,
+        "rmse_m": 0.0,
+        "rotation": np.eye(3, dtype=np.float64).tolist(),
+        "translation": origin_utm,
+        "origin_utm": origin_utm,
+    }
+    report_path.write_text(json.dumps(report_data, indent=2), encoding="utf-8")
+
+    # 5. Save sample Labelme polygons across survey partitions
+    roof1_3d = np.array(
         [
             [-6.0, -5.0, 4.0],
             [6.0, -5.0, 4.0],
@@ -283,7 +334,27 @@ def generate_synthetic_drone_dataset(
         ],
         dtype=np.float64,
     )
-    roof_uv, valid_roof = views[0].project(roof_3d)
+    roof2_3d = np.array(
+        [
+            [-14.5, -9.0, 4.0],
+            [-7.5, -9.0, 4.0],
+            [-7.5, -3.0, 4.0],
+            [-14.5, -3.0, 4.0],
+        ],
+        dtype=np.float64,
+    )
+    roof3_3d = np.array(
+        [
+            [7.5, 3.0, 4.0],
+            [14.5, 3.0, 4.0],
+            [14.5, 9.0, 4.0],
+            [7.5, 9.0, 4.0],
+        ],
+        dtype=np.float64,
+    )
+
+    # Always annotate image 0 with roof1 (for backward compatibility)
+    roof_uv, valid_roof = views[0].project(roof1_3d)
     if valid_roof.all():
         poly = PolygonShape(
             label="roof",
@@ -300,6 +371,66 @@ def generate_synthetic_drone_dataset(
         sidecar_filename = f"{Path(views[0].name).stem}.json"
         write_sidecar(annotations_dir / sidecar_filename, sidecar)
         write_sidecar(images_dir / sidecar_filename, sidecar)
+
+    # When survey has >= 6 views, distribute seed annotations across train and val/test
+    if len(views) >= 6:
+        # Annotate view in train split (most negative X) with roof2
+        train_idx = int(np.argmin([v.center[0] for v in views]))
+        train_v = views[train_idx]
+        train_polys: list[PolygonShape] = []
+        uv2, val2 = train_v.project(roof2_3d)
+        if val2.all():
+            train_polys.append(
+                PolygonShape(
+                    label="roof",
+                    points=uv2,
+                    group_id=2,
+                    link_id=new_link_id(),
+                )
+            )
+        uv1_tr, val1_tr = train_v.project(roof1_3d)
+        if val1_tr.all() and train_v.in_image(uv1_tr, margin=5.0).all():
+            train_polys.append(
+                PolygonShape(
+                    label="roof",
+                    points=uv1_tr,
+                    group_id=1,
+                    link_id=new_link_id(),
+                )
+            )
+        if train_polys:
+            sc_tr = Sidecar(
+                image_path=train_v.name,
+                image_width=image_size,
+                image_height=image_size,
+                polygons=train_polys,
+            )
+            sc_tr_name = f"{Path(train_v.name).stem}.json"
+            write_sidecar(annotations_dir / sc_tr_name, sc_tr)
+            write_sidecar(images_dir / sc_tr_name, sc_tr)
+
+        # Annotate view in val/test split (most positive X other than view 0) with roof3
+        val_cands = [v for v in views if v.name != views[0].name and v.name != train_v.name]
+        if val_cands:
+            east_v = max(val_cands, key=lambda v: float(v.center[0]))
+            uv3, val3 = east_v.project(roof3_3d)
+            if val3.all() and east_v.in_image(uv3, margin=5.0).all():
+                sc_val = Sidecar(
+                    image_path=east_v.name,
+                    image_width=image_size,
+                    image_height=image_size,
+                    polygons=[
+                        PolygonShape(
+                            label="roof",
+                            points=uv3,
+                            group_id=3,
+                            link_id=new_link_id(),
+                        )
+                    ],
+                )
+                sc_val_name = f"{Path(east_v.name).stem}.json"
+                write_sidecar(annotations_dir / sc_val_name, sc_val)
+                write_sidecar(images_dir / sc_val_name, sc_val)
 
     return {
         "workspace": output_dir,
@@ -323,10 +454,24 @@ def fetch_odm_sample(
     if images_dir.exists() and any(images_dir.iterdir()):
         return output_dir
 
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(
+            "https://raw.githubusercontent.com/OpenDroneMap/odm_data_aukerman/master/images/images.txt",
+            headers={"User-Agent": "RayLabel"},
+        )
+        with urllib.request.urlopen(req, timeout=5):
+            pass
+    except Exception as exc:
+        logger.info(
+            "ODM online download unavailable (%s); generating synthetic benchmark survey.", exc
+        )
+
     if fallback_synthetic:
         generate_synthetic_drone_dataset(
             output_dir,
-            num_images=min(max_images, 12),
+            num_images=max_images,
             image_size=min(max_dim, 640),
         )
         return output_dir

@@ -128,14 +128,36 @@ def align_reconstruction_to_utm(
 
     s, R, t = umeyama_similarity_transform(src_pts, dst_pts)
 
+    pred_dst = s * (src_pts @ R.T) + t
+    rmse_m = float(np.sqrt(np.mean(np.sum((pred_dst - dst_pts) ** 2, axis=1))))
+    origin_utm = [
+        float(np.mean(dst_pts[:, 0])),
+        float(np.mean(dst_pts[:, 1])),
+        float(np.mean(dst_pts[:, 2])),
+    ]
+
     transform_reconstruction(sparse_dir, out_sparse_dir, s, R, t)
 
     georef_json.parent.mkdir(parents=True, exist_ok=True)
     georef_data = {
         "epsg": epsg,
         "num_aligned_images": len(common),
-        "scale": s,
+        "scale": float(s),
+        "rmse_m": float(rmse_m),
+        "rotation": R.tolist(),
+        "translation": t.tolist(),
+        "origin_utm": origin_utm,
     }
-    georef_json.write_text(json.dumps(georef_data, indent=2), encoding="utf-8")
+    dumped = json.dumps(georef_data, indent=2)
+    georef_json.write_text(dumped, encoding="utf-8")
+
+    out_sparse_dir.mkdir(parents=True, exist_ok=True)
+    (out_sparse_dir / "georef.json").write_text(dumped, encoding="utf-8")
+    (out_sparse_dir / "georef_report.json").write_text(dumped, encoding="utf-8")
+
+    workspace = out_sparse_dir.parent
+    if workspace.exists():
+        (workspace / "georef_report.json").write_text(dumped, encoding="utf-8")
+        (workspace / "georef.json").write_text(dumped, encoding="utf-8")
 
     return len(common)

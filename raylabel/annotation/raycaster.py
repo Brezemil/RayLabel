@@ -433,7 +433,23 @@ def propagate_dataset(
     if task_type is not None:
         engine.config.task_type = task_type
     search_dir = annotations_dir if annotations_dir is not None else images_dir
-    json_paths = sorted(search_dir.glob("*.json"))
+    json_map: dict[str, Path] = {p.stem: p for p in sorted(search_dir.glob("*.json"))}
+    alt_dir: Path | None = None
+    if annotations_dir is None and (images_dir.parent / "annotations").is_dir():
+        alt_dir = images_dir.parent / "annotations"
+    elif (
+        annotations_dir is not None
+        and images_dir.is_dir()
+        and annotations_dir.resolve() != images_dir.resolve()
+    ):
+        alt_dir = images_dir
+
+    if alt_dir is not None:
+        for alt_p in sorted(alt_dir.glob("*.json")):
+            stem = alt_p.stem
+            if stem not in json_map or alt_p.stat().st_mtime > json_map[stem].stat().st_mtime:
+                json_map[stem] = alt_p
+    json_paths = sorted(json_map.values())
 
     manifest: Any | None = None
     allowed_images: set[str] | None = None
@@ -602,6 +618,17 @@ def propagate_dataset(
 
     for p in modified_paths:
         write_sidecar(p, loaded_sidecars[p])
+        # Dual-sync if sibling annotations/ exists or if annotations_dir was specified
+        if annotations_dir is None and (images_dir.parent / "annotations").is_dir():
+            alt_p = images_dir.parent / "annotations" / p.name
+            write_sidecar(alt_p, loaded_sidecars[p])
+        elif (
+            annotations_dir is not None
+            and images_dir.is_dir()
+            and (images_dir / p.name).exists()
+            and (images_dir / p.name).resolve() != p.resolve()
+        ):
+            write_sidecar(images_dir / p.name, loaded_sidecars[p])
 
     return {
         "source_polygons": total_source_polygons,

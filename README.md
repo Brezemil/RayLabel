@@ -225,13 +225,13 @@ With the spatial partition established, label objects on a single camera view or
 
 ```bash
 # Option A: Launch interactive Labelme GUI restricted to train partition (skips buffer views)
-pixi run raylabel annotate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --split-file data/odm_survey/spatial_split.json --split train
+pixi run raylabel annotate --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --split-file data/odm_survey/spatial_split.json --split train
 
 # Option B: Headless propagation with polygon segmentation (confined to train split)
-pixi run raylabel propagate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --split train --task-type segmentation
+pixi run raylabel propagate --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --split train --task-type segmentation
 
 # Option C: Headless propagation with 2-point bounding boxes (confined to train split)
-pixi run raylabel propagate --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --split train --task-type bbox
+pixi run raylabel propagate --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --split train --task-type bbox
 ```
 
 #### Labelme Sidecar Output: Polygon Segmentation (`img_001.json`)
@@ -339,13 +339,13 @@ Active learning leverages the Iteration-1 model to infer annotations across the 
 
 ```bash
 # 1. Semi-supervised pre-labeling on unlabeled raw UAV frames with 3D consensus
-pixi run raylabel prelabel --images-dir data/odm_survey/images --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --confidence-threshold 0.50 --only-unlabeled
+pixi run raylabel prelabel --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --confidence-threshold 0.50 --only-unlabeled
 
 # 2. Audit all annotations (Flag-only mode: inspect candidates without modifying labels)
-pixi run raylabel audit-labels --images-dir data/odm_survey/images --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --fp-threshold 0.35 --fn-threshold 0.60 --flag-only
+pixi run raylabel audit-labels --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --fp-threshold 0.35 --fn-threshold 0.60 --flag-only
 
 # 3. Review flagged shapes in Labelme GUI or execute auto-correct
-pixi run raylabel audit-labels --images-dir data/odm_survey/images --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --auto-correct
+pixi run raylabel audit-labels --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --auto-correct
 ```
 
 #### Auditing Output: `audit_report.json`
@@ -433,7 +433,7 @@ To quantify how multi-view 3D consensus improves detection reliability over sing
 4. Generates publication-ready vector plots, structured JSON/CSV reports, and map-space predictions vs. GT visual overlays.
 
 ```bash
-pixi run raylabel eval-3d --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --model checkpoints/model_v2/model.pt --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --output-dir eval_3d
+pixi run raylabel eval-3d --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --model checkpoints/model_v2/model.pt --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --output-dir eval_3d
 ```
 
 #### Evaluation Directory Tree & Artifacts

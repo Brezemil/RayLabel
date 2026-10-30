@@ -283,13 +283,15 @@ def compute_seg_loss(
     targets: torch.Tensor,
     num_classes: int,
 ) -> torch.Tensor:
-    """Compute weighted Cross-Entropy + soft Dice loss on foreground classes."""
+    """Compute balanced focal cross-entropy + soft Dice loss with foreground weighting."""
     device = logits.device
     weights = torch.ones(num_classes, device=device, dtype=torch.float32)
     if num_classes > 1:
-        weights[0] = 0.5
-        weights[1:] = 2.0
-    ce_loss = F.cross_entropy(logits, targets, weight=weights)
+        weights[0] = 0.25
+        weights[1:] = 4.0
+    ce_raw = F.cross_entropy(logits, targets, weight=weights, reduction="none")
+    pt = torch.exp(-ce_raw)
+    focal_loss = ((1.0 - pt) ** 2.0 * ce_raw).mean()
 
     probs = F.softmax(logits, dim=1)
     dice_loss = torch.tensor(0.0, device=device)
@@ -303,7 +305,7 @@ def compute_seg_loss(
             dice_loss = dice_loss + (1.0 - dice.mean())
         dice_loss = dice_loss / (num_classes - 1)
 
-    return ce_loss + dice_loss
+    return focal_loss + 2.0 * dice_loss
 
 
 # ---------------------------------------------------------------------------
@@ -614,9 +616,31 @@ def prelabel_raw_images(config: PrelabelConfig) -> PrelabelSummary:
 
     for img_p in raw_images:
         sc_p = sidecar_path(img_p, annotations_dir=config.annotations_dir)
+        img_sc = img_p.with_suffix(".json")
+        alt_sc: Path | None = None
+        if config.annotations_dir is None and (config.images_dir.parent / "annotations").is_dir():
+            alt_sc = config.images_dir.parent / "annotations" / f"{img_p.stem}.json"
+        elif (
+            config.annotations_dir is not None
+            and img_sc.exists()
+            and img_sc.resolve() != sc_p.resolve()
+        ):
+            alt_sc = img_sc
+
+        effective_read_p = sc_p
+        if sc_p.exists():
+            if (
+                alt_sc is not None
+                and alt_sc.exists()
+                and alt_sc.stat().st_mtime > sc_p.stat().st_mtime
+            ):
+                effective_read_p = alt_sc
+        elif alt_sc is not None and alt_sc.exists():
+            effective_read_p = alt_sc
+
         with RasterReader(img_p) as r:
             w, h = r.width, r.height
-        sc = load_or_create_sidecar(sc_p, img_p, width=w, height=h)
+        sc = load_or_create_sidecar(effective_read_p, img_p, width=w, height=h)
 
         has_manual = any(
             not p.propagated and not p.flags.get("prelabeled", False) for p in sc.polygons
@@ -699,6 +723,15 @@ def prelabel_raw_images(config: PrelabelConfig) -> PrelabelSummary:
 
     for sc_p, sc in sidecars.values():
         write_sidecar(sc_p, sc)
+        if config.annotations_dir is None and (config.images_dir.parent / "annotations").is_dir():
+            alt_p = config.images_dir.parent / "annotations" / sc_p.name
+            write_sidecar(alt_p, sc)
+        elif (
+            config.annotations_dir is not None
+            and (config.images_dir / sc_p.name).exists()
+            and (config.images_dir / sc_p.name).resolve() != sc_p.resolve()
+        ):
+            write_sidecar(config.images_dir / sc_p.name, sc)
 
     return PrelabelSummary(
         processed_images=processed_count,
@@ -775,9 +808,41 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
     sidecars: dict[str, tuple[Path, Sidecar]] = {}
     for img_p in raw_images:
         sc_p = sidecar_path(img_p, annotations_dir=config.annotations_dir)
+        img_sc = img_p.with_suffix(".json")
+        alt_sc: Path | None = None
+        if config.annotations_dir is None and (config.images_dir.parent / "annotations").is_dir():
+            alt_sc = config.images_dir.parent / "annotations" / f"{img_p.stem}.json"
+        elif (
+            config.annotations_dir is not None
+            and img_sc.exists()
+            and img_sc.resolve() != sc_p.resolve()
+        ):
+            alt_sc = img_sc
+
+        effective_read_p = sc_p
+        if sc_p.exists():
+            if (
+                alt_sc is not None
+                and alt_sc.exists()
+                and alt_sc.stat().st_mtime > sc_p.stat().st_mtime
+            ):
+                effective_read_p = alt_sc
+        elif alt_sc is not None and alt_sc.exists():
+            effective_read_p = alt_sc
+
         with RasterReader(img_p) as r:
             w, h = r.width, r.height
-        sc = load_or_create_sidecar(sc_p, img_p, width=w, height=h)
+        sc = load_or_create_sidecar(effective_read_p, img_p, width=w, height=h)
+        cleaned_polys: list[PolygonShape] = []
+        for poly in sc.polygons:
+            if poly.flags.get("audit_fn_candidate", False):
+                continue
+            if "audit_fp_candidate" in poly.flags:
+                del poly.flags["audit_fp_candidate"]
+            if "audit_reason" in poly.extra:
+                del poly.extra["audit_reason"]
+            cleaned_polys.append(poly)
+        sc.polygons = cleaned_polys
         sidecars[img_p.name] = (sc_p, sc)
 
     engine = config.engine
@@ -794,7 +859,18 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
             if v_key is None:
                 continue
             for poly in src_sc.polygons:
-                if poly.propagated or poly.flags.get("audit_fp_candidate", False):
+                if (
+                    poly.propagated
+                    or poly.flags.get("audit_fp_candidate", False)
+                    or poly.flags.get("audit_fn_candidate", False)
+                ):
+                    continue
+                is_manual = not poly.flags.get("prelabeled", False) and not poly.flags.get(
+                    "audit_fn_candidate", False
+                )
+                conf = float(poly.extra.get("confidence", 0.0))
+                is_high_conf = conf >= (config.fp_prob_threshold + 0.2)
+                if not (is_manual or is_high_conf):
                     continue
                 propagated = engine.propagate_polygon(v_key, poly)
                 for tgt_name, tgt_shapes in propagated.items():
@@ -933,6 +1009,15 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
             sc.polygons = surviving
 
         write_sidecar(sc_p, sc)
+        if config.annotations_dir is None and (config.images_dir.parent / "annotations").is_dir():
+            alt_p = config.images_dir.parent / "annotations" / sc_p.name
+            write_sidecar(alt_p, sc)
+        elif (
+            config.annotations_dir is not None
+            and (config.images_dir / sc_p.name).exists()
+            and (config.images_dir / sc_p.name).resolve() != sc_p.resolve()
+        ):
+            write_sidecar(config.images_dir / sc_p.name, sc)
         per_image_report[img_p.name] = {
             "fp_candidates": len(img_fp_list),
             "fn_candidates": len(img_fn_list),

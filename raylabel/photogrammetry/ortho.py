@@ -153,7 +153,11 @@ def generate_orthomosaic(
     if not mesh_p.exists():
         raise FileNotFoundError(f"Mesh not found at {mesh_p}")
 
-    sparse_p = sparse_dir or (workspace / "sparse")
+    sparse_p = sparse_dir or (
+        workspace / "sparse" / "0"
+        if (workspace / "sparse" / "0").exists()
+        else (workspace / "sparse")
+    )
     images_p = images_dir or (workspace / "images")
 
     # Load georef EPSG if available
