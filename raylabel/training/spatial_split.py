@@ -462,14 +462,50 @@ def export_spatial_split_geojson(
 
 
 def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
-    """Compute a leakage-free 3D raycast spatial dataset split for multi-view UAV imagery.
+    r"""Compute a leakage-free 3D raycast spatial dataset split for multi-view UAV imagery.
+
+    Partitions aerial surveys into contiguous spatial zones by raycasting camera viewports
+    onto the 3D surface mesh, projecting ground centroids along the dominant horizontal
+    principal axis via 2D Principal Component Analysis (PCA):
+
+    $$
+    \boldsymbol{\mu} = \frac{1}{N} \sum_{i=1}^N \mathbf{p}_i
+    $$
+
+    $$
+    \mathbf{C} = \frac{1}{N} \sum_{i=1}^N (\mathbf{p}_i - \boldsymbol{\mu})(\mathbf{p}_i - \boldsymbol{\mu})^\top
+    $$
+
+    $$
+    u_i = (\mathbf{p}_i - \boldsymbol{\mu}) \cdot \mathbf{v}_1
+    $$
+
+    where $\mathbf{v}_1$ is the principal eigenvector of $\mathbf{C}$. 2D annotations are raycast
+    to 3D map space and clustered into unique physical objects using transitive closure / Union-Find:
+
+    $$
+    \|\mathbf{c}_i - \mathbf{c}_j\|_2 \le \varepsilon_{\text{cluster}}
+    $$
+
+    A 3D safety buffer $\delta_{\text{buffer}}$ is enforced along partition boundaries:
+
+    $$
+    |u_i - u_{\text{boundary}}| \le \delta_{\text{buffer}}
+    $$
+
+    Views within the buffer zone are moved to `buffer_excluded_images` (`split: "buffer"`),
+    guaranteeing zero 3D ground object leakage across `train`, `val`, and `test`.
 
     Args:
-        config: Configuration containing images_dir, mesh_path, colmap_dir, ratios, and buffer.
+        config: Configuration containing images_dir, mesh_path, colmap_dir, split ratios,
+            buffer distance, and output paths.
 
     Returns:
         SpatialSplitManifest containing partitioned image names, view/object footprints,
         and excluded shape indices for zero cross-split 3D leakage.
+
+    Raises:
+        ValueError: If no valid raw UAV images are found or if COLMAP views are missing.
     """
     raw_image_paths = validate_raw_uav_images(config.images_dir)
     if not raw_image_paths:
@@ -930,7 +966,18 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
 
 
 def load_spatial_split(path: Path) -> SpatialSplitManifest:
-    """Load SpatialSplitManifest from a JSON file."""
+    """Load a SpatialSplitManifest from a JSON file.
+
+    Args:
+        path: Path to the `spatial_split.json` manifest file.
+
+    Returns:
+        The deserialized SpatialSplitManifest instance.
+
+    Raises:
+        FileNotFoundError: If the manifest file does not exist.
+        ValueError: If the JSON payload cannot be parsed as a valid SpatialSplitManifest.
+    """
     if not path.is_file():
         raise FileNotFoundError(f"Spatial split manifest not found at '{path}'")
     payload = json.loads(path.read_text(encoding="utf-8"))

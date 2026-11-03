@@ -29,10 +29,24 @@ def run_sfm(
     max_image_size: int = 2400,
     matcher: str = "exhaustive",
 ) -> Path:
-    """Execute COLMAP sparse reconstruction (feature extraction, matching, incremental mapper).
+    """Execute COLMAP sparse reconstruction with staging directory isolation.
+
+    Runs feature extraction, matching, and incremental mapping. To prevent
+    overwriting calibrated reconstructions with inferior models, new reconstructions
+    are staged in ``workspace / 'sparse_sfm_staging'`` and compared against
+    any pre-existing models before deployment.
+
+    Args:
+        images_dir: Directory containing input UAV aerial images.
+        workspace: Working root directory for reconstruction artifacts.
+        max_image_size: Maximum resolution dimension for SIFT feature extraction.
+        matcher: Matching strategy ('exhaustive', 'sequential', or 'spatial').
 
     Returns:
-        The directory containing the reconstructed model (e.g. ``workspace / 'sparse' / '0'``).
+        Path to the verified reconstruction directory (e.g. ``workspace / 'sparse' / '0'``).
+
+    Raises:
+        subprocess.CalledProcessError: If COLMAP CLI fails and no valid pre-existing model exists.
     """
     existing_sparse = (
         workspace / "sparse" / "0"
@@ -168,8 +182,14 @@ def run_dense(
 ) -> Path:
     """Run dense stereo reconstruction: image undistortion, patch match stereo, and fusion.
 
+    Args:
+        images_dir: Directory containing input imagery.
+        sparse_dir: Directory containing registered COLMAP sparse reconstruction.
+        dense_dir: Destination directory for dense stereo artifacts.
+        max_image_size: Maximum resolution dimension for undistorted stereo imagery.
+
     Returns:
-        Path to the fused point cloud (``fused.ply``).
+        Path to the fused dense point cloud (``fused.ply``).
     """
     dense_dir.mkdir(parents=True, exist_ok=True)
     fused_ply = dense_dir / "fused.ply"
@@ -226,11 +246,23 @@ def run_meshing(
     output_mesh: Path,
     allow_sparse_mesh: bool = True,
 ) -> Path:
-    """Reconstruct a triangle mesh from dense fused points or fall back to sparse points.
+    """Reconstruct a triangle surface mesh from dense fused points or fall back to sparse points.
 
-    If fused.ply exists in dense_dir, runs COLMAP poisson_mesher. Otherwise, if
-    allow_sparse_mesh is True, extracts 3D points from sparse_dir and runs Open3D
-    Poisson meshing.
+    If ``fused.ply`` exists in ``dense_dir``, attempts COLMAP ``poisson_mesher``.
+    Otherwise, if ``allow_sparse_mesh`` is True, extracts 3D points from ``sparse_dir``
+    and performs Open3D Screened Poisson surface reconstruction.
+
+    Args:
+        dense_dir: Optional directory containing dense stereo results.
+        sparse_dir: Directory containing calibrated sparse model.
+        output_mesh: Destination path for output PLY mesh.
+        allow_sparse_mesh: Whether to fallback to sparse point meshing if dense points are missing.
+
+    Returns:
+        Path to the reconstructed surface mesh PLY file.
+
+    Raises:
+        RuntimeError: If meshing fails and allow_sparse_mesh is False.
     """
     output_mesh.parent.mkdir(parents=True, exist_ok=True)
 
@@ -272,10 +304,18 @@ def reconstruct_pipeline(
     matcher: str = "exhaustive",
     allow_sparse_mesh: bool = True,
 ) -> tuple[Path, Path]:
-    """Orchestrate SfM, dense stereo (optional), and meshing.
+    """Orchestrate SfM, metric ENU georeferencing, dense stereo, and surface meshing.
+
+    Args:
+        images_dir: Directory containing input UAV aerial photography.
+        workspace: Root directory where outputs and intermediate files are placed.
+        max_image_size: Maximum resolution for SIFT feature extraction.
+        run_dense_step: Whether to execute dense stereo reconstruction before meshing.
+        matcher: Matching strategy ('exhaustive', 'sequential', or 'spatial').
+        allow_sparse_mesh: Whether to fallback to sparse SfM points for mesh generation.
 
     Returns:
-        (sparse_dir, mesh_path)
+        Tuple of (sparse_model_dir, mesh_ply_path).
     """
     sparse_dir = run_sfm(
         images_dir,

@@ -1,4 +1,48 @@
-"""True orthophoto generation via vertical downward raycasting onto 3D mesh."""
+r"""True orthophoto and DSM generation via vertical downward mesh raycasting.
+
+This module renders digital surface models (DSMs) and true orthophotos as
+Cloud-Optimized GeoTIFFs (COGs).
+
+True Orthophoto Algorithm:
+1. For each pixel center $(col, row)$ on a regular geographic grid, a vertical downward
+   ray is cast from $z_{\\text{max}} + 10$ along $(0, 0, -1)$ to find the surface intersection $\\mathbf{p}$.
+2. For each hit point $\\mathbf{p}$, candidate registered cameras are evaluated for nadir angle:
+
+$$
+\\cos(\\theta_{\\text{nadir}}) = \\frac{C_z - p_z}{\\|\\mathbf{C} - \\mathbf{p}\\|_2}
+$$
+
+3. Reverse line-of-sight rays from the camera center $\\mathbf{C}$ to $\\mathbf{p}$ verify that
+   no intervening geometry occludes the surface sample:
+
+$$
+t_{\\text{los}} \\ge \\|\\mathbf{p} - \\mathbf{C}\\|_2 - \\epsilon
+$$
+
+4. The unoccluded camera with the most-nadir viewing vector is sampled bilinearly and
+   stored in an RGBA raster tile.
+
+Coordinate Transformations:
+Geographic map coordinates $(x, y)$ map to and from grid pixel centers $(col, row)$ via:
+
+$$
+x = x_{\\text{origin}} + (col + 0.5) \\cdot dx
+$$
+
+$$
+y = y_{\\text{origin}} - (row + 0.5) \\cdot dy
+$$
+
+with exact analytical inverse:
+
+$$
+col = \\frac{x - x_{\\text{origin}}}{dx} - 0.5
+$$
+
+$$
+row = \\frac{y_{\\text{origin}} - y}{dy} - 0.5
+$$
+"""
 
 from __future__ import annotations
 
@@ -22,6 +66,12 @@ class GeoTransform:
     """Affine georeferenced coordinate transformation for north-up rasters.
 
     Follows GDAL geotransform convention with pixel centers at (col + 0.5, row + 0.5).
+
+    Attributes:
+        x_origin: Upper-left corner Easting/X map coordinate.
+        y_origin: Upper-left corner Northing/Y map coordinate.
+        dx: Pixel ground resolution along X axis (positive).
+        dy: Pixel ground resolution along Y axis (positive).
     """
 
     x_origin: float
@@ -56,8 +106,12 @@ class GeoTransform:
     ) -> tuple[float, float] | tuple[Float64Array, Float64Array]:
         """Convert pixel coordinates (col, row) to map coordinates (x, y) at pixel centers.
 
-        x = x_origin + (col + 0.5) * dx
-        y = y_origin - (row + 0.5) * dy
+        Args:
+            col: Horizontal pixel index or array.
+            row: Vertical pixel index or array.
+
+        Returns:
+            Tuple of map coordinates (x, y).
         """
         if isinstance(col, (int, float)) and isinstance(row, (int, float)):
             x = self.x_origin + (float(col) + 0.5) * self.dx
@@ -80,11 +134,14 @@ class GeoTransform:
         x: float | Float64Array,
         y: float | Float64Array,
     ) -> tuple[float, float] | tuple[Float64Array, Float64Array]:
-        """Convert map coordinates (x, y) to pixel coordinates (col, row).
+        """Convert map coordinates (x, y) to continuous pixel coordinates (col, row).
 
-        Exact inverse of pixel_to_map:
-        col = (x - x_origin) / dx - 0.5
-        row = (y_origin - y) / dy - 0.5
+        Args:
+            x: Map Easting/X coordinate or array.
+            y: Map Northing/Y coordinate or array.
+
+        Returns:
+            Tuple of pixel coordinates (col, row).
         """
         if isinstance(x, (int, float)) and isinstance(y, (int, float)):
             col = (float(x) - self.x_origin) / self.dx - 0.5
@@ -96,9 +153,27 @@ class GeoTransform:
 
 
 def bilinear_sample_rgb(image: UInt8Image, uv: Points2D) -> UInt8Image:
-    """Bilinearly sample RGB values at continuous pixel coordinates uv.
+    r"""Bilinearly sample RGB values at continuous pixel coordinates uv.
 
-    COLMAP convention: center of top-left pixel is (0.5, 0.5).
+    Respects the COLMAP coordinate convention where the center of the top-left
+    pixel is located at $(0.5, 0.5)$.
+
+    Interpolation weights:
+
+    $$
+    w_x = (u - 0.5) - \\lfloor u - 0.5 \\rfloor, \\quad w_y = (v - 0.5) - \\lfloor v - 0.5 \\rfloor
+    $$
+
+    $$
+    I(u, v) = (1 - w_x)(1 - w_y) I_{00} + w_x (1 - w_y) I_{01} + (1 - w_x) w_y I_{10} + w_x w_y I_{11}
+    $$
+
+    Args:
+        image: (H, W, 3) uint8 image array.
+        uv: (N, 2) continuous pixel coordinates.
+
+    Returns:
+        (N, 3) sampled RGB uint8 values.
     """
     h, w, _ = image.shape
     x = uv[:, 0] - 0.5
@@ -146,8 +221,20 @@ def generate_orthomosaic(
     3. Finds the most-nadir unoccluded registered camera view for each surface point.
     4. Bilinearly samples camera colors and writes an RGBA Cloud-Optimized GeoTIFF.
 
+    Args:
+        workspace: Path to workspace root directory.
+        output_tif: Destination path for orthophoto GeoTIFF.
+        resolution: Ground sample distance (GSD) in meters per pixel.
+        mesh_path: Optional explicit path to surface mesh PLY.
+        sparse_dir: Optional explicit path to COLMAP sparse directory.
+        images_dir: Optional explicit path to directory containing raw imagery.
+
     Returns:
-        (ortho_tif_path, dsm_tif_path)
+        Tuple of (ortho_tif_path, dsm_tif_path).
+
+    Raises:
+        FileNotFoundError: If the mesh file cannot be found.
+        ValueError: If no registered camera views are available.
     """
     mesh_p = mesh_path or (workspace / "mesh.ply")
     if not mesh_p.exists():

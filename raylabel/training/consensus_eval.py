@@ -1148,11 +1148,40 @@ def _evaluate_candidate_setting(
 
 
 def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
-    """Run complete 2D + 3D DBSCAN consensus evaluation across minpts in {1, 2, 3}.
+    r"""Run complete 2D and 3D DBSCAN consensus evaluation across minpts in {1, 2, 3}.
 
-    Performs full hyperparameter grid search (eps x conf x iou), evaluates F1-Confidence
-    and PR curves, generates publication-grade graphics per minpts and summary comparisons,
-    and returns a consolidated summary.
+    Performs full hyperparameter grid search over clustering radius $\varepsilon$, confidence
+    threshold $\tau_{\text{conf}}$, and 2D/3D IoU threshold $\tau_{\text{IoU}}$:
+
+    $$
+    N_\varepsilon(\mathbf{p}) = \{\mathbf{q} \in D \mid \|\mathbf{p} - \mathbf{q}\|_2 \le \varepsilon\}
+    $$
+
+    Evaluates 2D raw detections against multi-view 3D consensus clusters across the F1-Confidence
+    curve:
+
+    $$
+    \text{F1} = \frac{2 \cdot \text{Precision} \cdot \text{Recall}}{\text{Precision} + \text{Recall} + \varepsilon_{\text{num}}}
+    $$
+
+    Spatial Split Partitioning:
+        If `config.split_file` is provided, views are partitioned via `SpatialSplitManifest`:
+        * `train_images` define the training/fitting views on which candidate detections and
+          ground truth annotations are fitted to discover optimal hyperparameters $(\varepsilon^*, \tau_{\text{conf}}^*, \tau_{\text{IoU}}^*)$.
+        * `val_images` and `test_images` populate `eval_views` to evaluate unbiased validation metrics
+          on held-out spatial areas isolated by 3D buffer zones.
+
+    Args:
+        config: Evaluation configuration specifying images, mesh, COLMAP reconstruction,
+            model, predictions, output directory, and grid sweep parameters.
+
+    Returns:
+        ConsensusEvalSummary containing optimal hyperparameters, evaluation metrics across
+        all min_samples settings, and paths to exported charts and reports.
+
+    Raises:
+        FileNotFoundError: If the mesh file or COLMAP sparse directory does not exist.
+        ValueError: If no valid raw UAV images are found in `images_dir`.
     """
     # 1. Input guard: validate raw UAV images
     raw_images = validate_raw_uav_images(config.images_dir)
@@ -1182,21 +1211,26 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
     eval_views: set[str] | None = None
     if config.split_file is not None and config.split_file.is_file():
         try:
-            split_dict = json.loads(config.split_file.read_text(encoding="utf-8"))
-            all_stems = {d.view_name for d in candidate_dets} | set(gt_2d_by_view.keys())
-            train_stems = set(split_dict.get("train_images", split_dict.get("train", [])))
-            buffer_stems = set(split_dict.get("buffer_excluded_images", []))
-            val_list = split_dict.get(
-                "val_images",
-                split_dict.get("val", split_dict.get("test_images", split_dict.get("test", []))),
-            )
-            val_stems = set(val_list) if val_list else (set(all_stems) - train_stems) - buffer_stems
+            try:
+                from raylabel.training.spatial_split import load_spatial_split
+
+                manifest = load_spatial_split(config.split_file)
+                train_stems = set(manifest.train_images)
+                val_stems = set(manifest.val_images)
+                test_stems = set(manifest.test_images)
+            except Exception:
+                split_dict = json.loads(config.split_file.read_text(encoding="utf-8"))
+                train_stems = set(split_dict.get("train_images", split_dict.get("train", [])))
+                val_stems = set(split_dict.get("val_images", split_dict.get("val", [])))
+                test_stems = set(split_dict.get("test_images", split_dict.get("test", [])))
+
+            eval_stems = val_stems | test_stems
             if train_stems:
                 train_views = {Path(p).name for p in train_stems} | {
                     Path(p).stem for p in train_stems
                 }
-            if val_stems:
-                eval_views = {Path(p).name for p in val_stems} | {Path(p).stem for p in val_stems}
+            if eval_stems:
+                eval_views = {Path(p).name for p in eval_stems} | {Path(p).stem for p in eval_stems}
         except Exception as e:
             logger.warning("Failed to parse split file %s: %s", config.split_file, e)
 
@@ -1746,11 +1780,33 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
 
 
 def export_prediction_map(config: ExportMapConfig) -> ExportMapSummary:
-    """Generate map-space consensus predictions and optional predictions vs. GT map overlays.
+    r"""Export publication-grade PNG map overlays and standard QGIS GeoJSON layers.
 
-    Raycasts overlapping raw UAV image predictions onto the 3D mesh into map space (X, Y, Z),
-    clusters them with 3D DBSCAN (min_samples, eps), computes their map-space footprint polygons,
-    and exports high-resolution PNG map overlays and QGIS GeoJSON files.
+    Raycasts overlapping raw UAV image predictions onto the 3D surface mesh into map coordinates
+    $(X, Y, Z)$, clusters them via 3D DBSCAN $(\text{min\_samples}, \varepsilon)$, computes
+    their map-space convex hull footprint polygons:
+
+    $$
+    \mathcal{H} = \text{ConvexHull}(\{\mathbf{P}_i \in \mathbb{R}^2\})
+    $$
+
+    and exports high-resolution PNG map overlays and GeoJSON files with CRS projection.
+
+    Spatial Split Partitioning:
+        If `config.split_file` and `config.split` are specified, only views belonging to the
+        target split (`manifest.images_for_split(config.split)`) are included in candidate
+        detections and map rendering.
+
+    Args:
+        config: ExportMapConfig containing scene paths, model or predictions, clustering
+            hyperparameters, and output file destinations.
+
+    Returns:
+        ExportMapSummary with cluster counts, exported file paths, and evaluation status.
+
+    Raises:
+        FileNotFoundError: If the mesh file or COLMAP directory is missing.
+        ValueError: If no valid raw UAV images are located.
     """
     raw_images = validate_raw_uav_images(config.images_dir)
 
@@ -1766,11 +1822,26 @@ def export_prediction_map(config: ExportMapConfig) -> ExportMapSummary:
     selected_views: set[str] | None = None
     if config.split_file is not None and config.split_file.is_file() and config.split is not None:
         try:
-            split_dict = json.loads(config.split_file.read_text(encoding="utf-8"))
-            view_list = split_dict.get(config.split, [])
-            if view_list:
-                selected_views = {Path(p).name for p in view_list}
-                raw_images = [img for img in raw_images if img.name in selected_views]
+            try:
+                from raylabel.training.spatial_split import load_spatial_split
+
+                manifest = load_spatial_split(config.split_file)
+                view_names = manifest.images_for_split(config.split)
+            except Exception:
+                split_dict = json.loads(config.split_file.read_text(encoding="utf-8"))
+                key = f"{config.split}_images"
+                view_list = split_dict.get(key, split_dict.get(config.split, []))
+                view_names = set(view_list)
+
+            if view_names:
+                selected_views = {Path(p).name for p in view_names} | {
+                    Path(p).stem for p in view_names
+                }
+                raw_images = [
+                    img
+                    for img in raw_images
+                    if img.name in selected_views or img.stem in selected_views
+                ]
         except Exception as e:
             logger.warning("Failed to filter by split %s: %s", config.split, e)
 

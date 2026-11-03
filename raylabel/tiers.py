@@ -1,8 +1,17 @@
-"""GPU tier detection and per-tier training/reconstruction profiles.
+"""GPU tier detection and per-tier training and reconstruction profiles.
 
-Tiers are chosen from *total* device memory (what the card can hold once nothing else is
-running), with a small safety margin because drivers report slightly less than the
-marketing size (a "2 GB" MX550 reports ~2048 MiB, a "4 GB" card ~3.9-4.0 GiB).
+This module categorises execution hardware into memory tiers based on total device
+VRAM, applying safety margins for driver-reported memory overhead. Each tier is
+configured with balanced batch sizes, gradient accumulation factors, precision,
+checkpointing flags, and backbone architectures.
+
+Hardware Tiers:
+- CPU: Embedding extraction only (no training).
+- LT2 (<2 GB): Knowledge distillation from frozen fp16 DINOv3 ViT-S/16 teacher into YOLO-n student.
+- LT4 (<4 GB): DINOv3 ViT-S/16 continued self-supervised learning with first 8 blocks frozen and gradient checkpointing.
+- LT8 (<8 GB): Full uncheckpointed DINOv3 ViT-S/16 continued SSL.
+- LT12 (<12 GB): DINOv3 ViT-B/16 continued SSL with first 6 blocks frozen.
+- LT16 (>=16 GB): Full DINOv3 ViT-B/16 continued SSL with larger batch sizing.
 """
 
 from __future__ import annotations
@@ -11,10 +20,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
-GiB = 1024**3
+GiB: int = 1024**3
 
 
 class GpuTier(StrEnum):
+    """Enumeration of hardware compute and VRAM tiers."""
+
     CPU = "cpu"
     LT2 = "lt2"
     LT4 = "lt4"
@@ -29,7 +40,22 @@ DinoSize = Literal["vits16", "convnext-tiny", "vitb16", "vitl16-lvd1689m", "vitl
 
 @dataclass(frozen=True, slots=True)
 class TierProfile:
-    """Defaults for one tier. Every field can be overridden from the CLI."""
+    """Hardware profile configuration parameters for reconstruction and training.
+
+    Attributes:
+        tier: Associated GPU hardware tier.
+        mode: Primary training mode ('embed', 'distill', or 'ssl').
+        dino_size: Foundation DINOv3 model architecture.
+        frozen_blocks: Number of initial transformer blocks frozen during fine-tuning.
+        batch_size: Per-step batch size for data loaders.
+        grad_accum: Number of gradient accumulation steps before optimizer step.
+        image_size: Input spatial dimension for vision backbone tensors.
+        precision: Numeric precision mode ('32-true', '16-mixed', or 'bf16-mixed').
+        grad_checkpointing: Whether activation checkpointing is enabled to save VRAM.
+        colmap_max_image_size: Maximum resolution for COLMAP feature extraction.
+        num_workers: Number of background data loader processes.
+        description: Human-readable description of tier defaults.
+    """
 
     tier: GpuTier
     mode: TrainMode
@@ -82,7 +108,14 @@ _BOUNDS: list[tuple[float, GpuTier]] = [
 
 
 def tier_for_vram(total_bytes: int | None) -> GpuTier:
-    """Map total device memory to a tier. ``None`` or ``0`` means no usable CUDA device."""
+    """Map total device memory in bytes to an appropriate GpuTier.
+
+    Args:
+        total_bytes: Total available GPU memory in bytes, or None/0 for CPU.
+
+    Returns:
+        The resolved GpuTier enumeration member.
+    """
     if not total_bytes or total_bytes <= 0:
         return GpuTier.CPU
     gib = total_bytes / GiB
@@ -94,6 +127,15 @@ def tier_for_vram(total_bytes: int | None) -> GpuTier:
 
 @dataclass(frozen=True, slots=True)
 class DeviceInfo:
+    """Detected hardware accelerator diagnostic parameters.
+
+    Attributes:
+        name: Hardware device name (e.g. 'NVIDIA GeForce RTX 4090').
+        total_bytes: Total physical device memory in bytes.
+        free_bytes: Currently unallocated device memory in bytes.
+        cuda: Whether a usable CUDA device is present.
+    """
+
     name: str
     total_bytes: int
     free_bytes: int
@@ -101,7 +143,14 @@ class DeviceInfo:
 
 
 def detect_device() -> DeviceInfo:
-    """Inspect CUDA device 0 via PyTorch (imported lazily so CLI start-up stays fast)."""
+    """Inspect primary CUDA device via PyTorch, returning DeviceInfo summary.
+
+    PyTorch is imported lazily to ensure that CLI startup and lightweight commands
+    remain fast when GPU introspection is not required.
+
+    Returns:
+        DeviceInfo describing primary CUDA accelerator or CPU fallback.
+    """
     import torch
 
     if not torch.cuda.is_available():
@@ -111,7 +160,17 @@ def detect_device() -> DeviceInfo:
 
 
 def resolve_profile(override: GpuTier | None = None) -> tuple[TierProfile, DeviceInfo]:
-    """Return the profile for ``override`` or for the auto-detected device."""
+    """Resolve the active TierProfile from CLI override or automatic hardware detection.
+
+    Args:
+        override: Optional explicit GpuTier requested by the user.
+
+    Returns:
+        Tuple of (resolved_profile, device_info).
+
+    Raises:
+        RuntimeError: If a GPU tier is requested but no CUDA device is available.
+    """
     dev = detect_device()
     tier = override if override is not None else tier_for_vram(dev.total_bytes)
     if tier is not GpuTier.CPU and not dev.cuda:

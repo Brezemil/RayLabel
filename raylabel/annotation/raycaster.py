@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,14 +17,17 @@ from raylabel.annotation.sidecar import (
     ShapeType,
     Sidecar,
     TaskType,
+    discover_sidecar_paths,
     group_id_for_link,
     load_or_create_sidecar,
     load_sidecar,
     merge_propagated,
     new_link_id,
+    resolve_sidecar_path,
+    resolve_view_key,
     ring_to_bbox_points,
     sidecar_path,
-    write_sidecar,
+    sync_save_sidecar,
 )
 from raylabel.camera import View
 from raylabel.geometry import cyclic_runs, densify_ring, take_cyclic
@@ -35,6 +39,8 @@ from raylabel.types import (
     as_points2d,
     as_points3d,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class RaycasterSceneProtocol(Protocol):
@@ -393,23 +399,9 @@ class RaycastingEngine:
         )
 
 
-def _resolve_view_key(views: Mapping[str, View], json_path: Path, sc: Sidecar) -> str | None:
+def _resolve_view_key(views: Mapping[str, Any], json_path: Path, sc: Sidecar) -> str | None:
     """Match a sidecar JSON document to a view key in ``views``."""
-    if sc.image_path and sc.image_path in views:
-        return sc.image_path
-    if sc.image_path:
-        name_only = Path(sc.image_path).name
-        if name_only in views:
-            return name_only
-    if json_path.stem in views:
-        return json_path.stem
-    if json_path.name in views:
-        return json_path.name
-    stem_lower = json_path.stem.lower()
-    for v_key in views:
-        if Path(v_key).stem.lower() == stem_lower:
-            return v_key
-    return None
+    return resolve_view_key(views, json_path, sidecar=sc)
 
 
 def propagate_dataset(
@@ -432,24 +424,8 @@ def propagate_dataset(
     """
     if task_type is not None:
         engine.config.task_type = task_type
-    search_dir = annotations_dir if annotations_dir is not None else images_dir
-    json_map: dict[str, Path] = {p.stem: p for p in sorted(search_dir.glob("*.json"))}
-    alt_dir: Path | None = None
-    if annotations_dir is None and (images_dir.parent / "annotations").is_dir():
-        alt_dir = images_dir.parent / "annotations"
-    elif (
-        annotations_dir is not None
-        and images_dir.is_dir()
-        and annotations_dir.resolve() != images_dir.resolve()
-    ):
-        alt_dir = images_dir
 
-    if alt_dir is not None:
-        for alt_p in sorted(alt_dir.glob("*.json")):
-            stem = alt_p.stem
-            if stem not in json_map or alt_p.stat().st_mtime > json_map[stem].stat().st_mtime:
-                json_map[stem] = alt_p
-    json_paths = sorted(json_map.values())
+    json_paths = discover_sidecar_paths(images_dir, annotations_dir=annotations_dir)
 
     manifest: Any | None = None
     allowed_images: set[str] | None = None
@@ -521,9 +497,10 @@ def propagate_dataset(
         and ortho_json is not None
         and ortho_json.exists()
     ):
+        sc_path = ortho_json
         try:
-            ortho_sc = load_sidecar(ortho_json)
-            loaded_sidecars[ortho_json] = ortho_sc
+            ortho_sc = load_sidecar(sc_path)
+            loaded_sidecars[sc_path] = ortho_sc
             ortho_dirty = False
             for poly in list(ortho_sc.polygons):
                 if poly.propagated:
@@ -544,7 +521,9 @@ def propagate_dataset(
                     total_propagated_shapes += len(target_shapes)
                     target_view = engine.views[target_name]
                     target_img_p = images_dir / target_name
-                    target_sc_p = sidecar_path(target_img_p, annotations_dir=annotations_dir)
+                    target_sc_p = resolve_sidecar_path(
+                        target_name, images_dir=images_dir, annotations_dir=annotations_dir
+                    )
 
                     if target_sc_p not in loaded_sidecars:
                         target_sc = load_or_create_sidecar(
@@ -562,9 +541,9 @@ def propagate_dataset(
                     modified_paths.add(target_sc_p)
 
             if ortho_dirty:
-                modified_paths.add(ortho_json)
-        except Exception:
-            pass
+                modified_paths.add(sc_path)
+        except Exception as exc:
+            logger.warning("Orthophoto propagation failed for %s: %s", sc_path.name, exc)
 
     for source_name, source_jp, source_sc in sidecars_by_view:
         if manifest is not None and allowed_images is not None:
@@ -576,9 +555,18 @@ def propagate_dataset(
         else:
             src_split = None
 
+        excluded_indices: set[int] = set()
+        if manifest is not None and hasattr(manifest, "excluded_shape_indices"):
+            ex_map = manifest.excluded_shape_indices
+            for k in (source_name, Path(source_name).name, source_jp.stem, source_jp.name):
+                if k in ex_map:
+                    excluded_indices.update(ex_map[k])
+
         source_dirty = False
-        for poly in list(source_sc.polygons):
+        for s_idx, poly in enumerate(source_sc.polygons):
             if poly.propagated:
+                continue
+            if s_idx in excluded_indices:
                 continue
 
             total_source_polygons += 1
@@ -596,7 +584,9 @@ def propagate_dataset(
                 total_propagated_shapes += len(target_shapes)
                 target_view = engine.views[target_name]
                 target_img_p = images_dir / target_name
-                target_sc_p = sidecar_path(target_img_p, annotations_dir=annotations_dir)
+                target_sc_p = resolve_sidecar_path(
+                    target_name, images_dir=images_dir, annotations_dir=annotations_dir
+                )
 
                 if target_sc_p not in loaded_sidecars:
                     target_sc = load_or_create_sidecar(
@@ -617,18 +607,12 @@ def propagate_dataset(
             modified_paths.add(source_jp)
 
     for p in modified_paths:
-        write_sidecar(p, loaded_sidecars[p])
-        # Dual-sync if sibling annotations/ exists or if annotations_dir was specified
-        if annotations_dir is None and (images_dir.parent / "annotations").is_dir():
-            alt_p = images_dir.parent / "annotations" / p.name
-            write_sidecar(alt_p, loaded_sidecars[p])
-        elif (
-            annotations_dir is not None
-            and images_dir.is_dir()
-            and (images_dir / p.name).exists()
-            and (images_dir / p.name).resolve() != p.resolve()
-        ):
-            write_sidecar(images_dir / p.name, loaded_sidecars[p])
+        sync_save_sidecar(
+            loaded_sidecars[p],
+            p,
+            images_dir=images_dir,
+            annotations_dir=annotations_dir,
+        )
 
     return {
         "source_polygons": total_source_polygons,

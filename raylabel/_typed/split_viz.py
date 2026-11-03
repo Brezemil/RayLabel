@@ -17,7 +17,7 @@ import matplotlib.patches as patches  # type: ignore[import-untyped]
 import matplotlib.pyplot as plt  # type: ignore[import-untyped]
 import numpy as np
 
-from raylabel._typed.raster import RasterReader, read_geotransform
+from raylabel._typed.eval_viz import load_ortho_backdrop
 
 if TYPE_CHECKING:
     from raylabel.training.spatial_split import SpatialSplitManifest
@@ -67,7 +67,28 @@ def _compute_strip_corners(
     mu: tuple[float, float],
     axis_vec: tuple[float, float],
 ) -> list[tuple[float, float]]:
-    """Convert (u, v) strip bounds into (x, y) closed polygon vertices."""
+    r"""Convert $(u, v)$ strip bounds into $(x, y)$ closed polygon vertices in world coordinates.
+
+    Projects local 1D principal axis strip boundaries back to 2D Cartesian world space:
+
+    $$
+    \mathbf{p}(u, v) = \boldsymbol{\mu} + u \cdot \mathbf{a} + v \cdot \mathbf{a}_{\perp}
+    $$
+
+    where $\mathbf{a} = (a_x, a_y)$ is the unit principal axis and $\mathbf{a}_{\perp} = (-a_y, a_x)$ is
+    its orthogonal complement.
+
+    Args:
+        u_start: Minimum coordinate along the principal axis.
+        u_end: Maximum coordinate along the principal axis.
+        v_min: Minimum orthogonal coordinate spanning the survey extent.
+        v_max: Maximum orthogonal coordinate spanning the survey extent.
+        mu: Survey geometric center `(mu_x, mu_y)`.
+        axis_vec: Unit direction vector along the principal axis.
+
+    Returns:
+        List of `(x, y)` coordinate vertices defining the closed strip polygon.
+    """
     ax, ay = axis_vec
     # Orthogonal axis vector a_perp = (-ay, ax)
     px, py = -ay, ax
@@ -92,40 +113,28 @@ def plot_spatial_split_map(
     output_path: Path,
     ortho_path: Path | None = None,
 ) -> Path:
-    """Render a publication-grade spatial dataset split map showing camera footprints and buffer zones.
+    r"""Render a publication-grade spatial dataset split map showing camera footprints and buffer zones.
+
+    Visualizes aerial view footprints partitioned into train, validation, and test splits,
+    along with buffer-excluded views and 3D ground object centroids to verify zero spatial leakage.
 
     Args:
-        manifest: SpatialSplitManifest with footprints and partition information.
-        output_path: Destination PNG file path.
-        ortho_path: Optional georeferenced orthophoto for background visualization.
+        manifest: SpatialSplitManifest containing footprints, buffer distance, and partition assignments.
+        output_path: Destination PNG file path for the rendered map.
+        ortho_path: Optional georeferenced orthophoto for raster backdrop visualization.
 
     Returns:
         The output path of the saved figure.
     """
     fig, ax = plt.subplots(figsize=(12, 10), dpi=200)
 
-    # 1. Background orthophoto if available
-    has_ortho = False
+    # 1. Background orthophoto if available (deduplicated via load_ortho_backdrop)
+    backdrop = load_ortho_backdrop(ortho_path)
+    has_ortho = backdrop is not None
     ortho_extent: tuple[float, float, float, float] | None = None
-    if ortho_path is not None and ortho_path.exists():
-        try:
-            with RasterReader(ortho_path) as rr:
-                step = max(1, max(rr.width, rr.height) // 2048)
-                rgb = rr.read_rgb(0, 0, rr.width, rr.height)
-                if step > 1:
-                    rgb = rgb[::step, ::step]
-                gt = read_geotransform(ortho_path)
-                x0, dx, _, y0, _, dy = gt
-                x_min = float(x0)
-                x_max = float(x0 + rr.width * dx)
-                y_min = float(min(y0, y0 + rr.height * dy))
-                y_max = float(max(y0, y0 + rr.height * dy))
-                ortho_extent = (x_min, x_max, y_min, y_max)
-                origin_val = "upper" if dy < 0 else "lower"
-                ax.imshow(rgb, extent=ortho_extent, origin=origin_val, alpha=0.75, zorder=1)
-                has_ortho = True
-        except Exception:
-            has_ortho = False
+    if backdrop is not None:
+        rgb, ortho_extent = backdrop
+        ax.imshow(rgb, extent=ortho_extent, origin="upper", alpha=0.75, zorder=1)
 
     # Collect geometry bounds
     xs: list[float] = []
