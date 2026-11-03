@@ -712,10 +712,12 @@ def load_ortho_backdrop(
             if step > 1:
                 rgb = np.ascontiguousarray(rgb[::step, ::step])
 
-        x0, res_x, _, y0, _, res_y = gt
+        x0, dx, _rx, y0, _ry, dy = gt
+        width = float(w)
+        height = float(h)
         xmin = float(x0)
-        xmax = float(x0 + w * res_x)
-        ymin = float(y0 + h * res_y)
+        xmax = float(x0 + width * dx)
+        ymin = float(y0 - height * abs(dy))
         ymax = float(y0)
         if xmin > xmax:
             xmin, xmax = xmax, xmin

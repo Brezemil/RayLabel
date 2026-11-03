@@ -125,6 +125,14 @@ def polygon_iou(ring_a: Points2D, ring_b: Points2D) -> float:
     if len(pts_a) < 3 or len(pts_b) < 3:
         return 0.0
 
+    min_a = np.min(pts_a, axis=0)
+    max_a = np.max(pts_a, axis=0)
+    min_b = np.min(pts_b, axis=0)
+    max_b = np.max(pts_b, axis=0)
+
+    if max_a[0] < min_b[0] or max_b[0] < min_a[0] or max_a[1] < min_b[1] or max_b[1] < min_a[1]:
+        return 0.0
+
     geom_a: Any = Polygon(pts_a)
     if not geom_a.is_valid:
         geom_a = shapely.make_valid(geom_a)

@@ -202,6 +202,7 @@ class _GroundTruth3DObject:
     centroid_3d: Vec3
     footprint_xy: Points2D
     pts_3d: Points3D
+    bounds_xy: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     member_views: list[str] = field(default_factory=lambda: list[str]())
     member_shapes: list[tuple[str, PolygonShape]] = field(
         default_factory=lambda: list[tuple[str, PolygonShape]]()
@@ -217,6 +218,37 @@ class _ConsensusCluster:
     confidence: float
     num_views: int
     members: list[_RaycastDetection]
+    bounds_xy: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+
+def _compute_bounds_xy(
+    footprint_xy: Points2D, centroid_3d: Vec3
+) -> tuple[float, float, float, float]:
+    if len(footprint_xy) >= 3:
+        return (
+            float(np.min(footprint_xy[:, 0])),
+            float(np.min(footprint_xy[:, 1])),
+            float(np.max(footprint_xy[:, 0])),
+            float(np.max(footprint_xy[:, 1])),
+        )
+    cx, cy = float(centroid_3d[0]), float(centroid_3d[1])
+    return (cx, cy, cx, cy)
+
+
+@dataclass(slots=True)
+class _SettingPrecomputation:
+    clusters: list[_ConsensusCluster]
+    class_clusters_and_scores: list[
+        tuple[list[_ConsensusCluster], list[list[float]], list[_GroundTruth3DObject]]
+    ]
+    accepted_consensus_indices: set[int]
+    p_2d_raw: float
+    r_2d_raw: float
+    f1_2d_raw: float
+    p_2d_cons: float
+    r_2d_cons: float
+    f1_2d_cons: float
+    num_noise: int
 
 
 def _ring_to_coords(ring: Points2D) -> list[list[float]]:
@@ -387,7 +419,23 @@ def _build_ground_truth_3d_objects(
 ) -> tuple[list[_GroundTruth3DObject], dict[str, list[PolygonShape]]]:
     """Group 2D ground truth annotations into canonical unique 3D reference objects."""
     search_dir = annotations_dir if annotations_dir is not None else images_dir
-    json_paths = sorted(search_dir.glob("*.json"))
+    json_map: dict[str, Path] = {p.stem: p for p in sorted(search_dir.glob("*.json"))}
+    alt_dir: Path | None = None
+    if annotations_dir is None and (images_dir.parent / "annotations").is_dir():
+        alt_dir = images_dir.parent / "annotations"
+    elif (
+        annotations_dir is not None
+        and images_dir.is_dir()
+        and annotations_dir.resolve() != images_dir.resolve()
+    ):
+        alt_dir = images_dir
+
+    if alt_dir is not None:
+        for alt_p in sorted(alt_dir.glob("*.json")):
+            stem = alt_p.stem
+            if stem not in json_map or alt_p.stat().st_mtime > json_map[stem].stat().st_mtime:
+                json_map[stem] = alt_p
+    json_paths = sorted(json_map.values())
 
     raw_gt_items: list[
         tuple[str, PolygonShape, Vec3, Points2D, Points3D, bool, str | None, int | None]
@@ -462,6 +510,7 @@ def _build_ground_truth_3d_objects(
                 centroid_3d=centroid,
                 footprint_xy=footprint,
                 pts_3d=all_pts,
+                bounds_xy=_compute_bounds_xy(footprint, centroid),
                 member_views=[items_for_label[i][0] for i in idx_list],
                 member_shapes=[(items_for_label[i][0], items_for_label[i][1]) for i in idx_list],
             )
@@ -495,6 +544,7 @@ def _build_ground_truth_3d_objects(
                         centroid_3d=centroid,
                         footprint_xy=footprint,
                         pts_3d=all_pts,
+                        bounds_xy=_compute_bounds_xy(footprint, centroid),
                         member_views=[items_for_label[i][0] for i in c_member_indices],
                         member_shapes=[
                             (items_for_label[i][0], items_for_label[i][1]) for i in c_member_indices
@@ -504,12 +554,15 @@ def _build_ground_truth_3d_objects(
                     obj_id_counter += 1
 
             for i in invalid_unlinked:
+                inv_c = items_for_label[i][2]
+                inv_f = items_for_label[i][3]
                 gt_obj = _GroundTruth3DObject(
                     object_id=obj_id_counter,
                     label=label,
-                    centroid_3d=items_for_label[i][2],
-                    footprint_xy=items_for_label[i][3],
+                    centroid_3d=inv_c,
+                    footprint_xy=inv_f,
                     pts_3d=np.empty((0, 3), dtype=np.float64),
+                    bounds_xy=_compute_bounds_xy(inv_f, inv_c),
                     member_views=[items_for_label[i][0]],
                     member_shapes=[(items_for_label[i][0], items_for_label[i][1])],
                 )
@@ -604,11 +657,27 @@ def _gather_candidate_predictions(
                     )
                 )
                 det_idx += 1
-        return detections
 
-    # 3. Fallback: annotations_dir or images_dir containing prelabeled / sidecar shapes
+    # 3. Incorporate candidate shapes from sidecars (propagated / prelabeled)
     search_dir = config.annotations_dir if config.annotations_dir is not None else config.images_dir
-    json_paths = sorted(search_dir.glob("*.json"))
+    json_map: dict[str, Path] = {p.stem: p for p in sorted(search_dir.glob("*.json"))}
+    alt_dir: Path | None = None
+    if config.annotations_dir is None and (config.images_dir.parent / "annotations").is_dir():
+        alt_dir = config.images_dir.parent / "annotations"
+    elif (
+        config.annotations_dir is not None
+        and config.images_dir.is_dir()
+        and config.annotations_dir.resolve() != config.images_dir.resolve()
+    ):
+        alt_dir = config.images_dir
+
+    if alt_dir is not None:
+        for alt_p in sorted(alt_dir.glob("*.json")):
+            stem = alt_p.stem
+            if stem not in json_map or alt_p.stat().st_mtime > json_map[stem].stat().st_mtime:
+                json_map[stem] = alt_p
+    json_paths = sorted(json_map.values())
+
     has_prelabeled = False
     all_sidecar_shapes: list[tuple[str, PolygonShape]] = []
 
@@ -625,25 +694,54 @@ def _gather_candidate_predictions(
                 has_prelabeled = True
             all_sidecar_shapes.append((v_key, poly))
 
+    # Existing detections index by view for fast IoU matching
+    view_dets: dict[str, list[_RaycastDetection]] = {}
+    for d in detections:
+        view_dets.setdefault(d.view_name, []).append(d)
+
     for v_key, poly in all_sidecar_shapes:
         if has_prelabeled and not (poly.flags.get("prelabeled", False) or poly.propagated):
             continue
+        # If model detections already exist, check if this candidate shape is already covered
+        if v_key in view_dets:
+            poly_ring = poly.ring_points()
+            if len(poly_ring) < 3:
+                continue
+            p_minx, p_miny = np.min(poly_ring, axis=0)
+            p_maxx, p_maxy = np.max(poly_ring, axis=0)
+            is_covered = False
+            for d in view_dets[v_key]:
+                if d.label != poly.label:
+                    continue
+                d_ring = d.polygon.ring_points()
+                if len(d_ring) < 3:
+                    continue
+                d_minx, d_miny = np.min(d_ring, axis=0)
+                d_maxx, d_maxy = np.max(d_ring, axis=0)
+                if p_minx > d_maxx or p_maxx < d_minx or p_miny > d_maxy or p_maxy < d_miny:
+                    continue
+                if polygon_iou(poly_ring, d_ring) >= 0.40:
+                    is_covered = True
+                    break
+            if is_covered:
+                continue
+
         view = engine.views[v_key]
-        conf = float(poly.extra.get("confidence", poly.extra.get("score", 1.0)))
+        conf = float(poly.extra.get("confidence", poly.extra.get("score", 0.85)))
         centroid, footprint, pts_3d, ok = _raycast_shape_to_3d(engine, view, poly)
-        detections.append(
-            _RaycastDetection(
-                view_name=v_key,
-                label=poly.label,
-                confidence=conf,
-                centroid_3d=centroid,
-                footprint_xy=footprint,
-                pts_3d=pts_3d,
-                polygon=poly,
-                has_valid_3d=ok,
-                source_index=det_idx,
-            )
+        det_obj = _RaycastDetection(
+            view_name=v_key,
+            label=poly.label,
+            confidence=conf,
+            centroid_3d=centroid,
+            footprint_xy=footprint,
+            pts_3d=pts_3d,
+            polygon=poly,
+            has_valid_3d=ok,
+            source_index=det_idx,
         )
+        detections.append(det_obj)
+        view_dets.setdefault(v_key, []).append(det_obj)
         det_idx += 1
 
     return detections
@@ -663,13 +761,56 @@ def _compute_footprint_match_score(
 ) -> float:
     """Compute IoU between 2D footprints, or continuous Euclidean proximity score when degenerate."""
     if len(footprint_a) >= 3 and len(footprint_b) >= 3:
-        iou = polygon_iou(footprint_a, footprint_b)
-        if iou > 0.0:
-            return float(iou)
-    dist = float(np.linalg.norm(centroid_a - centroid_b))
-    if dist <= eps:
-        return max(0.0, 1.0 - dist / max(eps, 1e-6))
+        min_ax, min_ay = np.min(footprint_a, axis=0)
+        max_ax, max_ay = np.max(footprint_a, axis=0)
+        min_bx, min_by = np.min(footprint_b, axis=0)
+        max_bx, max_by = np.max(footprint_b, axis=0)
+        if not (min_ax > max_bx or max_ax < min_bx or min_ay > max_by or max_ay < min_by):
+            iou = polygon_iou(footprint_a, footprint_b)
+            if iou > 0.0:
+                return float(iou)
+    dx = abs(float(centroid_a[0] - centroid_b[0]))
+    dy = abs(float(centroid_a[1] - centroid_b[1]))
+    if dx <= eps and dy <= eps:
+        dist = float(np.linalg.norm(centroid_a - centroid_b))
+        if dist <= eps:
+            return max(0.0, 1.0 - dist / max(eps, 1e-6))
     return 0.0
+
+
+def _precompute_2d_ious(
+    detections: list[_RaycastDetection],
+    gt_2d_by_view: dict[str, list[PolygonShape]],
+) -> tuple[dict[tuple[int, str, int], float], dict[int, list[int]]]:
+    """Precompute pairwise 2D IoUs and high-confidence matches (IoU >= 0.50)."""
+    iou_cache: dict[tuple[int, str, int], float] = {}
+    matches_gte_50: dict[int, list[int]] = {}
+    for d in detections:
+        gt_shapes = gt_2d_by_view.get(d.view_name, [])
+        if not gt_shapes:
+            continue
+        d_ring = d.polygon.ring_points()
+        if len(d_ring) < 3:
+            continue
+        min_dx, min_dy = np.min(d_ring, axis=0)
+        max_dx, max_dy = np.max(d_ring, axis=0)
+
+        for g_i, g_poly in enumerate(gt_shapes):
+            if g_poly.label != d.label:
+                continue
+            g_ring = g_poly.ring_points()
+            if len(g_ring) < 3:
+                continue
+            min_gx, min_gy = np.min(g_ring, axis=0)
+            max_gx, max_gy = np.max(g_ring, axis=0)
+            if min_dx > max_gx or max_dx < min_gx or min_dy > max_gy or max_dy < min_gy:
+                continue
+            iou = float(polygon_iou(d_ring, g_ring))
+            if iou > 0.0:
+                iou_cache[(d.source_index, d.view_name, g_i)] = iou
+                if iou >= 0.50:
+                    matches_gte_50.setdefault(d.source_index, []).append(g_i)
+    return iou_cache, matches_gte_50
 
 
 def _evaluate_candidate_setting(
@@ -680,94 +821,270 @@ def _evaluate_candidate_setting(
     eps: float,
     conf_thresh: float,
     iou_thresh: float,
+    cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate 3D consensus and 2D reprojection metrics for a single hyperparameter tuple."""
     filtered_dets = [d for d in detections if d.confidence >= conf_thresh]
-    accepted_consensus_indices: set[int] = set()
-    clusters: list[_ConsensusCluster] = []
 
-    # 1. 3D DBSCAN Clustering per class
-    distinct_labels = {d.label for d in filtered_dets} | {g.label for g in gt_objects}
+    # Check cache for precomputed 3D clustering and 2D metrics (invariant to iou_thresh)
+    setting_key = (
+        id(detections),
+        id(gt_objects),
+        min_samples,
+        round(eps, 4),
+        round(conf_thresh, 4),
+    )
+    precomp: _SettingPrecomputation | None = None
+    if cache is not None:
+        settings_dict: dict[tuple[int, int, int, float, float], _SettingPrecomputation] = (
+            cache.setdefault("settings", {})
+        )
+        precomp = settings_dict.get(setting_key)
 
+    if precomp is None:
+        accepted_consensus_indices: set[int] = set()
+        clusters: list[_ConsensusCluster] = []
+        distinct_labels = {d.label for d in filtered_dets} | {g.label for g in gt_objects}
+        cluster_id_counter = 0
+
+        class_clusters_and_scores: list[
+            tuple[list[_ConsensusCluster], list[list[float]], list[_GroundTruth3DObject]]
+        ] = []
+
+        for label in sorted(distinct_labels):
+            class_dets = [d for d in filtered_dets if d.label == label]
+            class_gts = [g for g in gt_objects if g.label == label]
+            valid_dets = [d for d in class_dets if d.has_valid_3d]
+            class_clusters: list[_ConsensusCluster] = []
+
+            if len(valid_dets) > 0:
+                pts_3d_arr = np.array([d.centroid_3d for d in valid_dets], dtype=np.float64)
+                labels = run_dbscan_3d(pts_3d_arr, eps=eps, min_samples=min_samples)
+                cluster_members_map: dict[int, list[int]] = {}
+                for i, lbl in enumerate(labels):
+                    lbl_int = int(lbl)
+                    if lbl_int >= 0:
+                        cluster_members_map.setdefault(lbl_int, []).append(i)
+
+                for k in sorted(cluster_members_map.keys()):
+                    member_idx = cluster_members_map[k]
+                    members = [valid_dets[i] for i in member_idx]
+                    for m in members:
+                        accepted_consensus_indices.add(m.source_index)
+
+                    weights = np.array([m.confidence for m in members], dtype=np.float64)
+                    w_sum = float(np.sum(weights))
+                    c_pts = np.array([m.centroid_3d for m in members], dtype=np.float64)
+                    cluster_centroid: Vec3 = (
+                        np.sum(c_pts * weights[:, None], axis=0) / max(w_sum, 1e-12)
+                    ).astype(np.float64)
+
+                    all_surface_pts_list = [m.pts_3d for m in members if len(m.pts_3d) > 0]
+                    if all_surface_pts_list:
+                        all_surface_pts = np.vstack(all_surface_pts_list)
+                        cluster_footprint = compute_convex_hull_2d(
+                            all_surface_pts[:, :2], buffer_radius=0.5
+                        )
+                    else:
+                        cluster_footprint = compute_convex_hull_2d(
+                            cluster_centroid[:2].reshape(1, 2), buffer_radius=0.5
+                        )
+
+                    cluster_conf = float(np.max(weights))
+                    num_views = len({m.view_name for m in members})
+
+                    c_obj = _ConsensusCluster(
+                        cluster_id=cluster_id_counter,
+                        label=label,
+                        centroid_3d=cluster_centroid,
+                        footprint_xy=cluster_footprint,
+                        confidence=cluster_conf,
+                        num_views=num_views,
+                        members=members,
+                        bounds_xy=_compute_bounds_xy(cluster_footprint, cluster_centroid),
+                    )
+                    class_clusters.append(c_obj)
+                    clusters.append(c_obj)
+                    cluster_id_counter += 1
+
+            # Sort clusters descending by confidence
+            class_clusters.sort(key=lambda c: c.confidence, reverse=True)
+
+            # Precompute pairwise match scores between candidate clusters and class_gts
+            scores_matrix: list[list[float]] = []
+            for c_obj in class_clusters:
+                c_minx, c_miny, c_maxx, c_maxy = c_obj.bounds_xy
+                cx = float(c_obj.centroid_3d[0])
+                cy = float(c_obj.centroid_3d[1])
+                c_lo_x = min(c_minx, cx) - eps
+                c_hi_x = max(c_maxx, cx) + eps
+                c_lo_y = min(c_miny, cy) - eps
+                c_hi_y = max(c_maxy, cy) + eps
+
+                c_scores: list[float] = [0.0] * len(class_gts)
+                for g_idx, g_obj in enumerate(class_gts):
+                    g_minx, g_miny, g_maxx, g_maxy = g_obj.bounds_xy
+                    gx = float(g_obj.centroid_3d[0])
+                    gy = float(g_obj.centroid_3d[1])
+                    if g_maxx < c_lo_x and gx < c_lo_x:
+                        continue
+                    if g_minx > c_hi_x and gx > c_hi_x:
+                        continue
+                    if g_maxy < c_lo_y and gy < c_lo_y:
+                        continue
+                    if g_miny > c_hi_y and gy > c_hi_y:
+                        continue
+
+                    score = _compute_footprint_match_score(
+                        c_obj.footprint_xy,
+                        c_obj.centroid_3d,
+                        g_obj.footprint_xy,
+                        g_obj.centroid_3d,
+                        eps=eps,
+                    )
+                    c_scores[g_idx] = score
+                scores_matrix.append(c_scores)
+
+            class_clusters_and_scores.append((class_clusters, scores_matrix, class_gts))
+
+        # 2D Metrics: Raw Baseline vs 3D Consensus Filtered
+        iou_2d_cache: dict[tuple[int, str, int], float] = (
+            cache.setdefault("iou_2d", {}) if cache is not None else {}
+        )
+        matches_gte_50: dict[int, list[int]] = (
+            cache.get("matches_gte_50", {}) if cache is not None else {}
+        )
+        all_views = set(gt_2d_by_view.keys()) | {d.view_name for d in filtered_dets}
+
+        # Check raw 2D cache by (id(detections), id(gt_2d_by_view), round(conf_thresh, 4))
+        raw_conf_key = (id(detections), id(gt_2d_by_view), round(conf_thresh, 4))
+        raw_2d_dict: dict[tuple[int, int, float], tuple[float, float, float]] = (
+            cache.setdefault("raw_2d", {}) if cache is not None else {}
+        )
+        if raw_conf_key in raw_2d_dict:
+            p_2d_raw, r_2d_raw, f1_2d_raw = raw_2d_dict[raw_conf_key]
+        else:
+            tp_2d_raw, fp_2d_raw, fn_2d_raw = 0, 0, 0
+            for v_key in all_views:
+                gt_shapes = gt_2d_by_view.get(v_key, [])
+                v_dets = [d for d in filtered_dets if d.view_name == v_key]
+                v_dets_sorted = sorted(v_dets, key=lambda d: d.confidence, reverse=True)
+                matched_gt_raw: set[int] = set()
+                for d in v_dets_sorted:
+                    matched = False
+                    for g_i in matches_gte_50.get(d.source_index, []):
+                        if g_i not in matched_gt_raw:
+                            matched_gt_raw.add(g_i)
+                            matched = True
+                            break
+                    if not matched and not matches_gte_50:
+                        for g_i, g_poly in enumerate(gt_shapes):
+                            if g_i in matched_gt_raw or g_poly.label != d.label:
+                                continue
+                            pair_k = (d.source_index, v_key, g_i)
+                            iou_2d = iou_2d_cache.get(pair_k, 0.0)
+                            if iou_2d >= 0.50:
+                                matched_gt_raw.add(g_i)
+                                matched = True
+                                break
+                    if matched:
+                        tp_2d_raw += 1
+                    else:
+                        fp_2d_raw += 1
+                fn_2d_raw += len(gt_shapes) - len(matched_gt_raw)
+
+            p_2d_raw = (
+                float(tp_2d_raw / (tp_2d_raw + fp_2d_raw)) if (tp_2d_raw + fp_2d_raw) > 0 else 0.0
+            )
+            r_2d_raw = (
+                float(tp_2d_raw / (tp_2d_raw + fn_2d_raw)) if (tp_2d_raw + fn_2d_raw) > 0 else 0.0
+            )
+            f1_2d_raw = (
+                float(2.0 * p_2d_raw * r_2d_raw / (p_2d_raw + r_2d_raw))
+                if (p_2d_raw + r_2d_raw) > 0.0
+                else 0.0
+            )
+            if cache is not None:
+                raw_2d_dict[raw_conf_key] = (p_2d_raw, r_2d_raw, f1_2d_raw)
+
+        # 2D Consensus Filtered
+        tp_2d_cons, fp_2d_cons, fn_2d_cons = 0, 0, 0
+        for v_key in all_views:
+            gt_shapes = gt_2d_by_view.get(v_key, [])
+            v_dets = [d for d in filtered_dets if d.view_name == v_key]
+            v_cons_dets = [d for d in v_dets if d.source_index in accepted_consensus_indices]
+            v_cons_sorted = sorted(v_cons_dets, key=lambda d: d.confidence, reverse=True)
+            matched_gt_cons: set[int] = set()
+            for d in v_cons_sorted:
+                matched = False
+                for g_i in matches_gte_50.get(d.source_index, []):
+                    if g_i not in matched_gt_cons:
+                        matched_gt_cons.add(g_i)
+                        matched = True
+                        break
+                if not matched and not matches_gte_50:
+                    for g_i, g_poly in enumerate(gt_shapes):
+                        if g_i in matched_gt_cons or g_poly.label != d.label:
+                            continue
+                        pair_k = (d.source_index, v_key, g_i)
+                        iou_2d = iou_2d_cache.get(pair_k, 0.0)
+                        if iou_2d >= 0.50:
+                            matched_gt_cons.add(g_i)
+                            matched = True
+                            break
+                if matched:
+                    tp_2d_cons += 1
+                else:
+                    fp_2d_cons += 1
+            fn_2d_cons += len(gt_shapes) - len(matched_gt_cons)
+
+        p_2d_cons = (
+            float(tp_2d_cons / (tp_2d_cons + fp_2d_cons)) if (tp_2d_cons + fp_2d_cons) > 0 else 0.0
+        )
+        r_2d_cons = (
+            float(tp_2d_cons / (tp_2d_cons + fn_2d_cons)) if (tp_2d_cons + fn_2d_cons) > 0 else 0.0
+        )
+        f1_2d_cons = (
+            float(2.0 * p_2d_cons * r_2d_cons / (p_2d_cons + r_2d_cons))
+            if (p_2d_cons + r_2d_cons) > 0.0
+            else 0.0
+        )
+        num_noise = len(filtered_dets) - len(accepted_consensus_indices)
+
+        precomp = _SettingPrecomputation(
+            clusters=clusters,
+            class_clusters_and_scores=class_clusters_and_scores,
+            accepted_consensus_indices=accepted_consensus_indices,
+            p_2d_raw=p_2d_raw,
+            r_2d_raw=r_2d_raw,
+            f1_2d_raw=f1_2d_raw,
+            p_2d_cons=p_2d_cons,
+            r_2d_cons=r_2d_cons,
+            f1_2d_cons=f1_2d_cons,
+            num_noise=num_noise,
+        )
+        if cache is not None:
+            cache.setdefault("settings", {})[setting_key] = precomp
+
+    # Greedy 3D matching using precomputed scores
     total_tp_3d = 0
     total_fp_3d = 0
     total_fn_3d = 0
     all_matched_ious: list[float] = []
-
-    cluster_id_counter = 0
     matched_gt_obj_ids: set[int] = set()
     cluster_is_tp: dict[int, bool] = {}
 
-    for label in sorted(distinct_labels):
-        class_dets = [d for d in filtered_dets if d.label == label]
-        class_gts = [g for g in gt_objects if g.label == label]
-
-        valid_dets = [d for d in class_dets if d.has_valid_3d]
-        class_clusters: list[_ConsensusCluster] = []
-
-        if len(valid_dets) > 0:
-            pts_3d_arr = np.array([d.centroid_3d for d in valid_dets], dtype=np.float64)
-            labels = run_dbscan_3d(pts_3d_arr, eps=eps, min_samples=min_samples)
-            num_c = int(np.max(labels)) + 1 if len(labels) > 0 else 0
-
-            for k in range(num_c):
-                member_idx = [i for i, lbl in enumerate(labels) if int(lbl) == k]
-                members = [valid_dets[i] for i in member_idx]
-                for m in members:
-                    accepted_consensus_indices.add(m.source_index)
-
-                weights = np.array([m.confidence for m in members], dtype=np.float64)
-                w_sum = float(np.sum(weights))
-                c_pts = np.array([m.centroid_3d for m in members], dtype=np.float64)
-                cluster_centroid: Vec3 = (
-                    np.sum(c_pts * weights[:, None], axis=0) / max(w_sum, 1e-12)
-                ).astype(np.float64)
-
-                all_surface_pts_list = [m.pts_3d for m in members if len(m.pts_3d) > 0]
-                if all_surface_pts_list:
-                    all_surface_pts = np.vstack(all_surface_pts_list)
-                    cluster_footprint = compute_convex_hull_2d(
-                        all_surface_pts[:, :2], buffer_radius=0.5
-                    )
-                else:
-                    cluster_footprint = compute_convex_hull_2d(
-                        cluster_centroid[:2].reshape(1, 2), buffer_radius=0.5
-                    )
-
-                cluster_conf = float(np.max(weights))
-                num_views = len({m.view_name for m in members})
-
-                c_obj = _ConsensusCluster(
-                    cluster_id=cluster_id_counter,
-                    label=label,
-                    centroid_3d=cluster_centroid,
-                    footprint_xy=cluster_footprint,
-                    confidence=cluster_conf,
-                    num_views=num_views,
-                    members=members,
-                )
-                class_clusters.append(c_obj)
-                clusters.append(c_obj)
-                cluster_id_counter += 1
-
-        # Match 3D consensus clusters greedily against 3D ground truth
-        class_clusters.sort(key=lambda c: c.confidence, reverse=True)
+    for class_clusters, scores_matrix, class_gts in precomp.class_clusters_and_scores:
         matched_gt_indices: set[int] = set()
-
-        for c_obj in class_clusters:
+        for c_idx, c_obj in enumerate(class_clusters):
             best_gt_idx: int | None = None
             best_match_score = 0.0
+            row_scores = scores_matrix[c_idx]
 
-            for g_idx, g_obj in enumerate(class_gts):
+            for g_idx in range(len(class_gts)):
                 if g_idx in matched_gt_indices:
                     continue
-                score = _compute_footprint_match_score(
-                    c_obj.footprint_xy,
-                    c_obj.centroid_3d,
-                    g_obj.footprint_xy,
-                    g_obj.centroid_3d,
-                    eps=eps,
-                )
+                score = row_scores[g_idx]
                 if score > best_match_score:
                     best_match_score = score
                     best_gt_idx = g_idx
@@ -794,77 +1111,6 @@ def _evaluate_candidate_setting(
     f1_3d = float(2.0 * precision_3d * recall_3d / denom_f1) if denom_f1 > 0.0 else 0.0
     mean_iou_3d = float(np.mean(all_matched_ious)) if all_matched_ious else 0.0
 
-    # 2. 2D Metrics: Raw Baseline vs. 3D Consensus Filtered
-    all_views = set(gt_2d_by_view.keys()) | {d.view_name for d in filtered_dets}
-
-    tp_2d_raw, fp_2d_raw, fn_2d_raw = 0, 0, 0
-    tp_2d_cons, fp_2d_cons, fn_2d_cons = 0, 0, 0
-
-    for v_key in all_views:
-        gt_shapes = gt_2d_by_view.get(v_key, [])
-        v_dets = [d for d in filtered_dets if d.view_name == v_key]
-        v_cons_dets = [d for d in v_dets if d.source_index in accepted_consensus_indices]
-
-        # 2D Raw
-        v_dets_sorted = sorted(v_dets, key=lambda d: d.confidence, reverse=True)
-        matched_gt_raw: set[int] = set()
-        for d in v_dets_sorted:
-            matched = False
-            for g_i, g_poly in enumerate(gt_shapes):
-                if g_i in matched_gt_raw or g_poly.label != d.label:
-                    continue
-                iou_2d = polygon_iou(d.polygon.ring_points(), g_poly.ring_points())
-                if iou_2d >= 0.50:
-                    matched_gt_raw.add(g_i)
-                    matched = True
-                    break
-            if matched:
-                tp_2d_raw += 1
-            else:
-                fp_2d_raw += 1
-        fn_2d_raw += len(gt_shapes) - len(matched_gt_raw)
-
-        # 2D Consensus Filtered
-        v_cons_sorted = sorted(v_cons_dets, key=lambda d: d.confidence, reverse=True)
-        matched_gt_cons: set[int] = set()
-        for d in v_cons_sorted:
-            matched = False
-            for g_i, g_poly in enumerate(gt_shapes):
-                if g_i in matched_gt_cons or g_poly.label != d.label:
-                    continue
-                iou_2d = polygon_iou(d.polygon.ring_points(), g_poly.ring_points())
-                if iou_2d >= 0.50:
-                    matched_gt_cons.add(g_i)
-                    matched = True
-                    break
-            if matched:
-                tp_2d_cons += 1
-            else:
-                fp_2d_cons += 1
-        fn_2d_cons += len(gt_shapes) - len(matched_gt_cons)
-
-    p_2d_raw = float(tp_2d_raw / (tp_2d_raw + fp_2d_raw)) if (tp_2d_raw + fp_2d_raw) > 0 else 0.0
-    r_2d_raw = float(tp_2d_raw / (tp_2d_raw + fn_2d_raw)) if (tp_2d_raw + fn_2d_raw) > 0 else 0.0
-    f1_2d_raw = (
-        float(2.0 * p_2d_raw * r_2d_raw / (p_2d_raw + r_2d_raw))
-        if (p_2d_raw + r_2d_raw) > 0.0
-        else 0.0
-    )
-
-    p_2d_cons = (
-        float(tp_2d_cons / (tp_2d_cons + fp_2d_cons)) if (tp_2d_cons + fp_2d_cons) > 0 else 0.0
-    )
-    r_2d_cons = (
-        float(tp_2d_cons / (tp_2d_cons + fn_2d_cons)) if (tp_2d_cons + fn_2d_cons) > 0 else 0.0
-    )
-    f1_2d_cons = (
-        float(2.0 * p_2d_cons * r_2d_cons / (p_2d_cons + r_2d_cons))
-        if (p_2d_cons + r_2d_cons) > 0.0
-        else 0.0
-    )
-
-    num_noise = len(filtered_dets) - len(accepted_consensus_indices)
-
     return {
         "min_samples": min_samples,
         "eps": eps,
@@ -877,16 +1123,16 @@ def _evaluate_candidate_setting(
         "recall_3d": recall_3d,
         "f1_3d": f1_3d,
         "mean_iou_3d": mean_iou_3d,
-        "precision_2d_raw": p_2d_raw,
-        "recall_2d_raw": r_2d_raw,
-        "f1_2d_raw": f1_2d_raw,
-        "precision_2d_consensus": p_2d_cons,
-        "recall_2d_consensus": r_2d_cons,
-        "f1_2d_consensus": f1_2d_cons,
-        "num_clusters": len(clusters),
-        "num_noise_filtered": num_noise,
-        "clusters": clusters,
-        "accepted_indices": accepted_consensus_indices,
+        "precision_2d_raw": precomp.p_2d_raw,
+        "recall_2d_raw": precomp.r_2d_raw,
+        "f1_2d_raw": precomp.f1_2d_raw,
+        "precision_2d_consensus": precomp.p_2d_cons,
+        "recall_2d_consensus": precomp.r_2d_cons,
+        "f1_2d_consensus": precomp.f1_2d_cons,
+        "num_clusters": len(precomp.clusters),
+        "num_noise_filtered": precomp.num_noise,
+        "clusters": precomp.clusters,
+        "accepted_indices": precomp.accepted_consensus_indices,
         "cluster_is_tp": cluster_is_tp,
         "gt_matched_ids": matched_gt_obj_ids,
         "map_space_precision": precision_3d,
@@ -937,12 +1183,20 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
     if config.split_file is not None and config.split_file.is_file():
         try:
             split_dict = json.loads(config.split_file.read_text(encoding="utf-8"))
-            train_list = split_dict.get("train", [])
-            eval_list = split_dict.get("val", split_dict.get("test", []))
-            if train_list:
-                train_views = {Path(p).name for p in train_list}
-            if eval_list:
-                eval_views = {Path(p).name for p in eval_list}
+            all_stems = {d.view_name for d in candidate_dets} | set(gt_2d_by_view.keys())
+            train_stems = set(split_dict.get("train_images", split_dict.get("train", [])))
+            buffer_stems = set(split_dict.get("buffer_excluded_images", []))
+            val_list = split_dict.get(
+                "val_images",
+                split_dict.get("val", split_dict.get("test_images", split_dict.get("test", []))),
+            )
+            val_stems = set(val_list) if val_list else (set(all_stems) - train_stems) - buffer_stems
+            if train_stems:
+                train_views = {Path(p).name for p in train_stems} | {
+                    Path(p).stem for p in train_stems
+                }
+            if val_stems:
+                eval_views = {Path(p).name for p in val_stems} | {Path(p).stem for p in val_stems}
         except Exception as e:
             logger.warning("Failed to parse split file %s: %s", config.split_file, e)
 
@@ -950,9 +1204,28 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
     fit_gt_objects = gt_objects
     fit_gt_2d = gt_2d_by_view
     if train_views is not None:
-        fit_dets = [d for d in candidate_dets if d.view_name in train_views]
-        fit_gt_objects = [g for g in gt_objects if any(v in train_views for v in g.member_views)]
-        fit_gt_2d = {k: v for k, v in gt_2d_by_view.items() if k in train_views}
+        fit_dets = [
+            d
+            for d in candidate_dets
+            if d.view_name in train_views or Path(d.view_name).stem in train_views
+        ]
+        fit_gt_objects = [
+            g
+            for g in gt_objects
+            if any(v in train_views or Path(v).stem in train_views for v in g.member_views)
+        ]
+        fit_gt_2d = {
+            k: v
+            for k, v in gt_2d_by_view.items()
+            if k in train_views or Path(k).stem in train_views
+        }
+
+    # Precompute pairwise 2D IoUs for all candidate detections against ground truth
+    iou_cache, matches_gte_50 = _precompute_2d_ious(candidate_dets, gt_2d_by_view)
+    eval_cache: dict[str, Any] = {
+        "iou_2d": iou_cache,
+        "matches_gte_50": matches_gte_50,
+    }
 
     # 6. Grid definitions
     conf_steps = max(5, int(config.num_conf_steps))
@@ -995,6 +1268,7 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
                         eps=eps_val,
                         conf_thresh=conf_val,
                         iou_thresh=iou_val,
+                        cache=eval_cache,
                     )
                     grid_records.append(res)
                     score = float(res["f1_3d"])
@@ -1030,9 +1304,21 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
         # If eval split exists, evaluate the fitted hyperparameters on held-out split
         final_eval_record = best_record
         if eval_views is not None and train_views is not None:
-            eval_dets_subset = [d for d in candidate_dets if d.view_name in eval_views]
-            eval_gt_objs = [g for g in gt_objects if any(v in eval_views for v in g.member_views)]
-            eval_gt_2d_subset = {k: v for k, v in gt_2d_by_view.items() if k in eval_views}
+            eval_dets_subset = [
+                d
+                for d in candidate_dets
+                if d.view_name in eval_views or Path(d.view_name).stem in eval_views
+            ]
+            eval_gt_objs = [
+                g
+                for g in gt_objects
+                if any(v in eval_views or Path(v).stem in eval_views for v in g.member_views)
+            ]
+            eval_gt_2d_subset = {
+                k: v
+                for k, v in gt_2d_by_view.items()
+                if k in eval_views or Path(k).stem in eval_views
+            }
             final_eval_record = _evaluate_candidate_setting(
                 detections=eval_dets_subset,
                 gt_objects=eval_gt_objs,
@@ -1041,6 +1327,7 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
                 eps=opt_eps,
                 conf_thresh=opt_conf,
                 iou_thresh=opt_iou,
+                cache=eval_cache,
             )
 
         # Compute full F1-Confidence curve at (opt_eps, opt_iou)
@@ -1058,6 +1345,7 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
                 eps=opt_eps,
                 conf_thresh=float(c_val),
                 iou_thresh=opt_iou,
+                cache=eval_cache,
             )
             f1_3d_curve[c_idx] = float(c_res["f1_3d"])
             prec_3d_curve[c_idx] = float(c_res["precision_3d"])
@@ -1091,6 +1379,7 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
             eps=opt_eps,
             conf_thresh=opt_conf,
             iou_thresh=opt_iou,
+            cache=eval_cache,
         )
         gt_pts = (
             np.array([g.centroid_3d for g in gt_objects], dtype=np.float64)

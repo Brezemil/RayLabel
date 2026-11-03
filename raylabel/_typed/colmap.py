@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -202,11 +204,33 @@ def transform_reconstruction(
     return out_dir
 
 
+def find_colmap_binary() -> str:
+    """Find the COLMAP binary executable in PATH or conda/pixi environment."""
+    found = shutil.which("colmap")
+    if found:
+        return found
+    prefix = Path(sys.prefix)
+    candidates = [
+        prefix / "Library" / "bin" / "colmap.exe",
+        prefix / "Library" / "bin" / "colmap.bat",
+        prefix / "bin" / "colmap.exe",
+        prefix / "bin" / "colmap",
+    ]
+    for c in candidates:
+        if c.exists():
+            return str(c)
+    return "colmap"
+
+
 def run_colmap(args: Sequence[str], check: bool = True) -> subprocess.CompletedProcess[str]:
     """Invoke the COLMAP binary in the pixi environment."""
-    colmap_bin = shutil.which("colmap") or "colmap"
+    colmap_bin = find_colmap_binary()
     cmd = [colmap_bin, *args]
-    res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    env = os.environ.copy()
+    lib_bin = str(Path(sys.prefix) / "Library" / "bin")
+    if lib_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{lib_bin};{env.get('PATH', '')}"
+    res = subprocess.run(cmd, check=False, capture_output=True, text=True, env=env)
     if check and res.returncode != 0:
         raise subprocess.CalledProcessError(
             returncode=res.returncode,

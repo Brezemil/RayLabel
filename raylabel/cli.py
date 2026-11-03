@@ -337,6 +337,9 @@ def georef(
     console.print(f"[green]Successfully aligned {aligned_count} camera views to UTM.[/green]")
     console.print(f"  Aligned Model: [bold]{output_dir}[/bold]")
     console.print(f"  Georef JSON:   [bold]{out_json}[/bold]")
+    report_json = output_dir / "georef_report.json"
+    if report_json.exists():
+        console.print(f"  Georef Report: [bold]{report_json}[/bold]")
 
 
 @app.command("ortho")
@@ -1489,6 +1492,7 @@ def eval_3d_cmd(
         Path,
         typer.Option(
             "--images-dir",
+            "--images",
             "-i",
             help="Directory containing full-resolution raw UAV aerial survey images.",
         ),
@@ -1505,6 +1509,7 @@ def eval_3d_cmd(
         Path,
         typer.Option(
             "--colmap-dir",
+            "--sparse",
             "-c",
             help="Path to COLMAP sparse model directory.",
         ),
@@ -1513,6 +1518,7 @@ def eval_3d_cmd(
         Path | None,
         typer.Option(
             "--model",
+            "--checkpoint",
             help="Trained model.pt checkpoint for sliding-window confidence evaluation.",
         ),
     ] = None,
@@ -1520,6 +1526,7 @@ def eval_3d_cmd(
         Path | None,
         typer.Option(
             "--annotations-dir",
+            "--annotations",
             "-a",
             help="Directory for Labelme JSON sidecars (defaults to images_dir).",
         ),
@@ -1602,6 +1609,13 @@ def eval_3d_cmd(
         typer.Option(
             "--ortho",
             help="Optional orthophoto GeoTIFF backdrop for map-space prediction vs. GT overlays.",
+        ),
+    ] = None,
+    georef: Annotated[
+        Path | None,
+        typer.Option(
+            "--georef",
+            help="Optional georef.json metadata.",
         ),
     ] = None,
 ) -> None:
@@ -1711,6 +1725,7 @@ def export_map_cmd(
         Path,
         typer.Option(
             "--images-dir",
+            "--images",
             "-i",
             help="Directory containing full-resolution raw UAV aerial survey images.",
         ),
@@ -1727,6 +1742,7 @@ def export_map_cmd(
         Path,
         typer.Option(
             "--colmap-dir",
+            "--sparse",
             "-c",
             help="Path to COLMAP sparse model directory.",
         ),
@@ -1743,6 +1759,7 @@ def export_map_cmd(
         Path | None,
         typer.Option(
             "--model",
+            "--checkpoint",
             help="Trained model.pt checkpoint for sliding-window inference.",
         ),
     ] = None,
@@ -1758,6 +1775,7 @@ def export_map_cmd(
         Path | None,
         typer.Option(
             "--annotations-dir",
+            "--annotations",
             "-a",
             help="Directory for Ground Truth Labelme JSON sidecars (defaults to images_dir).",
         ),
@@ -1767,6 +1785,13 @@ def export_map_cmd(
         typer.Option(
             "--ortho",
             help="Optional orthophoto GeoTIFF backdrop.",
+        ),
+    ] = None,
+    georef: Annotated[
+        Path | None,
+        typer.Option(
+            "--georef",
+            help="Optional georef.json metadata.",
         ),
     ] = None,
     split_file: Annotated[
@@ -1801,6 +1826,7 @@ def export_map_cmd(
         float,
         typer.Option(
             "--confidence-threshold",
+            "--conf-thresh",
             help="Confidence threshold for candidate detections.",
         ),
     ] = 0.45,
@@ -1808,6 +1834,7 @@ def export_map_cmd(
         float,
         typer.Option(
             "--iou-threshold",
+            "--iou-thresh",
             help="IoU match threshold for map-space consensus vs Ground Truth.",
         ),
     ] = 0.25,

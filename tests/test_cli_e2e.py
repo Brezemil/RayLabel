@@ -1006,3 +1006,136 @@ def test_cli_spatial_split_and_eval_3d_workflow(tmp_path: Path) -> None:
     assert (map_pred_dir / "map_predictions_only.png").is_file()
     assert (map_pred_dir / "predictions_only.geojson").is_file()
     assert not (map_pred_dir / "map_predictions_vs_gt.png").exists()
+
+
+def test_cli_readme_quickguide_step0_to_step3(tmp_path: Path) -> None:
+    """Validate Step 0, Step 1, Step 2, and Step 3 of README Quick Guide."""
+    workspace = tmp_path / "odm_survey"
+
+    # Step 0: Download or generate ODM sample dataset
+    res0 = runner.invoke(
+        app,
+        [
+            "fetch-sample",
+            "--output-dir",
+            str(workspace),
+            "--mode",
+            "download",
+            "--max-images",
+            "8",
+            "--image-size",
+            "256",
+        ],
+    )
+    assert res0.exit_code == 0, res0.output
+    images_dir = workspace / "images"
+    mesh_path = workspace / "mesh.ply"
+    sparse_dir = workspace / "sparse" / "0"
+
+    assert images_dir.is_dir()
+    assert len(list(images_dir.glob("*.jpg"))) == 8
+    assert mesh_path.is_file()
+    assert sparse_dir.is_dir()
+
+    # Step 1: reconstruct, georef, ortho
+    res_recon = runner.invoke(
+        app,
+        [
+            "reconstruct",
+            "--images-dir",
+            str(images_dir),
+            "--workspace",
+            str(workspace),
+        ],
+    )
+    assert res_recon.exit_code == 0, res_recon.output
+    assert mesh_path.is_file()
+
+    sparse_utm = workspace / "sparse_utm"
+    res_georef = runner.invoke(
+        app,
+        [
+            "georef",
+            "--sparse-dir",
+            str(sparse_dir),
+            "--images-dir",
+            str(images_dir),
+            "--output-dir",
+            str(sparse_utm),
+        ],
+    )
+    assert res_georef.exit_code == 0, res_georef.output
+    assert sparse_utm.is_dir()
+    assert (sparse_utm / "georef_report.json").is_file()
+    assert (workspace / "georef_report.json").is_file()
+
+    ortho_path = workspace / "ortho.tif"
+    res_ortho = runner.invoke(
+        app,
+        [
+            "ortho",
+            "--workspace",
+            str(workspace),
+            "--output",
+            str(ortho_path),
+            "--resolution",
+            "0.25",
+        ],
+    )
+    assert res_ortho.exit_code == 0, res_ortho.output
+    assert ortho_path.is_file()
+    assert (workspace / "dsm.tif").is_file()
+
+    # Step 2: spatial-split
+    split_file = workspace / "spatial_split.json"
+    res_split = runner.invoke(
+        app,
+        [
+            "spatial-split",
+            "--images-dir",
+            str(images_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--ortho",
+            str(ortho_path),
+            "--output",
+            str(split_file),
+            "--buffer-m",
+            "2.0",
+        ],
+    )
+    assert res_split.exit_code == 0, res_split.output
+    assert split_file.is_file()
+    assert (workspace / "spatial_split_map.png").is_file()
+    assert (workspace / "spatial_split_qgis.geojson").is_file()
+
+    split_manifest = json.loads(split_file.read_text(encoding="utf-8"))
+    assert split_manifest["leaked_objects_count"] == 0
+    assert len(split_manifest["train_images"]) > 0
+
+    # Step 3: propagate --split-file ... --split train --task-type segmentation
+    res_prop = runner.invoke(
+        app,
+        [
+            "propagate",
+            "--images-dir",
+            str(images_dir),
+            "--mesh",
+            str(mesh_path),
+            "--colmap-dir",
+            str(sparse_dir),
+            "--ortho",
+            str(ortho_path),
+            "--split-file",
+            str(split_file),
+            "--split",
+            "train",
+            "--task-type",
+            "segmentation",
+        ],
+    )
+    assert res_prop.exit_code == 0, res_prop.output
+    assert "Propagated Shapes" in res_prop.output
+    assert "Source Polygons" in res_prop.output

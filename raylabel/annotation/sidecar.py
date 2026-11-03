@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -253,7 +254,11 @@ def write_sidecar(path: Path, sidecar: Sidecar) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(sidecar.to_json(), fh, indent=2, ensure_ascii=False)
-        Path(tmp).replace(path)
+        try:
+            Path(tmp).replace(path)
+        except OSError:
+            shutil.copyfile(tmp, path)
+            Path(tmp).unlink(missing_ok=True)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
