@@ -9,17 +9,21 @@ from typing import Any
 import numpy as np
 import pytest
 
+from raylabel._typed.labelme_gui import extract_polygon_shape
 from raylabel._typed.raster import write_image
 from raylabel.annotation.sidecar import (
     PolygonShape,
     Sidecar,
     bbox_to_ring_points,
+    discover_sidecar_paths,
     group_id_for_link,
     load_or_create_sidecar,
     load_sidecar,
     merge_propagated,
     new_link_id,
     points_equal,
+    resolve_sidecar_path,
+    resolve_view_key,
     ring_to_bbox_points,
     sidecar_path,
     write_sidecar,
@@ -580,3 +584,56 @@ def test_slice_dataset_bbox_mode(tmp_path: Path) -> None:
     assert len(anno["segmentation"][0]) == 8
     assert anno["bbox"] == [20.0, 20.0, 40.0, 40.0]
     assert anno["area"] == pytest.approx(1600.0)
+
+
+def test_sidecar_resolution_and_shape_extraction(tmp_path: Path) -> None:
+    """Test resolve_view_key, resolve_sidecar_path, discover_sidecar_paths, and extract_polygon_shape."""
+    # 1. resolve_view_key
+    views = {"drone_001.jpg": None, "drone_002.png": None}
+    assert resolve_view_key(views, tmp_path / "drone_001.json") == "drone_001.jpg"
+    assert resolve_view_key(views, tmp_path / "drone_002_s512_x0_y0.json") == "drone_002.png"
+    assert resolve_view_key(views, tmp_path / "unknown_frame.json") is None
+
+    # 2. resolve_sidecar_path
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    ann_dir = tmp_path / "annotations"
+    ann_dir.mkdir()
+    p_ann = resolve_sidecar_path("drone_001.jpg", images_dir=images_dir, annotations_dir=ann_dir)
+    assert p_ann == ann_dir / "drone_001.json"
+    p_img = resolve_sidecar_path("drone_001.jpg", images_dir=images_dir, annotations_dir=None)
+    assert p_img == images_dir / "drone_001.json"
+
+    # 3. discover_sidecar_paths
+    (images_dir / "frame_a.json").write_text("{}", encoding="utf-8")
+    (images_dir / "frame_b.json").write_text("{}", encoding="utf-8")
+    (images_dir / "coco.json").write_text("{}", encoding="utf-8")
+    (images_dir / "spatial_split.json").write_text("{}", encoding="utf-8")
+    discovered = discover_sidecar_paths(images_dir)
+    discovered_names = [p.name for p in discovered]
+    assert "frame_a.json" in discovered_names
+    assert "frame_b.json" in discovered_names
+    assert "coco.json" not in discovered_names
+    assert "spatial_split.json" not in discovered_names
+
+    # 4. extract_polygon_shape with rectangle
+    class MockRectangleCanvasShape:
+        def __init__(self) -> None:
+            self.label = "solar_panel"
+            self.shape_type = "rectangle"
+            self.points = [[10.0, 20.0], [50.0, 80.0]]
+            self.group_id = 42
+            self.description = "panel box"
+            self.flags = {"manual": True}
+            self.other_data = {"raylabel": {"link_id": "link_123", "source_image": "img_01.jpg"}}
+
+    shape = extract_polygon_shape(MockRectangleCanvasShape())
+    assert shape is not None
+    assert shape.shape_type == "rectangle"
+    assert shape.label == "solar_panel"
+    assert shape.group_id == 42
+    assert shape.link_id == "link_123"
+    assert shape.source_image == "img_01.jpg"
+    assert shape.points.shape == (2, 2)
+    assert shape.points[0, 0] == 10.0
+    assert shape.points[1, 1] == 80.0

@@ -667,3 +667,50 @@ def test_export_prediction_map_predictions_only(tmp_path: Path) -> None:
     fc = json.loads(summary.predictions_only_geojson.read_text(encoding="utf-8"))
     assert fc["type"] == "FeatureCollection"
     assert len(fc["features"]) >= 1
+
+
+def test_export_prediction_map_with_spatial_split_manifest(tmp_path: Path) -> None:
+    """Verify that export_prediction_map filters views using spatial_split.json keys."""
+    survey_dir = tmp_path / "survey"
+    survey_info = generate_synthetic_drone_dataset(
+        output_dir=survey_dir,
+        num_images=3,
+        image_size=128,
+    )
+    images_dir = survey_info["images"]
+    annotations_dir = survey_info["annotations"]
+    sparse_dir = survey_info["sparse"]
+    mesh_path = survey_info["mesh"]
+
+    all_imgs = sorted([p.name for p in images_dir.glob("*.jpg")])
+    assert len(all_imgs) >= 3
+
+    split_file = tmp_path / "spatial_split.json"
+    split_manifest = {
+        "train_images": [all_imgs[0], all_imgs[1]],
+        "val_images": [all_imgs[2]],
+        "test_images": [],
+    }
+    split_file.write_text(json.dumps(split_manifest), encoding="utf-8")
+
+    map_out = tmp_path / "map_split_out"
+    config = ExportMapConfig(
+        images_dir=images_dir,
+        mesh_path=mesh_path,
+        colmap_dir=sparse_dir,
+        annotations_dir=annotations_dir,
+        output_dir=map_out,
+        split_file=split_file,
+        split="train",
+        min_samples=1,
+        predictions_only=True,
+    )
+    summary = export_prediction_map(config)
+
+    assert isinstance(summary, ExportMapSummary)
+    assert summary.output_dir == map_out
+    assert summary.map_predictions_only_png.exists()
+    assert summary.predictions_only_geojson.exists()
+    fc = json.loads(summary.predictions_only_geojson.read_text(encoding="utf-8"))
+    assert fc["type"] == "FeatureCollection"
+    assert len(fc["features"]) >= 1
