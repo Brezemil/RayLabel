@@ -30,8 +30,9 @@ from raylabel.annotation.sidecar import (
     load_sidecar,
     merge_propagated,
     points_equal,
-    sidecar_path,
-    write_sidecar,
+    resolve_sidecar_path,
+    resolve_view_key,
+    sync_save_sidecar,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,20 +79,7 @@ class RayLabelMainWindow(LabelmeMainWindow):
         )
 
     def _resolve_view_name(self, image_path: Path) -> str | None:
-        views = self.engine.views
-        candidates = (
-            str(image_path),
-            image_path.name,
-            image_path.stem,
-        )
-        for cand in candidates:
-            if cand in views:
-                return cand
-        stem_lower = image_path.stem.lower()
-        for v_key in views:
-            if Path(v_key).stem.lower() == stem_lower:
-                return v_key
-        return None
+        return resolve_view_key(self.engine.views, image_path)
 
     def _on_shape_action(self) -> None:
         """Handle canvas shape creation or modification."""
@@ -137,7 +125,11 @@ class RayLabelMainWindow(LabelmeMainWindow):
                         continue
                 target_view = self.engine.views[target_name]
                 target_img_p = self.images_dir / target_name
-                target_sc_p = sidecar_path(target_img_p, annotations_dir=self.annotations_dir)
+                target_sc_p = resolve_sidecar_path(
+                    target_name,
+                    images_dir=self.images_dir,
+                    annotations_dir=self.annotations_dir,
+                )
                 target_sc = load_or_create_sidecar(
                     target_sc_p,
                     target_img_p,
@@ -146,10 +138,19 @@ class RayLabelMainWindow(LabelmeMainWindow):
                 )
                 assert poly.link_id is not None
                 merge_propagated(target_sc, poly.link_id, target_shapes)
-                write_sidecar(target_sc_p, target_sc)
+                sync_save_sidecar(
+                    target_sc,
+                    target_sc_p,
+                    images_dir=self.images_dir,
+                    annotations_dir=self.annotations_dir,
+                )
 
             # Persist updated link_id and group_id on source sidecar if on disk
-            source_sc_p = sidecar_path(active_path, annotations_dir=self.annotations_dir)
+            source_sc_p = resolve_sidecar_path(
+                active_path.name,
+                images_dir=self.images_dir,
+                annotations_dir=self.annotations_dir,
+            )
             if source_sc_p.exists():
                 try:
                     source_sc = load_sidecar(source_sc_p)
@@ -164,7 +165,12 @@ class RayLabelMainWindow(LabelmeMainWindow):
                             p.group_id = poly.group_id
                             updated = True
                     if updated:
-                        write_sidecar(source_sc_p, source_sc)
+                        sync_save_sidecar(
+                            source_sc,
+                            source_sc_p,
+                            images_dir=self.images_dir,
+                            annotations_dir=self.annotations_dir,
+                        )
                 except Exception:
                     logger.debug("Could not sync source sidecar %s", source_sc_p, exc_info=True)
 

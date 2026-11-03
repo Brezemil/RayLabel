@@ -233,7 +233,7 @@ def get_canvas_shapes(window: Any) -> list[Any]:
 def extract_polygon_shape(shape: Any) -> PolygonShape | None:
     """Convert an untyped Labelme Canvas Shape into a RayLabel PolygonShape."""
     shape_type = str(getattr(shape, "shape_type", "polygon") or "polygon")
-    if shape_type != "polygon":
+    if shape_type not in ("polygon", "rectangle"):
         return None
 
     pts_raw: Any = getattr(shape, "points", None)
@@ -251,7 +251,10 @@ def extract_polygon_shape(shape: Any) -> PolygonShape | None:
             except (IndexError, TypeError, ValueError):
                 continue
 
-    if len(pts_list) < 3:
+    if shape_type == "rectangle":
+        if len(pts_list) < 2:
+            return None
+    elif len(pts_list) < 3:
         return None
 
     pts = as_points2d(pts_list)
@@ -267,8 +270,9 @@ def extract_polygon_shape(shape: Any) -> PolygonShape | None:
     link_id = str(meta["link_id"]) if "link_id" in meta else None
     source_image = str(meta["source_image"]) if "source_image" in meta else None
 
-    from raylabel.annotation.sidecar import PolygonShape
+    from raylabel.annotation.sidecar import PolygonShape, ShapeType
 
+    st: ShapeType = "rectangle" if shape_type == "rectangle" else "polygon"
     return PolygonShape(
         label=label,
         points=pts,
@@ -277,6 +281,7 @@ def extract_polygon_shape(shape: Any) -> PolygonShape | None:
         flags=flags,
         link_id=link_id,
         source_image=source_image,
+        shape_type=st,
     )
 
 

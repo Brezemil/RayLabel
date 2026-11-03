@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 
 from raylabel._typed.masks import (
     extract_mask_polygons,
@@ -15,6 +16,7 @@ from raylabel._typed.masks import (
     rasterize_polygons,
 )
 from raylabel._typed.raster import write_image
+from raylabel._typed.ssl_backends import load_dinov3_backbone
 from raylabel.annotation.raycaster import RaycastingEngine
 from raylabel.annotation.sidecar import (
     PolygonShape,
@@ -28,8 +30,10 @@ from raylabel.training.active_learning import (
     AuditConfig,
     PrelabelConfig,
     SupervisedConfig,
+    SupervisedSegModel,
     audit_dataset_labels,
     is_raw_uav_path,
+    load_seg_model,
     prelabel_raw_images,
     train_supervised_model,
     validate_raw_uav_images,
@@ -174,6 +178,14 @@ def test_raw_uav_guards(tmp_path: Path) -> None:
     assert not is_raw_uav_path(dsm_p)
     assert is_raw_uav_path(raw_p)
 
+    # Derived raster variants must be rejected
+    assert not is_raw_uav_path(img_dir / "orthomosaic.tif")
+    assert not is_raw_uav_path(img_dir / "survey_dtm.tif")
+
+    # Perspective UAV images with substrings must be accepted
+    assert is_raw_uav_path(img_dir / "demonstration_01.jpg") is True
+    assert is_raw_uav_path(img_dir / "orthopedic_02.jpg") is True
+
     valid_imgs = validate_raw_uav_images(img_dir)
     assert len(valid_imgs) == 1
     assert valid_imgs[0].name == "DJI_0042.jpg"
@@ -187,6 +199,31 @@ def test_raw_uav_guards(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Orthophotos and DSMs are prohibited"):
         validate_raw_uav_slices(ortho_only_dir)
+
+
+def test_load_seg_model_dinov3_variant(tmp_path: Path) -> None:
+    """Verify load_seg_model works with DINOv3 variants like convnext-tiny."""
+    device = torch.device("cpu")
+    bundle = load_dinov3_backbone(size="convnext-tiny", frozen_blocks=12)
+    model = SupervisedSegModel(bundle.module, embed_dim=bundle.embed_dim, num_classes=2)
+    model_path = tmp_path / "model_convnext.pt"
+    torch.save(
+        {
+            "backbone_name": "convnext-tiny",
+            "embed_dim": bundle.embed_dim,
+            "classes": ["building"],
+            "image_size": 128,
+            "task_type": "segmentation",
+            "backbone_state": model.backbone.state_dict(),
+            "head_state": model.head.state_dict(),
+        },
+        model_path,
+    )
+    loaded_model, classes, img_sz = load_seg_model(model_path, device)
+    assert classes == ["building"]
+    assert img_sz == 128
+    assert loaded_model.embed_dim == 768
+    assert isinstance(loaded_model, SupervisedSegModel)
 
 
 # ---------------------------------------------------------------------------

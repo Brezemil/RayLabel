@@ -19,6 +19,7 @@ import os
 import shutil
 import tempfile
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -207,6 +208,10 @@ class Sidecar:
         return data
 
 
+LabelmeSidecar = Sidecar
+LabelmeShape = PolygonShape
+
+
 def sidecar_path(image_path: Path, annotations_dir: Path | None = None) -> Path:
     """``<annotations_dir or image dir>/<image stem>.json``."""
     folder = annotations_dir if annotations_dir is not None else image_path.parent
@@ -294,3 +299,256 @@ def merge_propagated(sidecar: Sidecar, link_id: str, shapes: list[PolygonShape])
 
 def points_equal(a: Points2D, b: Points2D, tol: float = 1e-6) -> bool:
     return a.shape == b.shape and bool(np.allclose(a, b, atol=tol))
+
+
+COMMON_IMAGE_EXTENSIONS: tuple[str, ...] = (
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".tif",
+    ".tiff",
+    ".JPG",
+    ".JPEG",
+    ".PNG",
+    ".TIF",
+    ".TIFF",
+)
+
+EXCLUDED_JSON_PREFIXES: tuple[str, ...] = (
+    "coco_",
+    "spatial_split",
+    "audit_",
+    "metrics",
+    "eval_",
+    "manifest",
+    "summary",
+)
+
+
+def resolve_view_key(
+    views: Mapping[str, Any],
+    json_path: Path,
+    sidecar: LabelmeSidecar | None = None,
+) -> str | None:
+    """Match a sidecar JSON file to a view key in ``views``.
+
+    Checks ``sidecar.image_path``, ``Path(sidecar.image_path).name``,
+    ``json_path.stem`` with common image extensions, case-insensitive stem match
+    against ``views`` keys, and normalized stem match (stripping ``_tile_`` or
+    ``_slice_`` or ``_s<size>_`` tokens).
+
+    Args:
+        views: Mapping of camera view names to View objects.
+        json_path: Path to the sidecar JSON file.
+        sidecar: Optional in-memory LabelmeSidecar object.
+
+    Returns:
+        Matched view key in ``views`` or ``None`` if not found.
+    """
+    if sidecar is not None and sidecar.image_path:
+        if sidecar.image_path in views:
+            return sidecar.image_path
+        name_only = Path(sidecar.image_path).name
+        if name_only in views:
+            return name_only
+
+    if json_path.stem in views:
+        return json_path.stem
+    if json_path.name in views:
+        return json_path.name
+
+    for ext in COMMON_IMAGE_EXTENSIONS:
+        cand = f"{json_path.stem}{ext}"
+        if cand in views:
+            return cand
+
+    stem_lower = json_path.stem.lower()
+    for v_key in views:
+        if Path(v_key).stem.lower() == stem_lower:
+            return v_key
+
+    # Check normalized stem (stripping tile/slice suffixes)
+    norm_stem = stem_lower
+    if "_tile_" in stem_lower:
+        norm_stem = stem_lower.split("_tile_")[0]
+    elif "_slice_" in stem_lower:
+        norm_stem = stem_lower.split("_slice_")[0]
+    elif "_s" in stem_lower and ("_x" in stem_lower or "_y" in stem_lower):
+        norm_stem = stem_lower.split("_s")[0]
+
+    if norm_stem != stem_lower:
+        if norm_stem in views:
+            return norm_stem
+        for v_key in views:
+            if Path(v_key).stem.lower() == norm_stem:
+                return v_key
+            for ext in COMMON_IMAGE_EXTENSIONS:
+                if f"{norm_stem}{ext}".lower() == v_key.lower():
+                    return v_key
+
+    return None
+
+
+def resolve_sidecar_path(
+    image_name: str,
+    images_dir: Path,
+    annotations_dir: Path | None = None,
+) -> Path:
+    """Find the sidecar path for ``image_name`` across ``annotations_dir`` and ``images_dir``.
+
+    Prefers the file with the newer ``st_mtime`` if both exist, or whichever exists,
+    defaulting to ``annotations_dir / f"{stem}.json"`` when ``annotations_dir`` is provided,
+    else ``images_dir / f"{stem}.json"``.
+
+    Args:
+        image_name: Image filename or relative path.
+        images_dir: Directory containing imagery.
+        annotations_dir: Optional separate annotations directory.
+
+    Returns:
+        Path to the resolved sidecar JSON file.
+    """
+    stem = Path(image_name).stem
+    json_filename = f"{stem}.json"
+
+    if annotations_dir is not None:
+        ann_path = annotations_dir / json_filename
+        img_path = images_dir / json_filename
+        ann_exists = ann_path.is_file()
+        img_exists = img_path.is_file()
+        if ann_exists and img_exists:
+            try:
+                if img_path.stat().st_mtime > ann_path.stat().st_mtime:
+                    return img_path
+                return ann_path
+            except OSError:
+                return ann_path
+        if ann_exists:
+            return ann_path
+        if img_exists:
+            return img_path
+        return ann_path
+
+    # annotations_dir is None
+    img_path = images_dir / json_filename
+    sibling_ann_dir = images_dir.parent / "annotations"
+    if sibling_ann_dir.is_dir():
+        sib_path = sibling_ann_dir / json_filename
+        sib_exists = sib_path.is_file()
+        img_exists = img_path.is_file()
+        if sib_exists and img_exists:
+            try:
+                if sib_path.stat().st_mtime >= img_path.stat().st_mtime:
+                    return sib_path
+                return img_path
+            except OSError:
+                return sib_path
+        if sib_exists:
+            return sib_path
+        if img_exists:
+            return img_path
+
+    return img_path
+
+
+def discover_sidecar_paths(
+    images_dir: Path,
+    annotations_dir: Path | None = None,
+) -> list[Path]:
+    """Discover all Labelme sidecar JSON files across images_dir and annotations_dir.
+
+    Excludes non-sidecar metadata JSONs (starting with coco_, spatial_split,
+    audit_, metrics, eval_, manifest, summary, or named coco.json), deduplicating
+    by filename stem and picking the file with newer modification time when present in both.
+
+    Args:
+        images_dir: Imagery folder path.
+        annotations_dir: Optional annotations folder path.
+
+    Returns:
+        Sorted list of resolved sidecar Paths.
+    """
+    search_dirs: list[Path] = []
+    primary = annotations_dir if annotations_dir is not None else images_dir
+    if primary.is_dir():
+        search_dirs.append(primary)
+
+    if annotations_dir is not None and images_dir.is_dir():
+        if images_dir.resolve() != annotations_dir.resolve():
+            search_dirs.append(images_dir)
+    elif annotations_dir is None:
+        sibling_ann = images_dir.parent / "annotations"
+        if sibling_ann.is_dir() and sibling_ann.resolve() != images_dir.resolve():
+            search_dirs.append(sibling_ann)
+
+    stem_map: dict[str, Path] = {}
+    for sdir in search_dirs:
+        for p in sorted(sdir.glob("*.json")):
+            if not p.is_file():
+                continue
+            if p.name == "coco.json":
+                continue
+            if any(p.name.startswith(pref) for pref in EXCLUDED_JSON_PREFIXES):
+                continue
+            stem = p.stem
+            if stem not in stem_map:
+                stem_map[stem] = p
+            else:
+                existing = stem_map[stem]
+                try:
+                    if p.stat().st_mtime > existing.stat().st_mtime:
+                        stem_map[stem] = p
+                except OSError:
+                    pass
+
+    return sorted(stem_map.values())
+
+
+def sync_save_sidecar(
+    sidecar: LabelmeSidecar,
+    primary_path: Path,
+    images_dir: Path | None = None,
+    annotations_dir: Path | None = None,
+) -> None:
+    """Save sidecar to primary_path and mirror to images_dir and annotations_dir if configured.
+
+    Args:
+        sidecar: Labelme sidecar document to write.
+        primary_path: Target primary destination file path.
+        images_dir: Optional image folder to mirror the sidecar to.
+        annotations_dir: Optional annotations folder to mirror the sidecar to.
+    """
+    write_sidecar(primary_path, sidecar)
+    try:
+        primary_parent = primary_path.parent.resolve()
+    except OSError:
+        primary_parent = primary_path.parent
+
+    mirror_dirs: list[Path] = []
+    if images_dir is not None and images_dir.is_dir():
+        mirror_dirs.append(images_dir)
+    if annotations_dir is not None and annotations_dir.is_dir():
+        mirror_dirs.append(annotations_dir)
+
+    # If neither directory was passed explicitly, check for sibling annotations/ or images/
+    if images_dir is None and annotations_dir is None:
+        if primary_parent.name == "images":
+            sib_ann = primary_parent.parent / "annotations"
+            if sib_ann.is_dir():
+                mirror_dirs.append(sib_ann)
+        elif primary_parent.name == "annotations":
+            sib_img = primary_parent.parent / "images"
+            if sib_img.is_dir():
+                mirror_dirs.append(sib_img)
+        elif (primary_parent.parent / "annotations").is_dir():
+            mirror_dirs.append(primary_parent.parent / "annotations")
+
+    seen: set[Path] = {primary_parent}
+    for mdir in mirror_dirs:
+        try:
+            resolved_mdir = mdir.resolve()
+        except OSError:
+            resolved_mdir = mdir
+        if resolved_mdir not in seen:
+            seen.add(resolved_mdir)
+            write_sidecar(mdir / primary_path.name, sidecar)

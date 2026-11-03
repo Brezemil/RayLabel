@@ -375,6 +375,16 @@ def test_cross_split_multi_view_leakage_exclusion(tmp_path: Path) -> None:
     if "drone_002.png" in excluded_views:
         assert 0 in manifest.excluded_shape_indices["drone_002.png"]
 
+    # Verify that propagate_dataset skips propagating shapes listed in excluded_shape_indices
+    engine.config.split_file = split_path
+    prop_summary = propagate_dataset(
+        engine=engine,
+        images_dir=raw_images_dir,
+        annotations_dir=annotations_dir,
+    )
+    # The shape with index in excluded_shape_indices was skipped from propagation sources
+    assert prop_summary["source_polygons"] <= 1
+
 
 def test_spatial_split_buffer_zone_exclusion(tmp_path: Path) -> None:
     """Test that a 3D object in train whose 3D centroid lies within buffer_m of a val

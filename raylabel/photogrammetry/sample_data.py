@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
-from fractions import Fraction
 from pathlib import Path
-from typing import Any
 
 import numpy as np
-from PIL import ExifTags, Image  # type: ignore[import-untyped]
 from pyproj import Transformer
 
 from raylabel._typed.colmap import save_synthetic_reconstruction
+from raylabel._typed.exif import save_jpeg_with_gps
 from raylabel._typed.o3d import MeshScene, save_mesh
 from raylabel.annotation.sidecar import (
     PolygonShape,
@@ -22,41 +20,6 @@ from raylabel.annotation.sidecar import (
 )
 from raylabel.camera import PinholeIntrinsics, View, look_at
 from raylabel.types import BoolMask, Float64Array, Int64Array, Points3D, UInt8Image
-
-
-def save_jpeg_with_gps(
-    image_arr: UInt8Image,
-    out_path: Path,
-    lat: float,
-    lon: float,
-    alt: float,
-) -> None:
-    """Save an RGB image as JPEG with standard EXIF GPS tags."""
-    im = Image.fromarray(image_arr)
-    exif = im.getexif()
-    gps_ifd: Any = exif.get_ifd(ExifTags.IFD.GPSInfo)
-
-    lat_ref = "N" if lat >= 0 else "S"
-    lat_abs = abs(lat)
-    lat_deg = int(lat_abs)
-    lat_min = int((lat_abs - lat_deg) * 60)
-    lat_sec = float((lat_abs - lat_deg - lat_min / 60) * 3600)
-
-    lon_ref = "E" if lon >= 0 else "W"
-    lon_abs = abs(lon)
-    lon_deg = int(lon_abs)
-    lon_min = int((lon_abs - lon_deg) * 60)
-    lon_sec = float((lon_abs - lon_deg - lon_min / 60) * 3600)
-
-    gps_ifd[1] = lat_ref
-    gps_ifd[2] = (lat_deg, lat_min, Fraction(round(lat_sec * 1000), 1000))
-    gps_ifd[3] = lon_ref
-    gps_ifd[4] = (lon_deg, lon_min, Fraction(round(lon_sec * 1000), 1000))
-    gps_ifd[6] = Fraction(round(alt * 100), 100)
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    im.save(out_path, format="JPEG", quality=92, exif=exif)
-
 
 logger = logging.getLogger(__name__)
 

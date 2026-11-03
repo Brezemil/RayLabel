@@ -37,8 +37,10 @@ from raylabel._typed.sahi_grid import slice_grid
 from raylabel._typed.shapes import simplify_ring
 from raylabel._typed.ssl_backends import (
     forward_distill_student,
+    is_dinov3_variant,
     load_dinov3_backbone,
     load_student_backbone,
+    resolve_dinov3_variant,
 )
 from raylabel.annotation.raycaster import (
     RaycastingEngine,
@@ -53,12 +55,13 @@ from raylabel.annotation.sidecar import (
     sidecar_path,
     write_sidecar,
 )
-from raylabel.tiers import GpuTier, resolve_profile
+from raylabel.slicing.slicer import DERIVED_RASTER_STEMS, is_derived_geo_raster
+from raylabel.tiers import DinoSize, GpuTier, resolve_profile
 from raylabel.types import Float32Array, Points2D
 
 logger = logging.getLogger(__name__)
 
-PROHIBITED_ORTHO_TERMS: tuple[str, ...] = ("ortho", "orthophoto", "dsm", "dem")
+PROHIBITED_ORTHO_TERMS: tuple[str, ...] = DERIVED_RASTER_STEMS
 IMAGE_EXTENSIONS: tuple[str, ...] = (".jpg", ".jpeg", ".png", ".tif", ".tiff")
 
 
@@ -68,11 +71,19 @@ IMAGE_EXTENSIONS: tuple[str, ...] = (".jpg", ".jpeg", ".png", ".tif", ".tiff")
 
 
 def is_raw_uav_path(path: Path) -> bool:
-    """Return True if path represents a raw UAV image and not an orthophoto or DSM."""
-    stem = path.stem.lower()
-    for term in PROHIBITED_ORTHO_TERMS:
-        if term in stem:
-            return False
+    """Return True if path represents a raw UAV image and not an orthophoto or DSM.
+
+    Validates that the file has a supported image extension and does not match
+    derived geospatial raster stems (such as orthophoto, orthomosaic, DSM, DEM, DTM).
+
+    Args:
+        path: Path to the image file candidate.
+
+    Returns:
+        True if the path corresponds to a raw UAV perspective frame, False otherwise.
+    """
+    if is_derived_geo_raster(path):
+        return False
     return path.suffix.lower() in IMAGE_EXTENSIONS
 
 
@@ -210,9 +221,13 @@ def load_seg_model(
     embed_dim = int(ckpt["embed_dim"])
     backbone_name = str(ckpt.get("backbone_name", "resnet18"))
 
-    if "dino" in backbone_name or "vit" in backbone_name:
-        size: Literal["vits16", "vitb16"] = "vitb16" if "vitb" in backbone_name else "vits16"
-        bundle = load_dinov3_backbone(size=size, frozen_blocks=12)
+    if is_dinov3_variant(backbone_name):
+        canonical = resolve_dinov3_variant(backbone_name)
+        bundle = load_dinov3_backbone(size=cast(DinoSize, canonical), frozen_blocks=12)
+    elif "dino" in backbone_name.lower() or "vit" in backbone_name.lower():
+        fallback_var = "vitb16" if "vitb" in backbone_name.lower() else "vits16"
+        canonical = resolve_dinov3_variant(fallback_var)
+        bundle = load_dinov3_backbone(size=cast(DinoSize, canonical), frozen_blocks=12)
     else:
         bundle = load_student_backbone(backbone_name)
 
@@ -283,7 +298,35 @@ def compute_seg_loss(
     targets: torch.Tensor,
     num_classes: int,
 ) -> torch.Tensor:
-    """Compute balanced focal cross-entropy + soft Dice loss with foreground weighting."""
+    r"""Compute balanced focal cross-entropy and soft Dice loss with foreground weighting.
+
+    The total segmentation loss combines a class-weighted focal cross-entropy loss
+    and a multi-class soft Dice loss:
+
+    $$
+    \mathcal{L}_{\text{total}} = \mathcal{L}_{\text{focal}} + 2.0 \cdot \mathcal{L}_{\text{dice}}
+    $$
+
+    where the focal cross-entropy component is computed as:
+
+    $$
+    \mathcal{L}_{\text{focal}} = \frac{1}{HW} \sum_{i,j} (1 - p_t(i, j))^2 \cdot \text{CE}(y(i, j), \hat{y}(i, j))
+    $$
+
+    and the soft Dice loss across foreground classes $c \in \{1, \dots, C-1\}$ is:
+
+    $$
+    \mathcal{L}_{\text{dice}} = \frac{1}{C - 1} \sum_{c=1}^{C-1} \left( 1 - \frac{2 \sum p_c t_c + \varepsilon}{\sum p_c + \sum t_c + \varepsilon} \right)
+    $$
+
+    Args:
+        logits: Unnormalized class logits of shape `(B, C, H, W)`.
+        targets: Ground truth class index mask of shape `(B, H, W)`.
+        num_classes: Total number of classes (including background at index 0).
+
+    Returns:
+        Scalar PyTorch loss tensor.
+    """
     device = logits.device
     weights = torch.ones(num_classes, device=device, dtype=torch.float32)
     if num_classes > 1:
@@ -329,6 +372,11 @@ class SupervisedConfig:
     split_file: Path | None = None
     split: Literal["train", "val", "test"] | None = None
     split_name: Literal["train", "val", "test"] | None = None
+
+    def __post_init__(self) -> None:
+        normalized = self.split or self.split_name
+        self.split = normalized
+        self.split_name = normalized
 
 
 @dataclass(slots=True)
@@ -391,9 +439,13 @@ def train_supervised_model(config: SupervisedConfig) -> SupervisedSummary:
             config.ssl_checkpoint, map_location="cpu", weights_only=False
         )
         backbone_name = str(ckpt.get("name", "resnet18"))
-        if backbone_name.startswith("dino") or "vit" in backbone_name:
-            size: Literal["vits16", "vitb16"] = "vitb16" if "vitb" in backbone_name else "vits16"
-            bundle = load_dinov3_backbone(size=size, frozen_blocks=12)
+        if is_dinov3_variant(backbone_name):
+            canonical = resolve_dinov3_variant(backbone_name)
+            bundle = load_dinov3_backbone(size=cast(DinoSize, canonical), frozen_blocks=12)
+        elif "dino" in backbone_name.lower() or "vit" in backbone_name.lower():
+            fallback_var = "vitb16" if "vitb" in backbone_name.lower() else "vits16"
+            canonical = resolve_dinov3_variant(fallback_var)
+            bundle = load_dinov3_backbone(size=cast(DinoSize, canonical), frozen_blocks=12)
         else:
             bundle = load_student_backbone(backbone_name)
         bundle.module.load_state_dict(ckpt["state_dict"])
@@ -469,7 +521,21 @@ def predict_raw_image(
     min_area_px: float = 25.0,
     task_type: TaskType = "segmentation",
 ) -> tuple[list[PolygonShape], Float32Array]:
-    """Run seamless sliding-window inference across a full-resolution raw UAV image.
+    r"""Run seamless sliding-window inference across a full-resolution raw UAV image.
+
+    Tiles the raw UAV frame into overlapping tiles, evaluates the segmentation
+    network, and applies Hann / sinusoidal 2D weighting to blend predictions across
+    tile boundaries without seam artifacts:
+
+    $$
+    w(y, x) = \sin\left(\frac{(2x + 1)\pi}{2W_{\text{tile}}}\right) \cdot \sin\left(\frac{(2y + 1)\pi}{2H_{\text{tile}}}\right)
+    $$
+
+    Accumulated probabilities are normalized across tile overlaps:
+
+    $$
+    P(c, y, x) = \frac{\sum_k P_k(c, y, x) \cdot w_k(y, x)}{\sum_k w_k(y, x) + \varepsilon}
+    $$
 
     Args:
         model: Trained segmentation model in eval mode.
@@ -480,9 +546,11 @@ def predict_raw_image(
         overlap: Overlap fraction between tiles.
         confidence_threshold: Minimum contour probability to extract.
         min_area_px: Minimum polygon area in pixels.
+        task_type: Target annotation format ("segmentation" or "bbox").
 
     Returns:
-        ``(shapes, prob_map)`` where prob_map is ``(num_classes, H, W)`` float32 array.
+        A tuple of `(shapes, prob_map)` where `shapes` are extracted polygon or
+        bounding-box annotations and `prob_map` is a `(C, H, W)` probability array.
     """
     if not is_raw_uav_path(image_path):
         raise ValueError(
@@ -579,6 +647,11 @@ class PrelabelConfig:
     split: Literal["train", "val", "test"] | None = None
     split_name: Literal["train", "val", "test"] | None = None
 
+    def __post_init__(self) -> None:
+        normalized = self.split or self.split_name
+        self.split = normalized
+        self.split_name = normalized
+
 
 @dataclass(slots=True)
 class PrelabelSummary:
@@ -591,7 +664,21 @@ class PrelabelSummary:
 
 
 def prelabel_raw_images(config: PrelabelConfig) -> PrelabelSummary:
-    """Pre-label unlabeled raw UAV images using model inference and multi-view raycast consensus."""
+    r"""Pre-label unlabeled raw UAV images using model inference and multi-view raycast consensus.
+
+    Executes sliding-window inference across each raw UAV perspective frame,
+    optionally projects predictions across 3D terrain relief via the surface mesh,
+    and writes out sidecar annotations tagged with `flags.prelabeled = True`.
+
+    Args:
+        config: Prelabeling configuration specifying images, model, thresholds, and geometry engine.
+
+    Returns:
+        PrelabelSummary containing counts of processed images, prelabeled images, and emitted shapes.
+
+    Raises:
+        ValueError: If no valid raw UAV images are found or match the split filter.
+    """
     raw_images = validate_raw_uav_images(config.images_dir)
     target_split = config.split if config.split is not None else config.split_name
     if config.split_file is not None and target_split is not None:
@@ -766,6 +853,11 @@ class AuditConfig:
     split: Literal["train", "val", "test"] | None = None
     split_name: Literal["train", "val", "test"] | None = None
 
+    def __post_init__(self) -> None:
+        normalized = self.split or self.split_name
+        self.split = normalized
+        self.split_name = normalized
+
 
 @dataclass(slots=True)
 class AuditSummary:
@@ -779,7 +871,30 @@ class AuditSummary:
 
 
 def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
-    """Audit all raw UAV images in the dataset for False Positive and False Negative labels."""
+    r"""Audit all raw UAV images in the dataset for False Positive and False Negative labels.
+
+    Evaluates model probabilities on annotated polygons to flag false positives:
+
+    $$
+    P(\text{label}) < \tau_{\text{FP}}
+    $$
+
+    and detects false negatives where high-confidence model predictions have low
+    intersection-over-union with existing manual annotations:
+
+    $$
+    P(\text{pred}) \ge \tau_{\text{FN}} \quad \text{and} \quad \text{IoU}(\text{pred}, \text{manual}) < \tau_{\text{IoU}}
+    $$
+
+    Args:
+        config: Audit configuration specifying thresholds, model checkpoint, and dataset directories.
+
+    Returns:
+        AuditSummary with candidate counts and the output path of the JSON audit report.
+
+    Raises:
+        ValueError: If no valid raw UAV images are found or match the split filter.
+    """
     raw_images = validate_raw_uav_images(config.images_dir)
     target_split = config.split if config.split is not None else config.split_name
     if config.split_file is not None and target_split is not None:

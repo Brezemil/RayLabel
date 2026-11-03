@@ -53,6 +53,8 @@ def resolve_dinov3_variant(name: str) -> str:
         "small": "vits16",
         "dinov3-small": "vits16",
         "dinov3": "vits16",
+        "dino": "vits16",
+        "vit": "vits16",
         "dinov3-vits16-pretrain-lvd1689m": "vits16",
         # convnext-tiny
         "convnext-tiny": "convnext-tiny",

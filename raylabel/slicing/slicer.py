@@ -25,8 +25,8 @@ from raylabel.annotation.sidecar import (
     Sidecar,
     TaskType,
     load_sidecar,
+    resolve_sidecar_path,
     ring_to_bbox_points,
-    sidecar_path,
     write_sidecar,
 )
 
@@ -72,6 +72,11 @@ class SliceConfig:
     split_name: Literal["train", "val", "test"] | None = None
     split: Literal["train", "val", "test"] | None = None
 
+    def __post_init__(self) -> None:
+        effective = self.split if self.split is not None else self.split_name
+        object.__setattr__(self, "split", effective)
+        object.__setattr__(self, "split_name", effective)
+
 
 @dataclass(slots=True)
 class SliceStats:
@@ -110,14 +115,27 @@ def clip_polygons_to_tile(
     min_area_px: float,
     task_type: TaskType = "segmentation",
 ) -> tuple[list[PolygonShape], int]:
-    """Clip full-frame polygons to ``tile`` and translate them to tile-local coordinates.
+    r"""Clip full-frame polygons to tile bounds and translate to tile coordinates.
 
-    A clipped part survives if its area is at least
-    ``max(min_area_fraction * original_area, min_area_px)``. MultiPolygon results are split
-    into separate shapes that keep the label, group id and link metadata.
+    A clipped component survives if its area satisfies:
+
+    $$
+    A_{\\text{part}} \\ge \\max(\\alpha \\cdot A_{\\text{orig}}, A_{\\min})
+    $$
+
+    where $\\alpha$ is ``min_area_fraction`` and $A_{\\min}$ is ``min_area_px``.
+    MultiPolygon results are decomposed into separate valid shapes preserving label,
+    link id, group id, and source image attribution.
+
+    Args:
+        polygons: Iterable of PolygonShape annotations on the source image.
+        tile: (xmin, ymin, xmax, ymax) tile boundary box in image pixel coordinates.
+        min_area_fraction: Relative threshold fraction of original shape area.
+        min_area_px: Absolute threshold in squared pixels.
+        task_type: Task annotation mode ('segmentation' or 'bbox').
 
     Returns:
-        ``(tile_shapes, dropped_part_count)``
+        Tuple of (tile_shapes, dropped_part_count).
     """
     x0, y0, x1, y1 = tile
     offset = np.array([x0, y0], dtype=np.float64)
@@ -180,7 +198,20 @@ def slice_image(
     stats: SliceStats,
     allow_orthophoto: bool = False,
 ) -> None:
-    """Slice one image into all configured sizes, writing tiles, sidecars and COCO entries."""
+    """Slice one image into all configured tile dimensions, writing sidecars and COCO entries.
+
+    Args:
+        image_path: Path to the raw UAV frame.
+        annotations: Optional full-frame Labelme sidecar annotations.
+        output_dir: Root directory for sliced multi-scale output tiles.
+        config: Multi-scale slicing configuration.
+        cocos: Accumulator dictionary mapping slice sizes to COCO dataset builders.
+        stats: Accumulator for tiling and clipping statistics.
+        allow_orthophoto: Whether to permit slicing derived rasters (prohibited for training).
+
+    Raises:
+        ValueError: If image_path is a derived raster and allow_orthophoto is False.
+    """
     if not allow_orthophoto and is_derived_geo_raster(image_path):
         raise ValueError(
             f"Model training and slicing must use raw UAV input imagery, not orthophoto/DSM rasters: {image_path}"
@@ -254,20 +285,36 @@ def slice_dataset(
     config: SliceConfig,
     allow_orthophoto: bool = False,
 ) -> SliceStats:
-    """Slice every image (and its Labelme sidecar, if present) into overlapping tiles.
+    """Slice every image and its sidecar into multi-scale tiles with polygon clipping.
+
+    Respects spatial split manifests when configured, discarding buffer-zone views
+    and filtering out excluded shape indices to prevent cross-split data leakage.
 
     Output layout::
 
         output_dir/<size>/images/<stem>_s<size>_x<x0>_y<y0>.png
         output_dir/<size>/images/<stem>_s<size>_x<x0>_y<y0>.json   (Labelme, tile-local)
         output_dir/<size>/coco.json
+
+    Args:
+        images: Sequence of input image file paths.
+        annotations_dir: Optional separate annotations directory.
+        output_dir: Root directory for sliced multi-scale output tiles.
+        config: Slicing configuration including tile sizes, overlap, and spatial splits.
+        allow_orthophoto: Whether to permit slicing derived rasters.
+
+    Returns:
+        Aggregated SliceStats summarizing generated tiles, annotations, and dropped fragments.
+
+    Raises:
+        ValueError: If any input image is a derived raster and allow_orthophoto is False.
     """
     manifest = None
     if config.split_file is not None:
         from raylabel.training.spatial_split import load_spatial_split
 
         manifest = load_spatial_split(config.split_file)
-        target_split = config.split_name if config.split_name is not None else config.split
+        target_split = config.split
         if target_split is not None:
             allowed = manifest.images_for_split(target_split)
             images = [p for p in images if p.name in allowed]
@@ -279,28 +326,12 @@ def slice_dataset(
             raise ValueError(
                 f"Model training and slicing must use raw UAV input imagery, not orthophoto/DSM rasters: {image_path}"
             )
-        sc_path = sidecar_path(image_path, annotations_dir)
-        img_sc_path = image_path.with_suffix(".json")
-        effective_path: Path | None = None
-        if sc_path.exists():
-            effective_path = sc_path
-            if (
-                img_sc_path.exists()
-                and img_sc_path.resolve() != sc_path.resolve()
-                and img_sc_path.stat().st_mtime > sc_path.stat().st_mtime
-            ):
-                effective_path = img_sc_path
-        elif img_sc_path.exists():
-            effective_path = img_sc_path
-        elif annotations_dir is None and (image_path.parent.parent / "annotations").is_dir():
-            alt = image_path.parent.parent / "annotations" / f"{image_path.stem}.json"
-            if alt.exists():
-                effective_path = alt
-        sc = (
-            load_sidecar(effective_path)
-            if effective_path is not None and effective_path.exists()
-            else None
+        effective_path = resolve_sidecar_path(
+            image_path.name,
+            images_dir=image_path.parent,
+            annotations_dir=annotations_dir,
         )
+        sc = load_sidecar(effective_path) if effective_path.is_file() else None
         if (
             sc is not None
             and manifest is not None

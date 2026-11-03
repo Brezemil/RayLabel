@@ -1,4 +1,58 @@
-"""Georeferencing: EXIF GPS extraction, UTM projection, and reconstruction alignment."""
+r"""Georeferencing: EXIF GPS extraction, UTM projection, and reconstruction alignment.
+
+This module extracts GPS positioning data from drone imagery EXIF metadata,
+projects coordinates into standard WGS 84 Universal Transverse Mercator (UTM) zones,
+and aligns unscaled COLMAP photogrammetric sparse reconstructions into metric
+spatial reference systems using the Umeyama 7-DoF similarity transformation.
+
+Mathematical Formulation:
+
+UTM Zone Calculation:
+For longitude $\\lambda \\in [-180^{\circ}, 180^{\circ}]$ and latitude $\\phi$:
+
+$$
+\\text{Zone} = \\left\\lfloor \\frac{\\lambda + 180^{\circ}}{6^{\circ}} \\right\\rfloor + 1
+$$
+
+$$
+\\text{EPSG} = \\begin{cases} 32600 + \\text{Zone}, & \\phi \\ge 0 \\\\ 32700 + \\text{Zone}, & \\phi < 0 \\end{cases}
+$$
+
+Umeyama 7-DoF Similarity Transform:
+Given $N \\ge 3$ point pairs $(\\mathbf{x}_i, \\mathbf{y}_i)$ representing reconstruction camera
+centers and projected UTM GPS coordinates, the optimal scale $s$, 3D rotation $\\mathbf{R}$,
+and 3D translation $\\mathbf{t}$ minimizing least-squares error:
+
+$$
+\\min_{s, \\mathbf{R}, \\mathbf{t}} \\frac{1}{N} \\sum_{i=1}^N \\| \\mathbf{y}_i - (s \\mathbf{R} \\mathbf{x}_i + \\mathbf{t}) \\|_2^2
+$$
+
+are solved via Singular Value Decomposition (SVD):
+
+$$
+\\mathbf{\\mu}_x = \\frac{1}{N} \\sum_{i=1}^N \\mathbf{x}_i, \\quad \\mathbf{\\mu}_y = \\frac{1}{N} \\sum_{i=1}^N \\mathbf{y}_i
+$$
+
+$$
+\\mathbf{\\Sigma}_{yx} = \\frac{1}{N} \\sum_{i=1}^N (\\mathbf{y}_i - \\mathbf{\\mu}_y) (\\mathbf{x}_i - \\mathbf{\\mu}_x)^T = \\mathbf{U} \\mathbf{D} \\mathbf{V}^T
+$$
+
+$$
+\\mathbf{S} = \\operatorname{diag}(1, 1, \\det(\\mathbf{U}) \\det(\\mathbf{V}))
+$$
+
+$$
+\\mathbf{R} = \\mathbf{U} \\mathbf{S} \\mathbf{V}^T
+$$
+
+$$
+s = \\frac{\\operatorname{tr}(\\mathbf{D} \\mathbf{S})}{\\sigma_x^2}
+$$
+
+$$
+\\mathbf{t} = \\mathbf{\\mu}_y - s \\mathbf{R} \\mathbf{\\mu}_x
+$$
+"""
 
 from __future__ import annotations
 
@@ -19,6 +73,16 @@ def utm_epsg_from_latlon(lat: float, lon: float) -> int:
     Standard UTM zones are 6 degrees wide, numbered 1 to 60.
     Northern hemisphere: EPSG 32601-32660.
     Southern hemisphere: EPSG 32701-32760.
+
+    Args:
+        lat: Latitude in decimal degrees [-80.0, 84.0].
+        lon: Longitude in decimal degrees [-180.0, 180.0].
+
+    Returns:
+        EPSG integer code for the corresponding UTM zone.
+
+    Raises:
+        ValueError: If latitude falls outside standard UTM coverage bounds.
     """
     if not -80.0 <= lat <= 84.0:
         raise ValueError(f"Latitude {lat} is outside standard UTM bounds (-80 to 84)")
@@ -33,8 +97,15 @@ wgs84_to_utm_epsg = utm_epsg_from_latlon
 def extract_image_gps_utm(images_dir: Path) -> tuple[dict[str, Vec3], int]:
     """Read EXIF GPS tags from all images in images_dir and project to UTM.
 
+    Args:
+        images_dir: Path to directory containing drone images.
+
     Returns:
-        (coords_dict, epsg) where coords_dict maps image filename to UTM (X, Y, Z).
+        Tuple of (coords_dict, epsg) where coords_dict maps image filename
+        to projected UTM coordinates [Easting, Northing, Altitude].
+
+    Raises:
+        ValueError: If no valid EXIF GPS coordinates are found across the images.
     """
     valid_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
     candidates = sorted([p for p in images_dir.iterdir() if p.suffix.lower() in valid_exts])
@@ -68,7 +139,21 @@ def umeyama_similarity_transform(
     source: Points3D,
     target: Points3D,
 ) -> tuple[float, Mat3, Vec3]:
-    """Compute scale, rotation, translation aligning source to target: target ~ s * R @ source + t."""
+    r"""Compute optimal 7-DoF similarity transform aligning source to target.
+
+    Solves for scale $s$, rotation $\\mathbf{R}$, and translation $\\mathbf{t}$
+    such that $\\mathbf{y}_i \\approx s \\mathbf{R} \\mathbf{x}_i + \\mathbf{t}$.
+
+    Args:
+        source: (N, 3) source 3D points.
+        target: (N, 3) destination 3D points.
+
+    Returns:
+        Tuple of (scale, rotation_matrix, translation_vector).
+
+    Raises:
+        ValueError: If fewer than 3 correspondences are provided or points are degenerate.
+    """
     X = as_points3d(source)
     Y = as_points3d(target)
     n = len(X)
@@ -106,10 +191,19 @@ def align_reconstruction_to_utm(
 ) -> int:
     """Align a COLMAP sparse reconstruction to UTM coordinates using camera centers and GPS fixes.
 
-    Writes the aligned model to out_sparse_dir and summary to georef_json.
+    Writes the aligned model to out_sparse_dir and georeferencing summary to georef_json.
+
+    Args:
+        sparse_dir: Directory containing input unaligned COLMAP reconstruction.
+        images_dir: Directory containing input imagery with EXIF GPS metadata.
+        out_sparse_dir: Destination directory for the aligned COLMAP model.
+        georef_json: Destination path for georeferencing metadata JSON.
 
     Returns:
-        The number of aligned images.
+        Number of images successfully aligned to UTM GPS coordinates.
+
+    Raises:
+        ValueError: If fewer than 3 images have matching GPS fixes and reconstruction views.
     """
     gps_utm, epsg = extract_image_gps_utm(images_dir)
     rec = load_reconstruction(sparse_dir)
