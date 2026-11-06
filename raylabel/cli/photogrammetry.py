@@ -3,9 +3,6 @@
 Provides commands for:
 * Hardware inspection and GPU tier profiles (`gpu-info`)
 * Sample dataset fetching / synthetic survey generation (`fetch-sample`)
-* Incremental COLMAP SfM and Open3D Poisson meshing (`reconstruct`)
-* GPS EXIF extraction and UTM similarity alignment (`georef`)
-* True orthophoto and DSM generation (`ortho`)
 """
 
 from __future__ import annotations
@@ -16,15 +13,12 @@ from typing import Annotated
 import typer
 from rich.table import Table
 
+from raylabel._typed.odm import resolve_odm_paths
 from raylabel.cli._common import app, console
-from raylabel.photogrammetry.georef import align_reconstruction_to_utm
-from raylabel.photogrammetry.ortho import generate_orthomosaic
-from raylabel.photogrammetry.pipeline import reconstruct_pipeline
 from raylabel.photogrammetry.sample_data import (
     fetch_odm_sample,
     generate_synthetic_drone_dataset,
 )
-from raylabel.slicing.slicer import list_images
 from raylabel.tiers import PROFILES, GpuTier, resolve_profile
 
 
@@ -147,208 +141,17 @@ def fetch_sample(
             max_dim=image_size,
             fallback_synthetic=True,
         )
+        odm_paths = resolve_odm_paths(out)
         console.print(f"[green]Successfully fetched ODM sample into[/green] {out}")
-
-
-@app.command("reconstruct")
-def reconstruct(
-    images_dir: Annotated[
-        Path,
-        typer.Option(
-            "--images-dir",
-            "-i",
-            help="Directory of aerial survey images.",
-        ),
-    ],
-    workspace: Annotated[
-        Path,
-        typer.Option(
-            "--workspace",
-            "-w",
-            help="Photogrammetry workspace directory.",
-        ),
-    ],
-    matcher: Annotated[
-        str,
-        typer.Option(
-            "--matcher",
-            "-m",
-            help="COLMAP feature matcher ('exhaustive' or 'sequential').",
-        ),
-    ] = "exhaustive",
-    gpu_tier: Annotated[
-        GpuTier | None,
-        typer.Option(
-            "--gpu-tier",
-            help="Override GPU tier for max image size resolution.",
-        ),
-    ] = None,
-    allow_sparse_mesh: Annotated[
-        bool,
-        typer.Option(
-            "--allow-sparse-mesh/--no-allow-sparse-mesh",
-            help="Fallback to Open3D Poisson meshing on sparse SfM points if dense stereo fails.",
-        ),
-    ] = True,
-    synthetic_if_empty: Annotated[
-        bool,
-        typer.Option(
-            "--synthetic-if-empty/--no-synthetic-if-empty",
-            help="Generate synthetic dataset if images directory is empty or missing.",
-        ),
-    ] = False,
-    dense: Annotated[
-        bool,
-        typer.Option(
-            "--dense/--no-dense",
-            help="Run COLMAP dense stereo matching and fusion before meshing.",
-        ),
-    ] = False,
-) -> None:
-    """Execute COLMAP SfM and Open3D Poisson meshing pipeline."""
-    images_list = list_images(images_dir) if images_dir.exists() else []
-    target_images_dir = images_dir
-    if not images_list:
-        if synthetic_if_empty:
+        console.print(f"  [bold]odm_dir:[/bold] {odm_paths.odm_dir}")
+        console.print(f"  [bold]images:[/bold] {odm_paths.images_dir}")
+        console.print(
+            f"  [bold]opensfm/reconstruction.json:[/bold] {odm_paths.reconstruction_path}"
+        )
+        console.print(f"  [bold]odm_meshing/odm_mesh.ply:[/bold] {odm_paths.mesh_path}")
+        if odm_paths.ortho_path:
             console.print(
-                f"[yellow]No images found in {images_dir}. Generating synthetic dataset...[/yellow]"
+                f"  [bold]odm_orthophoto/odm_orthophoto.tif:[/bold] {odm_paths.ortho_path}"
             )
-            synth_paths = generate_synthetic_drone_dataset(
-                output_dir=workspace,
-                num_images=8,
-                image_size=512,
-            )
-            target_images_dir = synth_paths["images"]
-        else:
-            console.print(f"[bold red]Error: No images found in {images_dir}[/bold red]")
-            raise typer.Exit(code=1)
-
-    profile, _ = resolve_profile(override=gpu_tier)
-    console.print(
-        f"[bold]Reconstructing SfM with max image size {profile.colmap_max_image_size}...[/bold]"
-    )
-    sparse_dir, mesh_path = reconstruct_pipeline(
-        images_dir=target_images_dir,
-        workspace=workspace,
-        max_image_size=profile.colmap_max_image_size,
-        run_dense_step=dense,
-        matcher=matcher,
-        allow_sparse_mesh=allow_sparse_mesh,
-    )
-    console.print("[green]Reconstruction completed successfully:[/green]")
-    console.print(f"  Sparse Model: [bold]{sparse_dir}[/bold]")
-    console.print(f"  Mesh:         [bold]{mesh_path}[/bold]")
-
-
-@app.command("georef")
-def georef(
-    sparse_dir: Annotated[
-        Path,
-        typer.Option(
-            "--sparse-dir",
-            "-s",
-            help="Directory of COLMAP sparse model.",
-        ),
-    ],
-    images_dir: Annotated[
-        Path,
-        typer.Option(
-            "--images-dir",
-            "-i",
-            help="Directory of images containing EXIF GPS metadata.",
-        ),
-    ],
-    output_dir: Annotated[
-        Path,
-        typer.Option(
-            "--output-dir",
-            "-o",
-            help="Output directory for georeferenced sparse model.",
-        ),
-    ],
-    georef_json: Annotated[
-        Path | None,
-        typer.Option(
-            "--georef-json",
-            help="Optional destination path for georef.json summary file.",
-        ),
-    ] = None,
-) -> None:
-    """Align COLMAP sparse model to UTM coordinates using camera centers and EXIF GPS."""
-    out_json = georef_json if georef_json is not None else (output_dir / "georef.json")
-    console.print(f"[bold]Aligning sparse model at {sparse_dir} to UTM...[/bold]")
-    aligned_count = align_reconstruction_to_utm(
-        sparse_dir=sparse_dir,
-        images_dir=images_dir,
-        out_sparse_dir=output_dir,
-        georef_json=out_json,
-    )
-    console.print(f"[green]Successfully aligned {aligned_count} camera views to UTM.[/green]")
-    console.print(f"  Aligned Model: [bold]{output_dir}[/bold]")
-    console.print(f"  Georef JSON:   [bold]{out_json}[/bold]")
-    report_json = output_dir / "georef_report.json"
-    if report_json.exists():
-        console.print(f"  Georef Report: [bold]{report_json}[/bold]")
-
-
-@app.command("ortho")
-def ortho(
-    workspace: Annotated[
-        Path,
-        typer.Option(
-            "--workspace",
-            "-w",
-            help="Photogrammetry workspace containing mesh and sparse model.",
-        ),
-    ] = Path("workspace"),
-    output: Annotated[
-        Path,
-        typer.Option(
-            "--output",
-            "-o",
-            help="Output path for ortho COG GeoTIFF.",
-        ),
-    ] = Path("data/ortho/orthophoto.tif"),
-    resolution: Annotated[
-        float,
-        typer.Option(
-            "--resolution",
-            "-r",
-            help="Ground sampling distance resolution in metres per pixel.",
-        ),
-    ] = 0.05,
-    mesh: Annotated[
-        Path | None,
-        typer.Option(
-            "--mesh",
-            help="Custom path to mesh.ply (defaults to workspace / mesh.ply).",
-        ),
-    ] = None,
-    sparse_dir: Annotated[
-        Path | None,
-        typer.Option(
-            "--sparse-dir",
-            help="Custom path to sparse COLMAP model (defaults to workspace / sparse).",
-        ),
-    ] = None,
-    images_dir: Annotated[
-        Path | None,
-        typer.Option(
-            "--images-dir",
-            help="Custom path to survey images (defaults to workspace / images).",
-        ),
-    ] = None,
-) -> None:
-    """Generate a digital surface model (DSM) and true orthophoto (COG GeoTIFF)."""
-    console.print(f"[bold]Generating orthophoto with {resolution} m/px GSD...[/bold]")
-    ortho_path, dsm_path = generate_orthomosaic(
-        workspace=workspace,
-        output_tif=output,
-        resolution=resolution,
-        mesh_path=mesh,
-        sparse_dir=sparse_dir,
-        images_dir=images_dir,
-    )
-    console.print("[green]Orthophoto generated successfully:[/green]")
-    console.print(f"  Orthophoto (COG): [bold]{ortho_path}[/bold]")
-    console.print(f"  DSM:              [bold]{dsm_path}[/bold]")
+        if odm_paths.annotations_dir:
+            console.print(f"  [bold]annotations:[/bold] {odm_paths.annotations_dir}")

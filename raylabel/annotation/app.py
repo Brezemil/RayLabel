@@ -42,14 +42,53 @@ logger = logging.getLogger(__name__)
 class AnnotateConfig:
     """Configuration for interactive or headless annotation session."""
 
-    images_dir: Path
-    mesh_path: Path
-    colmap_dir: Path
+    images_dir: Path | None = None
+    mesh_path: Path | None = None
+    colmap_dir: Path | None = None
     annotations_dir: Path | None = None
     headless: bool = False
     task_type: TaskType = "segmentation"
     split_file: Path | None = None
     split: SplitName | None = None
+    odm_dir: Path | None = None
+    reconstruction_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.odm_dir is not None:
+            from raylabel._typed.odm import resolve_odm_paths
+
+            paths = resolve_odm_paths(
+                self.odm_dir,
+                images_dir=self.images_dir,
+                mesh_path=self.mesh_path,
+                reconstruction_path=(
+                    self.reconstruction_path
+                    if self.reconstruction_path is not None
+                    else self.colmap_dir
+                ),
+                annotations_dir=self.annotations_dir,
+            )
+            if self.images_dir is None:
+                self.images_dir = paths.images_dir
+            if self.mesh_path is None:
+                self.mesh_path = paths.mesh_path
+            if self.colmap_dir is None:
+                self.colmap_dir = paths.reconstruction_path
+            if (
+                self.annotations_dir is None
+                and paths.annotations_dir is not None
+                and paths.annotations_dir.exists()
+            ):
+                self.annotations_dir = paths.annotations_dir
+
+        if self.reconstruction_path is not None and self.colmap_dir is None:
+            self.colmap_dir = self.reconstruction_path
+
+        if self.images_dir is None or self.mesh_path is None or self.colmap_dir is None:
+            raise ValueError(
+                "AnnotateConfig requires 'images_dir', 'mesh_path', and 'colmap_dir' "
+                "(or 'odm_dir' resolving them)."
+            )
 
 
 class RayLabelMainWindow(LabelmeMainWindow):
@@ -228,6 +267,10 @@ def launch_annotator(config: AnnotateConfig) -> int:
     Returns:
         0 on success, or non-zero exit code.
     """
+    assert config.images_dir is not None
+    assert config.mesh_path is not None
+    assert config.colmap_dir is not None
+
     prop_config = PropagationConfig(
         task_type=config.task_type,
         split_file=config.split_file,

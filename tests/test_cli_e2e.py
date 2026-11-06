@@ -48,75 +48,30 @@ def test_cli_pipeline_e2e(tmp_path: Path) -> None:
     )
     assert res_sample.exit_code == 0, res_sample.output
     images_dir = workspace / "images"
-    sparse_dir = workspace / "sparse" / "0"
-    mesh_path = workspace / "mesh.ply"
+    opensfm_dir = workspace / "opensfm"
+    mesh_path = workspace / "odm_meshing" / "odm_mesh.ply"
+    if not mesh_path.exists():
+        mesh_path = workspace / "mesh.ply"
     ann_dir = workspace / "annotations"
+    ortho_out = workspace / "odm_orthophoto" / "odm_orthophoto.tif"
+    if not ortho_out.exists():
+        ortho_out = workspace / "ortho.tif"
 
     assert images_dir.is_dir()
     image_files = sorted(images_dir.glob("*.jpg"))
     assert len(image_files) == 6
     assert mesh_path.is_file()
-    assert sparse_dir.is_dir()
+    assert (opensfm_dir / "reconstruction.json").is_file()
+    assert ortho_out.is_file()
     assert (ann_dir / "img_000.json").is_file()
 
-    # 2. Georeference sparse model to UTM
-    aligned_sparse = tmp_path / "sparse_utm"
-    georef_json = tmp_path / "georef.json"
-    res_georef = runner.invoke(
-        app,
-        [
-            "georef",
-            "--sparse-dir",
-            str(sparse_dir),
-            "--images-dir",
-            str(images_dir),
-            "--output-dir",
-            str(aligned_sparse),
-            "--georef-json",
-            str(georef_json),
-        ],
-    )
-    assert res_georef.exit_code == 0, res_georef.output
-    assert georef_json.is_file()
-    georef_meta = json.loads(georef_json.read_text(encoding="utf-8"))
-    assert georef_meta["num_aligned_images"] == 6
-    assert georef_meta["epsg"] == 32632
-
-    # 3. Orthophoto and DSM generation
-    ortho_out = tmp_path / "ortho" / "orthophoto.tif"
-    res_ortho = runner.invoke(
-        app,
-        [
-            "ortho",
-            "--workspace",
-            str(workspace),
-            "--output",
-            str(ortho_out),
-            "--resolution",
-            "0.25",
-            "--mesh",
-            str(mesh_path),
-            "--sparse-dir",
-            str(sparse_dir),
-            "--images-dir",
-            str(images_dir),
-        ],
-    )
-    assert res_ortho.exit_code == 0, res_ortho.output
-    assert ortho_out.is_file()
-    assert (ortho_out.parent / "dsm.tif").is_file()
-
-    # 4. Polygon propagation across camera views
+    # 2. Polygon propagation across camera views using --odm-dir
     res_prop = runner.invoke(
         app,
         [
             "propagate",
-            "--images-dir",
-            str(images_dir),
-            "--mesh",
-            str(mesh_path),
-            "--colmap-dir",
-            str(sparse_dir),
+            "--odm-dir",
+            str(workspace),
             "--annotations-dir",
             str(ann_dir),
             "--densify-step",
@@ -132,7 +87,7 @@ def test_cli_pipeline_e2e(tmp_path: Path) -> None:
     propagated_sidecars = list(ann_dir.glob("*.json"))
     assert len(propagated_sidecars) >= 2
 
-    # 5. Offline multi-scale slicing (160x160 and 256x256 tiles with 0.2 overlap)
+    # 3. Offline multi-scale slicing (160x160 and 256x256 tiles with 0.2 overlap)
     slices_dir = tmp_path / "slices"
     res_slice = runner.invoke(
         app,
@@ -212,22 +167,15 @@ def test_cli_pipeline_e2e(tmp_path: Path) -> None:
 
 
 def test_cli_reconstruct_and_annotate_headless(tmp_path: Path) -> None:
-    """Test CLI reconstruct empty-detection and annotate headless execution."""
-    empty_dir = tmp_path / "empty_images"
-    empty_dir.mkdir()
-    ws = tmp_path / "recon_ws"
-
-    # reconstruct should fail cleanly when directory has no images and synthetic_if_empty=False
-    res_fail = runner.invoke(
-        app,
-        ["reconstruct", "--images-dir", str(empty_dir), "--workspace", str(ws)],
-    )
+    """Test CLI annotate missing argument handling and headless execution with --odm-dir."""
+    # annotate should fail cleanly when neither --odm-dir nor explicit parameters are provided
+    res_fail = runner.invoke(app, ["annotate", "--headless"])
     assert res_fail.exit_code != 0
-    assert "No images found" in res_fail.output
+    assert "Provide --odm-dir or explicit --images-dir" in res_fail.output
 
-    # annotate in headless mode
+    # annotate in headless mode using --odm-dir
     sample_dir = tmp_path / "sample_ann"
-    runner.invoke(
+    res_sample = runner.invoke(
         app,
         [
             "fetch-sample",
@@ -237,18 +185,16 @@ def test_cli_reconstruct_and_annotate_headless(tmp_path: Path) -> None:
             "3",
             "--image-size",
             "128",
+            "--synthetic",
         ],
     )
+    assert res_sample.exit_code == 0, res_sample.output
     res_ann = runner.invoke(
         app,
         [
             "annotate",
-            "--images-dir",
-            str(sample_dir / "images"),
-            "--mesh",
-            str(sample_dir / "mesh.ply"),
-            "--colmap-dir",
-            str(sample_dir / "sparse" / "0"),
+            "--odm-dir",
+            str(sample_dir),
             "--headless",
         ],
     )
@@ -275,35 +221,20 @@ def test_cli_iterative_active_learning_workflow(tmp_path: Path) -> None:
     )
     assert res_sample.exit_code == 0, res_sample.output
     images_dir = workspace / "images"
-    mesh_path = workspace / "mesh.ply"
-    sparse_dir = workspace / "sparse" / "0"
+    mesh_path = workspace / "odm_meshing" / "odm_mesh.ply"
+    if not mesh_path.exists():
+        mesh_path = workspace / "mesh.ply"
+    sparse_dir = workspace / "opensfm" / "reconstruction.json"
+    if not sparse_dir.exists():
+        sparse_dir = workspace / "sparse" / "0"
     ann_dir = workspace / "annotations"
+    ortho_out = workspace / "odm_orthophoto" / "odm_orthophoto.tif"
+    if not ortho_out.exists():
+        ortho_out = workspace / "ortho.tif"
 
-    # 2. Generate orthophoto and DSM
-    ortho_out = tmp_path / "ortho" / "orthophoto.tif"
-    res_ortho = runner.invoke(
-        app,
-        [
-            "ortho",
-            "--workspace",
-            str(workspace),
-            "--output",
-            str(ortho_out),
-            "--resolution",
-            "0.25",
-            "--mesh",
-            str(mesh_path),
-            "--sparse-dir",
-            str(sparse_dir),
-            "--images-dir",
-            str(images_dir),
-        ],
-    )
-    assert res_ortho.exit_code == 0, res_ortho.output
     assert ortho_out.is_file()
-    assert (ortho_out.parent / "dsm.tif").is_file()
 
-    # 3. Invariant check: passing orthophoto-only directory to slice or train-ssl must fail cleanly
+    # 2. Invariant check: passing orthophoto-only directory to slice or train-ssl must fail cleanly
     ortho_dir = ortho_out.parent
     res_slice_bad = runner.invoke(
         app,
@@ -335,17 +266,13 @@ def test_cli_iterative_active_learning_workflow(tmp_path: Path) -> None:
     assert res_ssl_bad.exit_code != 0
     assert "raw UAV" in res_ssl_bad.output or "prohibited" in res_ssl_bad.output
 
-    # 4. Propagate from View 0 and keep seed labels only on the first 2 raw UAV views
+    # 3. Propagate from View 0 and keep seed labels only on the first 2 raw UAV views
     res_prop = runner.invoke(
         app,
         [
             "propagate",
-            "--images-dir",
-            str(images_dir),
-            "--mesh",
-            str(mesh_path),
-            "--colmap-dir",
-            str(sparse_dir),
+            "--odm-dir",
+            str(workspace),
             "--annotations-dir",
             str(ann_dir),
             "--ortho",
@@ -563,8 +490,12 @@ def test_cli_bbox_task_type_pipeline(tmp_path: Path) -> None:
     )
     assert res_sample.exit_code == 0, res_sample.output
     images_dir = workspace / "images"
-    mesh_path = workspace / "mesh.ply"
-    sparse_dir = workspace / "sparse" / "0"
+    mesh_path = workspace / "odm_meshing" / "odm_mesh.ply"
+    if not mesh_path.exists():
+        mesh_path = workspace / "mesh.ply"
+    sparse_dir = workspace / "opensfm" / "reconstruction.json"
+    if not sparse_dir.exists():
+        sparse_dir = workspace / "sparse" / "0"
     ann_dir = workspace / "annotations"
 
     # Convert seed shape on image 0 to rectangle/bbox
@@ -575,17 +506,13 @@ def test_cli_bbox_task_type_pipeline(tmp_path: Path) -> None:
     write_sidecar(sc0_path, sc0)
     write_sidecar(images_dir / "img_000.json", sc0)
 
-    # 2. Propagate with --task-type bbox
+    # 2. Propagate with --task-type bbox using --odm-dir
     res_prop = runner.invoke(
         app,
         [
             "propagate",
-            "--images-dir",
-            str(images_dir),
-            "--mesh",
-            str(mesh_path),
-            "--colmap-dir",
-            str(sparse_dir),
+            "--odm-dir",
+            str(workspace),
             "--annotations-dir",
             str(ann_dir),
             "--task-type",
@@ -799,26 +726,24 @@ def test_cli_spatial_split_and_eval_3d_workflow(tmp_path: Path) -> None:
     )
     assert res_sample.exit_code == 0, res_sample.output
     images_dir = workspace / "images"
-    sparse_dir = workspace / "sparse" / "0"
-    mesh_path = workspace / "mesh.ply"
+    opensfm_dir = workspace / "opensfm"
+    mesh_path = workspace / "odm_meshing" / "odm_mesh.ply"
+    if not mesh_path.exists():
+        mesh_path = workspace / "mesh.ply"
     ann_dir = workspace / "annotations"
 
     assert images_dir.is_dir()
-    assert sparse_dir.is_dir()
+    assert (opensfm_dir / "reconstruction.json").is_file()
     assert mesh_path.is_file()
 
-    # 2. Run raylabel spatial-split via CliRunner
+    # 2. Run raylabel spatial-split via CliRunner with --odm-dir
     split_file = tmp_path / "data" / "spatial_split.json"
     res_split = runner.invoke(
         app,
         [
             "spatial-split",
-            "--images-dir",
-            str(images_dir),
-            "--mesh",
-            str(mesh_path),
-            "--colmap-dir",
-            str(sparse_dir),
+            "--odm-dir",
+            str(workspace),
             "--annotations-dir",
             str(ann_dir),
             "--output",
@@ -843,17 +768,13 @@ def test_cli_spatial_split_and_eval_3d_workflow(tmp_path: Path) -> None:
     assert len(split_meta["train_images"]) > 0
     assert len(split_meta["val_images"]) > 0
 
-    # 3. Run raylabel propagate with --split-file and --split train
+    # 3. Run raylabel propagate with --odm-dir, --split-file and --split train
     res_prop = runner.invoke(
         app,
         [
             "propagate",
-            "--images-dir",
-            str(images_dir),
-            "--mesh",
-            str(mesh_path),
-            "--colmap-dir",
-            str(sparse_dir),
+            "--odm-dir",
+            str(workspace),
             "--annotations-dir",
             str(ann_dir),
             "--split-file",
@@ -896,18 +817,14 @@ def test_cli_spatial_split_and_eval_3d_workflow(tmp_path: Path) -> None:
     coco_path = slices_dir / "256" / "coco.json"
     assert coco_path.is_file()
 
-    # 5. Run raylabel eval-3d via CliRunner
+    # 5. Run raylabel eval-3d via CliRunner with --odm-dir
     eval_dir = tmp_path / "eval_3d"
     res_eval = runner.invoke(
         app,
         [
             "eval-3d",
-            "--images-dir",
-            str(images_dir),
-            "--mesh",
-            str(mesh_path),
-            "--colmap-dir",
-            str(sparse_dir),
+            "--odm-dir",
+            str(workspace),
             "--annotations-dir",
             str(ann_dir),
             "--output-dir",
@@ -951,18 +868,14 @@ def test_cli_spatial_split_and_eval_3d_workflow(tmp_path: Path) -> None:
     assert (eval_dir / "summary" / "predictions_vs_gt.geojson").is_file()
     assert (eval_dir / "summary" / "predictions_only.geojson").is_file()
 
-    # 6. Run raylabel export-map in default mode (Predictions vs. GT + Predictions-Only)
+    # 6. Run raylabel export-map in default mode (Predictions vs. GT + Predictions-Only) with --odm-dir
     map_dir = tmp_path / "eval_3d" / "map"
     res_export = runner.invoke(
         app,
         [
             "export-map",
-            "--images-dir",
-            str(images_dir),
-            "--mesh",
-            str(mesh_path),
-            "--colmap-dir",
-            str(sparse_dir),
+            "--odm-dir",
+            str(workspace),
             "--annotations-dir",
             str(ann_dir),
             "--output-dir",
@@ -980,18 +893,14 @@ def test_cli_spatial_split_and_eval_3d_workflow(tmp_path: Path) -> None:
     assert (map_dir / "predictions_vs_gt.geojson").is_file()
     assert (map_dir / "predictions_only.geojson").is_file()
 
-    # 7. Run raylabel export-map with --predictions-only
+    # 7. Run raylabel export-map with --predictions-only and --odm-dir
     map_pred_dir = tmp_path / "eval_3d" / "map_pred_only"
     res_export_only = runner.invoke(
         app,
         [
             "export-map",
-            "--images-dir",
-            str(images_dir),
-            "--mesh",
-            str(mesh_path),
-            "--colmap-dir",
-            str(sparse_dir),
+            "--odm-dir",
+            str(workspace),
             "--output-dir",
             str(map_pred_dir),
             "--split-file",
@@ -1029,75 +938,28 @@ def test_cli_readme_quickguide_step0_to_step3(tmp_path: Path) -> None:
     )
     assert res0.exit_code == 0, res0.output
     images_dir = workspace / "images"
-    mesh_path = workspace / "mesh.ply"
-    sparse_dir = workspace / "sparse" / "0"
+    mesh_path = workspace / "odm_meshing" / "odm_mesh.ply"
+    if not mesh_path.exists():
+        mesh_path = workspace / "mesh.ply"
+    recon_path = workspace / "opensfm" / "reconstruction.json"
+    ortho_path = workspace / "odm_orthophoto" / "odm_orthophoto.tif"
+    if not ortho_path.exists():
+        ortho_path = workspace / "ortho.tif"
 
     assert images_dir.is_dir()
     assert len(list(images_dir.glob("*.jpg"))) == 8
     assert mesh_path.is_file()
-    assert sparse_dir.is_dir()
-
-    # Step 1: reconstruct, georef, ortho
-    res_recon = runner.invoke(
-        app,
-        [
-            "reconstruct",
-            "--images-dir",
-            str(images_dir),
-            "--workspace",
-            str(workspace),
-        ],
-    )
-    assert res_recon.exit_code == 0, res_recon.output
-    assert mesh_path.is_file()
-
-    sparse_utm = workspace / "sparse_utm"
-    res_georef = runner.invoke(
-        app,
-        [
-            "georef",
-            "--sparse-dir",
-            str(sparse_dir),
-            "--images-dir",
-            str(images_dir),
-            "--output-dir",
-            str(sparse_utm),
-        ],
-    )
-    assert res_georef.exit_code == 0, res_georef.output
-    assert sparse_utm.is_dir()
-    assert (sparse_utm / "georef_report.json").is_file()
-    assert (workspace / "georef_report.json").is_file()
-
-    ortho_path = workspace / "ortho.tif"
-    res_ortho = runner.invoke(
-        app,
-        [
-            "ortho",
-            "--workspace",
-            str(workspace),
-            "--output",
-            str(ortho_path),
-            "--resolution",
-            "0.25",
-        ],
-    )
-    assert res_ortho.exit_code == 0, res_ortho.output
+    assert recon_path.is_file()
     assert ortho_path.is_file()
-    assert (workspace / "dsm.tif").is_file()
 
-    # Step 2: spatial-split
+    # Step 1: spatial-split
     split_file = workspace / "spatial_split.json"
     res_split = runner.invoke(
         app,
         [
             "spatial-split",
-            "--images-dir",
-            str(images_dir),
-            "--mesh",
-            str(mesh_path),
-            "--colmap-dir",
-            str(sparse_dir),
+            "--odm-dir",
+            str(workspace),
             "--ortho",
             str(ortho_path),
             "--output",
@@ -1115,17 +977,13 @@ def test_cli_readme_quickguide_step0_to_step3(tmp_path: Path) -> None:
     assert split_manifest["leaked_objects_count"] == 0
     assert len(split_manifest["train_images"]) > 0
 
-    # Step 3: propagate --split-file ... --split train --task-type segmentation
+    # Step 2: propagate --odm-dir ... --split-file ... --split train --task-type segmentation
     res_prop = runner.invoke(
         app,
         [
             "propagate",
-            "--images-dir",
-            str(images_dir),
-            "--mesh",
-            str(mesh_path),
-            "--colmap-dir",
-            str(sparse_dir),
+            "--odm-dir",
+            str(workspace),
             "--ortho",
             str(ortho_path),
             "--split-file",
@@ -1139,3 +997,15 @@ def test_cli_readme_quickguide_step0_to_step3(tmp_path: Path) -> None:
     assert res_prop.exit_code == 0, res_prop.output
     assert "Propagated Shapes" in res_prop.output
     assert "Source Polygons" in res_prop.output
+
+    # Step 3: annotate headless with --odm-dir
+    res_ann = runner.invoke(
+        app,
+        [
+            "annotate",
+            "--odm-dir",
+            str(workspace),
+            "--headless",
+        ],
+    )
+    assert res_ann.exit_code == 0, res_ann.output

@@ -10,6 +10,7 @@ from typing import Any, Literal, Protocol, cast
 
 import numpy as np
 
+from raylabel._typed.odm import ProjectFrame, load_reconstruction, resolve_odm_paths
 from raylabel._typed.raster import read_geotransform
 from raylabel._typed.shapes import clip_ring, ring_area, simplify_ring, union_area
 from raylabel.annotation.sidecar import (
@@ -83,25 +84,28 @@ class RaycastingEngine:
         scene: RaycasterSceneProtocol,
         views: Mapping[str, View],
         config: PropagationConfig | None = None,
+        project_frame: ProjectFrame | None = None,
     ) -> None:
         self.scene = scene
         self.views = views
         self.config = config if config is not None else PropagationConfig()
+        self.project_frame: ProjectFrame = (
+            project_frame if project_frame is not None else ProjectFrame()
+        )
 
     @classmethod
     def from_files(
         cls,
         mesh_path: Path,
-        colmap_dir: Path,
+        colmap_dir: Path | None = None,
         config: PropagationConfig | None = None,
+        *,
+        reconstruction_path: Path | None = None,
     ) -> RaycastingEngine:
-        """Instantiate RaycastingEngine from mesh and COLMAP reconstruction directories."""
+        """Instantiate RaycastingEngine from mesh and reconstruction directories."""
         import importlib
 
-        colmap_mod = importlib.import_module("raylabel._typed.colmap")
         o3d_mod = importlib.import_module("raylabel._typed.o3d")
-
-        load_recon_fn: Any = colmap_mod.load_reconstruction
         mesh_scene_cls: Any = o3d_mod.MeshScene
 
         if hasattr(mesh_scene_cls, "from_file") and callable(mesh_scene_cls.from_file):
@@ -110,9 +114,31 @@ class RaycastingEngine:
             )
         else:
             scene = cast(RaycasterSceneProtocol, mesh_scene_cls(mesh_path))
-        recon: Any = load_recon_fn(colmap_dir)
+
+        rec_target = reconstruction_path if reconstruction_path is not None else colmap_dir
+        if rec_target is None:
+            raise ValueError("Either 'reconstruction_path' or 'colmap_dir' must be provided.")
+
+        recon = load_reconstruction(rec_target)
         views: Mapping[str, View] = recon.views
-        return cls(scene=scene, views=views, config=config)
+        return cls(scene=scene, views=views, config=config, project_frame=recon.project_frame)
+
+    @classmethod
+    def from_odm(
+        cls,
+        odm_dir: Path,
+        config: PropagationConfig | None = None,
+        *,
+        mesh_path: Path | None = None,
+        reconstruction_path: Path | None = None,
+    ) -> RaycastingEngine:
+        """Instantiate RaycastingEngine from an ODM project directory."""
+        paths = resolve_odm_paths(
+            odm_dir,
+            mesh_path=mesh_path,
+            reconstruction_path=reconstruction_path,
+        )
+        return cls.from_files(paths.mesh_path, paths.reconstruction_path, config=config)
 
     def raycast_pixels(self, view: View, uv: Points2D) -> tuple[Points3D, BoolMask]:
         """Cast world-space rays through pixel coordinates and intersect against mesh.
@@ -361,6 +387,10 @@ class RaycastingEngine:
         v = densified[:, 1]
         x_world = x0 + u * res_x + v * rot_x
         y_world = y0 + u * rot_y + v * res_y
+
+        if self.project_frame.has_offset():
+            x_world = x_world - self.project_frame.offset_xyz[0]
+            y_world = y_world - self.project_frame.offset_xyz[1]
 
         z_max = self._resolve_scene_z_max()
         z_start = z_max + 10.0

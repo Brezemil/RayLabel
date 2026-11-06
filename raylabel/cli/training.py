@@ -19,6 +19,7 @@ import torch
 import typer
 from rich.table import Table
 
+from raylabel._typed.odm import resolve_odm_paths
 from raylabel.annotation.sidecar import TaskType
 from raylabel.cli._common import app, console
 from raylabel.tiers import GpuTier, resolve_profile
@@ -440,14 +441,6 @@ train_model = train_model_cmd
 
 @app.command("prelabel")
 def prelabel_cmd(
-    images_dir: Annotated[
-        Path,
-        typer.Option(
-            "--images-dir",
-            "-i",
-            help="Directory containing full-resolution raw UAV aerial survey images.",
-        ),
-    ],
     model: Annotated[
         Path,
         typer.Option(
@@ -456,6 +449,22 @@ def prelabel_cmd(
             help="Path to trained supervised segmentation model checkpoint (model.pt).",
         ),
     ],
+    odm_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--odm-dir",
+            "-d",
+            help="Path to ODM project directory (auto-resolves images, mesh, reconstruction, and annotations).",
+        ),
+    ] = None,
+    images_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--images-dir",
+            "-i",
+            help="Directory containing full-resolution raw UAV aerial survey images.",
+        ),
+    ] = None,
     annotations_dir: Annotated[
         Path | None,
         typer.Option(
@@ -474,8 +483,10 @@ def prelabel_cmd(
     colmap_dir: Annotated[
         Path | None,
         typer.Option(
+            "--reconstruction",
             "--colmap-dir",
-            help="Optional path to COLMAP sparse model directory for multi-view geometry.",
+            "-c",
+            help="Optional path to OpenSfM reconstruction.json or COLMAP sparse model directory for multi-view geometry.",
         ),
     ] = None,
     confidence_threshold: Annotated[
@@ -523,6 +534,26 @@ def prelabel_cmd(
     ] = None,
 ) -> None:
     """Pre-label raw UAV images using model inference and optional 3D raycast consensus."""
+    if odm_dir is not None:
+        odm_paths = resolve_odm_paths(
+            odm_dir,
+            images_dir=images_dir,
+            mesh_path=mesh,
+            reconstruction_path=colmap_dir,
+            annotations_dir=annotations_dir,
+        )
+        images_dir = odm_paths.images_dir
+        if mesh is None:
+            mesh = odm_paths.mesh_path
+        if colmap_dir is None:
+            colmap_dir = odm_paths.reconstruction_path
+        if annotations_dir is None and odm_paths.annotations_dir is not None:
+            annotations_dir = odm_paths.annotations_dir
+
+    if images_dir is None:
+        console.print("[red]Error:[/red] Provide --odm-dir or explicit --images-dir.")
+        raise typer.Exit(code=1)
+
     config = PrelabelConfig(
         images_dir=images_dir,
         model_path=model,
@@ -535,6 +566,7 @@ def prelabel_cmd(
         task_type=task_type,
         split_file=split_file,
         split=split,
+        odm_dir=odm_dir,
     )
     console.print(f"[bold]Pre-labeling raw UAV images in {images_dir} with {model}...[/bold]")
     try:
@@ -559,14 +591,6 @@ prelabel = prelabel_cmd
 
 @app.command("audit-labels")
 def audit_labels_cmd(
-    images_dir: Annotated[
-        Path,
-        typer.Option(
-            "--images-dir",
-            "-i",
-            help="Directory containing raw UAV aerial survey images.",
-        ),
-    ],
     model: Annotated[
         Path,
         typer.Option(
@@ -575,6 +599,22 @@ def audit_labels_cmd(
             help="Path to trained segmentation model checkpoint (model.pt).",
         ),
     ],
+    odm_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--odm-dir",
+            "-d",
+            help="Path to ODM project directory (auto-resolves images, mesh, reconstruction, and annotations).",
+        ),
+    ] = None,
+    images_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--images-dir",
+            "-i",
+            help="Directory containing raw UAV aerial survey images.",
+        ),
+    ] = None,
     annotations_dir: Annotated[
         Path | None,
         typer.Option(
@@ -593,8 +633,10 @@ def audit_labels_cmd(
     colmap_dir: Annotated[
         Path | None,
         typer.Option(
+            "--reconstruction",
             "--colmap-dir",
-            help="Optional path to COLMAP sparse model directory.",
+            "-c",
+            help="Optional path to OpenSfM reconstruction.json or COLMAP sparse model directory.",
         ),
     ] = None,
     fp_threshold: Annotated[
@@ -656,6 +698,26 @@ def audit_labels_cmd(
     ] = None,
 ) -> None:
     """Audit raw UAV images to flag and optionally correct False Positive and False Negative annotations."""
+    if odm_dir is not None:
+        odm_paths = resolve_odm_paths(
+            odm_dir,
+            images_dir=images_dir,
+            mesh_path=mesh,
+            reconstruction_path=colmap_dir,
+            annotations_dir=annotations_dir,
+        )
+        images_dir = odm_paths.images_dir
+        if mesh is None:
+            mesh = odm_paths.mesh_path
+        if colmap_dir is None:
+            colmap_dir = odm_paths.reconstruction_path
+        if annotations_dir is None and odm_paths.annotations_dir is not None:
+            annotations_dir = odm_paths.annotations_dir
+
+    if images_dir is None:
+        console.print("[red]Error:[/red] Provide --odm-dir or explicit --images-dir.")
+        raise typer.Exit(code=1)
+
     config = AuditConfig(
         images_dir=images_dir,
         model_path=model,
@@ -670,6 +732,7 @@ def audit_labels_cmd(
         task_type=task_type,
         split_file=split_file,
         split=split,
+        odm_dir=odm_dir,
     )
     console.print(f"[bold]Auditing labels across raw UAV images in {images_dir}...[/bold]")
     try:

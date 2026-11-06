@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 from pathlib import Path
 
 import numpy as np
 from pyproj import Transformer
 
-from raylabel._typed.colmap import save_synthetic_reconstruction
 from raylabel._typed.exif import save_jpeg_with_gps
 from raylabel._typed.o3d import MeshScene, save_mesh
+from raylabel._typed.odm import ProjectFrame, save_synthetic_reconstruction
+from raylabel._typed.raster import write_rgba_cog
 from raylabel.annotation.sidecar import (
     PolygonShape,
     Sidecar,
@@ -156,14 +158,21 @@ def generate_synthetic_drone_dataset(
     output_dir.mkdir(parents=True, exist_ok=True)
     images_dir = output_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
+    opensfm_dir = output_dir / "opensfm"
+    opensfm_dir.mkdir(parents=True, exist_ok=True)
     sparse_dir = output_dir / "sparse" / "0"
     sparse_dir.mkdir(parents=True, exist_ok=True)
+    meshing_dir = output_dir / "odm_meshing"
+    meshing_dir.mkdir(parents=True, exist_ok=True)
+    ortho_dir = output_dir / "odm_orthophoto"
+    ortho_dir.mkdir(parents=True, exist_ok=True)
     annotations_dir = output_dir / "annotations"
     annotations_dir.mkdir(parents=True, exist_ok=True)
     mesh_path = output_dir / "mesh.ply"
 
     # 1. Build mesh
     build_procedural_scene_mesh(mesh_path)
+    shutil.copyfile(mesh_path, meshing_dir / "odm_mesh.ply")
     scene = MeshScene(mesh_path)
 
     # 2. Camera views setup
@@ -259,12 +268,36 @@ def generate_synthetic_drone_dataset(
             float(drone_utm_z),
         )
 
-    # 3. Save COLMAP reconstruction
+    # 3. Save OpenSfM reconstruction and legacy sparse model
     sparse_pts = scene.vertices
     sparse_cols = np.full((len(sparse_pts), 3), 128, dtype=np.uint8)
-    save_synthetic_reconstruction(sparse_dir, views=views, points3d=sparse_pts, colors=sparse_cols)
+    project_frame = ProjectFrame(
+        epsg=epsg,
+        proj4=f"+proj=utm +zone={epsg - 32600} +datum=WGS84 +units=m +no_defs",
+        offset_xyz=(0.0, 0.0, 0.0),
+    )
+    save_synthetic_reconstruction(
+        opensfm_dir,
+        views=views,
+        points3d=sparse_pts,
+        colors=sparse_cols,
+        project_frame=project_frame,
+    )
+    save_synthetic_reconstruction(
+        sparse_dir,
+        views=views,
+        points3d=sparse_pts,
+        colors=sparse_cols,
+    )
 
-    # 4. Save georef.json and georef_report.json
+    # 4. Save synthetic GeoTIFF orthophoto
+    ortho_img = np.full((140, 140, 4), [80, 140, 65, 255], dtype=np.uint8)
+    ortho_gt = (-35.0, 0.5, 0.0, 35.0, 0.0, -0.5)
+    ortho_tif = ortho_dir / "odm_orthophoto.tif"
+    write_rgba_cog(ortho_tif, ortho_img, geotransform=ortho_gt, epsg=epsg)
+    shutil.copyfile(ortho_tif, output_dir / "ortho.tif")
+
+    # 5. Save georef.json and georef_report.json
     origin_utm = [float(utm_x0), float(utm_y0), float(alt0)]
     georef_json = output_dir / "georef.json"
     georef_data = {
@@ -397,9 +430,12 @@ def generate_synthetic_drone_dataset(
 
     return {
         "workspace": output_dir,
+        "odm_dir": output_dir,
         "images": images_dir,
-        "sparse": sparse_dir,
+        "sparse": opensfm_dir,
+        "reconstruction": opensfm_dir / "reconstruction.json",
         "mesh": mesh_path,
+        "ortho": ortho_dir / "odm_orthophoto.tif",
         "annotations": annotations_dir,
     }
 

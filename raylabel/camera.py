@@ -80,11 +80,11 @@ class Intrinsics(Protocol):
         """Sensor image height in pixels."""
         ...
 
-    def cam_from_img(self, uv: Points2D) -> Points2D:
+    def cam_from_img(self, uv: Points2D) -> Points2D | tuple[Points2D, BoolMask]:
         """Undistort image pixels to normalized coordinates $(x/z, y/z)$."""
         ...
 
-    def img_from_cam(self, xy: Points2D) -> Points2D:
+    def img_from_cam(self, xy: Points2D) -> Points2D | tuple[Points2D, BoolMask]:
         """Distort normalized coordinates $(x/z, y/z)$ to image pixels."""
         ...
 
@@ -108,7 +108,8 @@ def _corner_radius(intr: Intrinsics) -> float:
         ],
         dtype=np.float64,
     )
-    xy = intr.cam_from_img(border)
+    res = intr.cam_from_img(border)
+    xy = res[0] if isinstance(res, tuple) else res
     return float(np.max(np.linalg.norm(xy, axis=1)))
 
 
@@ -119,7 +120,8 @@ def _compute_pixel_rays(
 ) -> tuple[Points3D, Points3D]:
     """Compute world-space ray origins and unit directions through pixels uv."""
     pts = as_points2d(uv)
-    xy = intr.cam_from_img(pts)
+    res = intr.cam_from_img(pts)
+    xy = res[0] if isinstance(res, tuple) else res
     d_cam = np.column_stack([xy, np.ones(len(xy), dtype=np.float64)])
     d_cam /= np.linalg.norm(d_cam, axis=1, keepdims=True)
     d_world = d_cam @ pose.R  # Equivalent to (pose.R.T @ d_cam.T).T
@@ -143,7 +145,12 @@ def _project_points(
     valid &= r <= max_radius
     uv = np.full((len(cam), 2), np.nan, dtype=np.float64)
     if bool(valid.any()):
-        uv[valid] = intr.img_from_cam(xy[valid])
+        res = intr.img_from_cam(xy[valid])
+        if isinstance(res, tuple):
+            uv[valid] = res[0]
+            valid[valid] &= res[1]
+        else:
+            uv[valid] = res
     valid &= np.isfinite(uv).all(axis=1)
     return uv, valid
 
@@ -528,6 +535,361 @@ class PinholeIntrinsics:
             [[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]],
             dtype=np.float64,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SimpleRadialIntrinsics:
+    """Simple radial camera model with single focal length and radial distortion parameter k1.
+
+    Normalized coordinates $(x_n, y_n)$ are distorted via:
+
+    $$
+    r^2 = x_n^2 + y_n^2
+    $$
+
+    $$
+    x_d = x_n (1 + k_1 r^2)
+    $$
+
+    $$
+    y_d = y_n (1 + k_1 r^2)
+    $$
+    """
+
+    focal: float
+    cx: float
+    cy: float
+    k1: float
+    width: int
+    height: int
+
+    @property
+    def fx(self) -> float:
+        """Horizontal focal length in pixels."""
+        return self.focal
+
+    @property
+    def fy(self) -> float:
+        """Vertical focal length in pixels."""
+        return self.focal
+
+    def cam_from_img(self, uv: Points2D) -> Points2D:
+        """Undistort image pixels to normalized coordinates $(x/z, y/z)$."""
+        pts = as_points2d(uv)
+        if len(pts) == 0:
+            return np.zeros((0, 2), dtype=np.float64)
+        xd = (pts[:, 0] - self.cx) / self.focal
+        yd = (pts[:, 1] - self.cy) / self.focal
+        rd = np.hypot(xd, yd)
+        r = rd.copy()
+        for _ in range(10):
+            r2 = r * r
+            f = r * (1.0 + self.k1 * r2) - rd
+            df = 1.0 + 3.0 * self.k1 * r2
+            r -= f / np.where(np.abs(df) > 1e-12, df, 1.0)
+        scale = np.where(rd > 1e-8, r / np.where(rd > 1e-8, rd, 1.0), 1.0)
+        return as_points2d(np.column_stack([xd * scale, yd * scale]))
+
+    def img_from_cam(self, xy: Points2D) -> Points2D:
+        """Distort normalized coordinates $(x/z, y/z)$ to image pixels."""
+        pts = as_points2d(xy)
+        if len(pts) == 0:
+            return np.zeros((0, 2), dtype=np.float64)
+        xn = pts[:, 0]
+        yn = pts[:, 1]
+        r2 = xn * xn + yn * yn
+        radial = 1.0 + self.k1 * r2
+        u = self.focal * (xn * radial) + self.cx
+        v = self.focal * (yn * radial) + self.cy
+        return as_points2d(np.column_stack([u, v]))
+
+    @property
+    def K(self) -> Mat3:
+        """3x3 upper-triangular camera calibration matrix."""
+        return np.array(
+            [[self.focal, 0.0, self.cx], [0.0, self.focal, self.cy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class OpenCVIntrinsics:
+    """OpenCV / Brown-Conrady camera model with radial and tangential distortion.
+
+    Distortion maps normalized coordinates $(x_n, y_n)$ via:
+
+    $$
+    r^2 = x_n^2 + y_n^2
+    $$
+
+    $$
+    r_{\\text{radial}} = 1 + k_1 r^2 + k_2 r^4 + k_3 r^6
+    $$
+
+    $$
+    \\delta_x = 2 p_1 x_n y_n + p_2 (r^2 + 2 x_n^2)
+    $$
+
+    $$
+    \\delta_y = p_1 (r^2 + 2 y_n^2) + 2 p_2 x_n y_n
+    $$
+
+    $$
+    x_d = x_n r_{\\text{radial}} + \\delta_x
+    $$
+
+    $$
+    y_d = y_n r_{\\text{radial}} + \\delta_y
+    $$
+    """
+
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    k1: float
+    k2: float
+    p1: float
+    p2: float
+    width: int
+    height: int
+    k3: float = 0.0
+
+    def cam_from_img(self, uv: Points2D) -> Points2D:
+        """Undistort image pixels to normalized coordinates $(x/z, y/z)$."""
+        pts = as_points2d(uv)
+        if len(pts) == 0:
+            return np.zeros((0, 2), dtype=np.float64)
+        xd = (pts[:, 0] - self.cx) / self.fx
+        yd = (pts[:, 1] - self.cy) / self.fy
+        xn = xd.copy()
+        yn = yd.copy()
+        for _ in range(10):
+            r2 = xn * xn + yn * yn
+            r4 = r2 * r2
+            r6 = r4 * r2
+            radial = 1.0 + self.k1 * r2 + self.k2 * r4 + self.k3 * r6
+            drad_dr2 = self.k1 + 2.0 * self.k2 * r2 + 3.0 * self.k3 * r4
+
+            dx = 2.0 * self.p1 * xn * yn + self.p2 * (r2 + 2.0 * xn * xn)
+            dy = self.p1 * (r2 + 2.0 * yn * yn) + 2.0 * self.p2 * xn * yn
+
+            fx_val = xn * radial + dx - xd
+            fy_val = yn * radial + dy - yd
+
+            j00 = radial + 2.0 * xn * xn * drad_dr2 + 2.0 * self.p1 * yn + 6.0 * self.p2 * xn
+            j01 = 2.0 * xn * yn * drad_dr2 + 2.0 * self.p1 * xn + 2.0 * self.p2 * yn
+            j10 = j01
+            j11 = radial + 2.0 * yn * yn * drad_dr2 + 6.0 * self.p1 * yn + 2.0 * self.p2 * xn
+
+            det = j00 * j11 - j01 * j10
+            det_safe = np.where(np.abs(det) > 1e-12, det, 1.0)
+            xn -= (j11 * fx_val - j01 * fy_val) / det_safe
+            yn -= (-j10 * fx_val + j00 * fy_val) / det_safe
+        return as_points2d(np.column_stack([xn, yn]))
+
+    def img_from_cam(self, xy: Points2D) -> Points2D:
+        """Distort normalized coordinates $(x/z, y/z)$ to image pixels."""
+        pts = as_points2d(xy)
+        if len(pts) == 0:
+            return np.zeros((0, 2), dtype=np.float64)
+        xn = pts[:, 0]
+        yn = pts[:, 1]
+        r2 = xn * xn + yn * yn
+        r4 = r2 * r2
+        r6 = r4 * r2
+        radial = 1.0 + self.k1 * r2 + self.k2 * r4 + self.k3 * r6
+        dx = 2.0 * self.p1 * xn * yn + self.p2 * (r2 + 2.0 * xn * xn)
+        dy = self.p1 * (r2 + 2.0 * yn * yn) + 2.0 * self.p2 * xn * yn
+        xd = xn * radial + dx
+        yd = yn * radial + dy
+        u = self.fx * xd + self.cx
+        v = self.fy * yd + self.cy
+        return as_points2d(np.column_stack([u, v]))
+
+    @property
+    def K(self) -> Mat3:
+        """3x3 upper-triangular camera calibration matrix."""
+        return np.array(
+            [[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class FisheyeIntrinsics:
+    """OpenSfM equidistant fisheye camera model with radial distortion (k1, k2)."""
+
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    k1: float
+    k2: float
+    width: int
+    height: int
+
+    def img_from_cam(self, xy: Points2D | Points3D) -> tuple[Points2D, BoolMask] | Points2D:
+        """Project camera-frame points to distorted pixel coordinates."""
+        pts = np.asarray(xy, dtype=np.float64)
+        if len(pts) == 0:
+            uv_empty = np.zeros((0, 2), dtype=np.float64)
+            return (uv_empty, np.zeros(0, dtype=np.bool_)) if pts.shape[1] == 3 else uv_empty
+        is_3d = pts.shape[1] == 3
+        if is_3d:
+            valid = pts[:, 2] > 1e-6
+            z_safe = np.where(valid, pts[:, 2], 1.0)
+            xn = pts[:, 0] / z_safe
+            yn = pts[:, 1] / z_safe
+        else:
+            valid = np.ones(len(pts), dtype=np.bool_)
+            xn = pts[:, 0]
+            yn = pts[:, 1]
+        r = np.hypot(xn, yn)
+        theta = np.arctan(r)
+        theta2 = theta * theta
+        theta4 = theta2 * theta2
+        theta_d = theta * (1.0 + self.k1 * theta2 + self.k2 * theta4)
+        scale = np.where(r > 1e-8, theta_d / np.where(r > 1e-8, r, 1.0), 1.0)
+        u = self.fx * (xn * scale) + self.cx
+        v = self.fy * (yn * scale) + self.cy
+        uv = as_points2d(np.column_stack([u, v]))
+        return (uv, valid) if is_3d else uv
+
+    def cam_from_img(self, uv: Points2D) -> tuple[Points2D, BoolMask]:
+        """Undistort image pixels to normalized coordinates $(x/z, y/z)$."""
+        pts = as_points2d(uv)
+        if len(pts) == 0:
+            return np.zeros((0, 2), dtype=np.float64), np.zeros(0, dtype=np.bool_)
+        xd = (pts[:, 0] - self.cx) / self.fx
+        yd = (pts[:, 1] - self.cy) / self.fy
+        theta_d = np.hypot(xd, yd)
+        theta = theta_d.copy()
+        for _ in range(10):
+            theta2 = theta * theta
+            theta4 = theta2 * theta2
+            f = theta * (1.0 + self.k1 * theta2 + self.k2 * theta4) - theta_d
+            df = 1.0 + 3.0 * self.k1 * theta2 + 5.0 * self.k2 * theta4
+            theta -= f / np.where(np.abs(df) > 1e-12, df, 1.0)
+        r = np.tan(np.clip(theta, -1.55, 1.55))
+        scale = np.where(theta_d > 1e-8, r / np.where(theta_d > 1e-8, theta_d, 1.0), 1.0)
+        return as_points2d(np.column_stack([xd * scale, yd * scale])), np.ones(
+            len(pts), dtype=np.bool_
+        )
+
+    @property
+    def K(self) -> Mat3:
+        """3x3 upper-triangular camera calibration matrix."""
+        return np.array(
+            [[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+
+
+def rodrigues_to_rotmat(rvec: Float64Array) -> Mat3:
+    r"""Convert a 3-element Rodrigues angle-axis vector to a 3x3 orthonormal rotation matrix.
+
+    OpenSfM represents camera orientations as an angle-axis rotation vector
+    $\mathbf{r} = [r_x, r_y, r_z]^T$, where the angle of rotation is $\theta = \|\mathbf{r}\|_2$
+    and the unit axis of rotation is $\mathbf{k} = \mathbf{r} / \theta$.
+
+    The rotation matrix is computed via Rodrigues' formula:
+
+    $$
+    \mathbf{R} = \mathbf{I} + \sin\theta [\mathbf{k}]_\times + (1 - \cos\theta) [\mathbf{k}]_\times^2
+    $$
+
+    Args:
+        rvec: 3-element rotation vector.
+
+    Returns:
+        3x3 orthonormal rotation matrix.
+    """
+    r = np.asarray(rvec, dtype=np.float64).ravel()
+    theta = float(np.linalg.norm(r))
+    if theta < 1e-12:
+        return np.eye(3, dtype=np.float64)
+    k = r / theta
+    kx, ky, kz = float(k[0]), float(k[1]), float(k[2])
+    k_cross = np.array(
+        [
+            [0.0, -kz, ky],
+            [kz, 0.0, -kx],
+            [-ky, kx, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    s = np.sin(theta)
+    c = np.cos(theta)
+    R = np.eye(3, dtype=np.float64) + s * k_cross + (1.0 - c) * (k_cross @ k_cross)
+    return np.ascontiguousarray(R, dtype=np.float64)
+
+
+def rotmat_to_rodrigues(R: Mat3) -> Vec3:
+    r"""Convert a 3x3 orthonormal rotation matrix to a 3-element Rodrigues angle-axis vector.
+
+    Computes $\theta = \arccos((\operatorname{tr}(\mathbf{R}) - 1) / 2)$ and extracts the unit axis $\mathbf{k}$
+    from the skew-symmetric component:
+
+    $$
+    [\mathbf{k}]_\times = \frac{\mathbf{R} - \mathbf{R}^T}{2 \sin\theta}
+    $$
+
+    Args:
+        R: 3x3 orthonormal rotation matrix.
+
+    Returns:
+        3-element Rodrigues rotation vector $\mathbf{r} = \theta \mathbf{k}$.
+    """
+    mat = np.asarray(R, dtype=np.float64)
+    tr = float(mat[0, 0] + mat[1, 1] + mat[2, 2])
+    cos_theta = float(np.clip((tr - 1.0) / 2.0, -1.0, 1.0))
+    theta = float(np.arccos(cos_theta))
+    if theta < 1e-12:
+        return np.zeros(3, dtype=np.float64)
+    if theta > np.pi - 1e-6:
+        diag = np.array([mat[0, 0], mat[1, 1], mat[2, 2]], dtype=np.float64)
+        best = int(np.argmax(diag))
+        if best == 0:
+            kx = np.sqrt(max(0.0, (mat[0, 0] + 1.0) / 2.0))
+            ky = (mat[0, 1] + mat[1, 0]) / (4.0 * max(kx, 1e-12))
+            kz = (mat[0, 2] + mat[2, 0]) / (4.0 * max(kx, 1e-12))
+        elif best == 1:
+            ky = np.sqrt(max(0.0, (mat[1, 1] + 1.0) / 2.0))
+            kx = (mat[0, 1] + mat[1, 0]) / (4.0 * max(ky, 1e-12))
+            kz = (mat[1, 2] + mat[2, 1]) / (4.0 * max(ky, 1e-12))
+        else:
+            kz = np.sqrt(max(0.0, (mat[2, 2] + 1.0) / 2.0))
+            kx = (mat[0, 2] + mat[2, 0]) / (4.0 * max(kz, 1e-12))
+            ky = (mat[1, 2] + mat[2, 1]) / (4.0 * max(kz, 1e-12))
+        k = np.array([kx, ky, kz], dtype=np.float64)
+        k_norm = np.linalg.norm(k)
+        if k_norm > 1e-12:
+            k /= k_norm
+        return np.ascontiguousarray(theta * k, dtype=np.float64)
+
+    sin_theta = np.sin(theta)
+    kx = (mat[2, 1] - mat[1, 2]) / (2.0 * sin_theta)
+    ky = (mat[0, 2] - mat[2, 0]) / (2.0 * sin_theta)
+    kz = (mat[1, 0] - mat[0, 1]) / (2.0 * sin_theta)
+    r = theta * np.array([kx, ky, kz], dtype=np.float64)
+    return np.ascontiguousarray(r, dtype=np.float64)
+
+
+__all__ = [
+    "CameraIntrinsics",
+    "CameraSpec",
+    "FisheyeIntrinsics",
+    "Intrinsics",
+    "OpenCVIntrinsics",
+    "PinholeIntrinsics",
+    "Pose",
+    "SimpleRadialIntrinsics",
+    "View",
+    "look_at",
+    "rodrigues_to_rotmat",
+    "rotmat_to_rodrigues",
+]
 
 
 def look_at(center: Vec3, target: Vec3, up: Vec3) -> tuple[Mat3, Vec3]:
