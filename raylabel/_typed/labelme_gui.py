@@ -208,12 +208,45 @@ def get_canvas(window: Any) -> Any:
     return canvas
 
 
+def enable_raylabel_canvas_rendering() -> bool:
+    """Patch Labelme Canvas render context so unaccepted propagated shapes are drawn dashed."""
+    if not HAS_QT:
+        return False
+    try:
+        import dataclasses
+
+        import labelme._widgets._canvas as _c  # type: ignore[import-untyped,import-not-found]
+        from PySide6.QtCore import Qt  # type: ignore[import-untyped,import-not-found]
+
+        c_canvas: Any = _c.Canvas
+        if getattr(c_canvas, "_raylabel_patched", False):
+            return True
+
+        _orig_render: Any = getattr(c_canvas, "_render_context", None)
+        if not callable(_orig_render):
+            return False
+
+        def _custom_render_context(self: Any, *, shape: Any, highlighted: bool) -> Any:
+            ctx = _orig_render(self, shape=shape, highlighted=highlighted)
+            flags = getattr(shape, "flags", None)
+            if isinstance(flags, dict) and flags.get("propagated") and not flags.get("accepted"):
+                return dataclasses.replace(cast(Any, ctx), line_style=Qt.PenStyle.DashLine)  # type: ignore[type-var]
+            return ctx
+
+        c_canvas._render_context = _custom_render_context
+        c_canvas._raylabel_patched = True
+        return True
+    except Exception:
+        return False
+
+
 def connect_canvas_signals(
     window: Any,
     on_new_shape: Callable[[], None],
     on_shape_moved: Callable[[], None],
+    on_selection_changed: Callable[[], None] | None = None,
 ) -> bool:
-    """Connect newShape and shapeMoved signals on the window's Canvas."""
+    """Connect newShape, shapeMoved, and selectionChanged signals on the window's Canvas."""
     canvas = get_canvas(window)
     if canvas is None:
         return False
@@ -225,6 +258,10 @@ def connect_canvas_signals(
 
     def _wrap_shape_moved(*args: Any, **kwargs: Any) -> None:
         on_shape_moved()
+
+    def _wrap_sel(*args: Any, **kwargs: Any) -> None:
+        if on_selection_changed is not None:
+            on_selection_changed()
 
     # Connect new shape signal (supports both camelCase and snake_case variants)
     if hasattr(canvas, "new_shape"):
@@ -253,6 +290,21 @@ def connect_canvas_signals(
             connected = True
         except Exception:
             pass
+
+    # Connect selection changed signal
+    if on_selection_changed is not None:
+        if hasattr(canvas, "selection_changed"):
+            try:
+                canvas.selection_changed.connect(_wrap_sel)
+                connected = True
+            except Exception:
+                pass
+        elif hasattr(canvas, "selectionChanged"):
+            try:
+                canvas.selectionChanged.connect(_wrap_sel)
+                connected = True
+            except Exception:
+                pass
 
     return connected
 
@@ -407,6 +459,11 @@ def setup_raylabel_gui_widgets(
     on_delete_linked: Callable[[], None],
     on_clear_all: Callable[[], None],
     on_clear_unedited: Callable[[], None],
+    images_dir: Path | None = None,
+    annotations_dir: Path | None = None,
+    on_accept_selected: Callable[[], None] | None = None,
+    on_accept_all: Callable[[], None] | None = None,
+    on_toggle_auto_accept_on_edit: Callable[[bool], None] | None = None,
 ) -> Any:
     """Initialize Mini-Map dock widget, RayLabel menu, toolbar, and shortcuts."""
     if not HAS_QT:
@@ -417,10 +474,15 @@ def setup_raylabel_gui_widgets(
 
         from raylabel._typed.minimap_widget import OrthophotoMiniMapWidget
 
+        # Ensure canvas render context draws unaccepted propagated shapes with dashed outlines
+        enable_raylabel_canvas_rendering()
+
         # 1. Mini-map Dock Widget
         minimap_widget = OrthophotoMiniMapWidget(
             engine=engine,
             ortho_path=ortho_path,
+            images_dir=images_dir,
+            annotations_dir=annotations_dir,
             parent=window,
         )
         minimap_dock = QtWidgets.QDockWidget("Orthophoto & Overlapping Views", window)
@@ -432,15 +494,40 @@ def setup_raylabel_gui_widgets(
         minimap_widget.image_selected.connect(on_select_view)
 
         # 2. Actions
-        act_auto = QtGui.QAction("Auto-Propagate Mode", window)
-        act_auto.setCheckable(True)
-        act_auto.setChecked(False)
-        act_auto.toggled.connect(on_toggle_auto_propagate)
+        act_auto_prop = QtGui.QAction("Auto-Propagate Mode", window)
+        act_auto_prop.setCheckable(True)
+        act_auto_prop.setChecked(False)
+        act_auto_prop.toggled.connect(on_toggle_auto_propagate)
+
+        act_auto_accept = QtGui.QAction("Auto-Accept on Edit", window)
+        act_auto_accept.setCheckable(True)
+        act_auto_accept.setChecked(False)
+        act_auto_accept.setToolTip(
+            "Automatically accept propagated shapes when manually resized or moved"
+        )
+        if on_toggle_auto_accept_on_edit is not None:
+            act_auto_accept.toggled.connect(on_toggle_auto_accept_on_edit)
 
         act_prop = QtGui.QAction("Propagate Labels to Other Views", window)
         act_prop.setShortcut(QtGui.QKeySequence(Qt.Key.Key_P))
         act_prop.setToolTip("Propagate current labels across overlapping camera views (P)")
         act_prop.triggered.connect(on_propagate)
+
+        act_accept_sel = QtGui.QAction("Accept Propagated Shape (Verified)", window)
+        act_accept_sel.setShortcut(QtGui.QKeySequence(Qt.Key.Key_A))
+        act_accept_sel.setToolTip(
+            "Accept selected propagated shape as verified solid annotation (A)"
+        )
+        if on_accept_selected is not None:
+            act_accept_sel.triggered.connect(on_accept_selected)
+
+        act_accept_all_shapes = QtGui.QAction("Accept All Propagated Shapes on Image", window)
+        act_accept_all_shapes.setShortcut(QtGui.QKeySequence("Shift+A"))
+        act_accept_all_shapes.setToolTip(
+            "Accept all propagated shapes on current image as verified (Shift+A)"
+        )
+        if on_accept_all is not None:
+            act_accept_all_shapes.triggered.connect(on_accept_all)
 
         act_del = QtGui.QAction("Delete Linked Propagated Shapes", window)
         act_del.setShortcut(QtGui.QKeySequence("Shift+Delete"))
@@ -460,8 +547,12 @@ def setup_raylabel_gui_widgets(
             menu_bar = window.menuBar()
             if menu_bar is not None and hasattr(menu_bar, "addMenu"):
                 ray_menu = menu_bar.addMenu("&RayLabel")
-                ray_menu.addAction(act_auto)
+                ray_menu.addAction(act_auto_prop)
+                ray_menu.addAction(act_auto_accept)
+                ray_menu.addSeparator()
                 ray_menu.addAction(act_prop)
+                ray_menu.addAction(act_accept_sel)
+                ray_menu.addAction(act_accept_all_shapes)
                 ray_menu.addAction(act_del)
                 ray_menu.addSeparator()
                 ray_menu.addAction(act_clr_uned)
@@ -471,8 +562,10 @@ def setup_raylabel_gui_widgets(
         if hasattr(window, "addToolBar"):
             toolbar = window.addToolBar("RayLabel")
             toolbar.setObjectName("toolbar_raylabel")
-            toolbar.addAction(act_auto)
+            toolbar.addAction(act_auto_prop)
             toolbar.addAction(act_prop)
+            toolbar.addAction(act_accept_sel)
+            toolbar.addAction(act_accept_all_shapes)
             toolbar.addAction(act_del)
 
         # Initialize mini-map with active image if already loaded

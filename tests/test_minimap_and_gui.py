@@ -15,7 +15,9 @@ from raylabel.annotation.app import AnnotateConfig, RayLabelMainWindow, launch_a
 from raylabel.annotation.raycaster import RaycastingEngine
 from raylabel.annotation.sidecar import (
     PolygonShape,
+    load_or_create_sidecar,
     load_sidecar,
+    resolve_sidecar_path,
     sync_save_sidecar,
 )
 from raylabel.photogrammetry.sample_data import generate_synthetic_drone_dataset
@@ -217,3 +219,182 @@ def test_launch_annotator_headless(tmp_path: Path) -> None:
     )
     exit_code = launch_annotator(config)
     assert exit_code == 0
+
+
+def test_dashed_rendering_context_for_propagated_shapes() -> None:
+    """Verify that unaccepted propagated shapes get DashLine and accepted shapes get SolidLine."""
+    if not HAS_QT:
+        pytest.skip("Qt not available in this test environment")
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from raylabel._typed.labelme_gui import enable_raylabel_canvas_rendering
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    if not enable_raylabel_canvas_rendering():
+        pytest.skip("Labelme canvas rendering could not be patched in this environment")
+
+    try:
+        import labelme._widgets._canvas as _c
+        from labelme._shape import Shape
+    except (ImportError, OSError):
+        pytest.skip("Labelme widgets cannot be imported in this test process (DLL clash)")
+
+    canvas = _c.Canvas()
+    shape_prop = Shape(
+        label="roof",
+        points=np.array([[10.0, 10.0], [50.0, 50.0]]),
+        shape_type="rectangle",
+        flags={"propagated": True},
+    )
+    shape_accepted = Shape(
+        label="roof",
+        points=np.array([[10.0, 10.0], [50.0, 50.0]]),
+        shape_type="rectangle",
+        flags={"propagated": False, "accepted": True},
+    )
+    shape_manual = Shape(
+        label="roof",
+        points=np.array([[10.0, 10.0], [50.0, 50.0]]),
+        shape_type="rectangle",
+        flags={},
+    )
+
+    ctx_prop = canvas._render_context(shape=shape_prop, highlighted=False)
+    ctx_acc = canvas._render_context(shape=shape_accepted, highlighted=False)
+    ctx_man = canvas._render_context(shape=shape_manual, highlighted=False)
+
+    assert ctx_prop.line_style == Qt.PenStyle.DashLine
+    assert ctx_acc.line_style == Qt.PenStyle.SolidLine
+    assert ctx_man.line_style == Qt.PenStyle.SolidLine
+
+
+def test_raylabel_acceptance_and_filter_actions(tmp_path: Path) -> None:
+    """Test 'A' accept selected, 'Shift+A' accept all, auto-accept toggle, and minimap view filter modes."""
+    if not HAS_QT:
+        pytest.skip("Qt not available in this test environment")
+
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    survey_dir = tmp_path / "survey"
+    res = generate_synthetic_drone_dataset(survey_dir, num_images=4, image_size=128)
+
+    engine = RaycastingEngine.from_files(
+        mesh_path=res["mesh"],
+        colmap_dir=res["sparse"],
+    )
+
+    images_dir = res["images"]
+    ann_dir = res["annotations"]
+    images = sorted(images_dir.glob("*.jpg"))
+
+    window = RayLabelMainWindow(
+        engine=engine,
+        images_dir=images_dir,
+        annotations_dir=ann_dir,
+        ortho_path=None,
+        task_type="segmentation",
+    )
+
+    # 1. Test auto-accept toggle
+    assert not window.auto_accept_on_edit
+    window.toggle_auto_accept_on_edit(True)
+    assert window.auto_accept_on_edit
+    window.toggle_auto_accept_on_edit(False)
+    assert not window.auto_accept_on_edit
+
+    # 2. Add sample shapes into canvas and test accept actions
+    class MockShapeLive:
+        def __init__(self, label: str, propagated: bool) -> None:
+            self.label = label
+            self.shape_type = "polygon"
+            self.points = [[10.0, 10.0], [40.0, 10.0], [40.0, 40.0], [10.0, 40.0]]
+            self.flags = {"propagated": True} if propagated else {}
+            self.other_data = {"raylabel": {"link_id": "test_link_123"}}
+
+    s1 = MockShapeLive("roof", propagated=True)
+    s2 = MockShapeLive("panel", propagated=True)
+    s3 = MockShapeLive("chimney", propagated=False)
+
+    canvas = getattr(window, "canvas", None)
+    if canvas is not None:
+        canvas.shapes = [s1, s2, s3]
+        canvas.selectedShape = s1
+
+        # Test accept selected shape ('A')
+        window.accept_selected_shape()
+        assert not s1.flags.get("propagated")
+        assert s1.flags.get("accepted")
+
+        # Test accept all shapes ('Shift+A')
+        window.accept_all_propagated_shapes()
+        assert not s2.flags.get("propagated")
+        assert s2.flags.get("accepted")
+
+    # 3. Test mini-map dropdown filter modes
+    minimap = window._minimap_widget
+    if minimap is not None:
+        first_img = images[0].name
+        minimap.set_active_image(first_img)
+
+        # Write sidecars with known states
+        # img 1: has propagated shape
+        sc1 = load_or_create_sidecar(ann_dir / f"{images[1].stem}.json", images[1], 128, 128)
+        sc1.polygons = [
+            PolygonShape(
+                label="roof",
+                points=np.array([[20.0, 20.0], [50.0, 20.0], [50.0, 50.0], [20.0, 50.0]]),
+                flags={"propagated": True},
+                link_id="link_filter_abc",
+            )
+        ]
+        sync_save_sidecar(
+            sc1, ann_dir / f"{images[1].stem}.json", images_dir=images_dir, annotations_dir=ann_dir
+        )
+
+        # img 2: has accepted/manual shape
+        sc2 = load_or_create_sidecar(ann_dir / f"{images[2].stem}.json", images[2], 128, 128)
+        sc2.polygons = [
+            PolygonShape(
+                label="roof",
+                points=np.array([[20.0, 20.0], [50.0, 20.0], [50.0, 50.0], [20.0, 50.0]]),
+                flags={"accepted": True},
+            )
+        ]
+        sync_save_sidecar(
+            sc2, ann_dir / f"{images[2].stem}.json", images_dir=images_dir, annotations_dir=ann_dir
+        )
+
+        # Filter mode: All Views
+        minimap.set_filter_mode("All Views")
+        assert minimap.filter_mode == "All Views"
+        n_all = len(minimap.overlapping_views)
+        assert n_all >= 1
+
+        # Filter mode: Has Propagated Labels
+        minimap.set_filter_mode("Has Propagated Labels")
+        assert minimap.filter_mode == "Has Propagated Labels"
+        for vname, _ in minimap.overlapping_views:
+            sc_path = resolve_sidecar_path(vname, images_dir, ann_dir)
+            if sc_path.is_file():
+                sc = load_sidecar(sc_path)
+                assert any(p.propagated and not p.accepted for p in sc.polygons)
+
+        # Filter mode: Has Any Labels
+        minimap.set_filter_mode("Has Any Labels")
+        assert minimap.filter_mode == "Has Any Labels"
+
+        # Filter mode: Overlap With Selected Feature (matching link_id)
+        minimap.update_selected_feature(points=None, link_id="link_filter_abc")
+        minimap.set_filter_mode("Overlap With Selected Feature")
+        assert minimap.filter_mode == "Overlap With Selected Feature"
+        matching_names = [vname for vname, _ in minimap.overlapping_views]
+        assert images[1].name in matching_names or images[1].stem in matching_names

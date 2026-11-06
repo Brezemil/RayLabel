@@ -217,23 +217,32 @@ pixi run raylabel propagate --odm-dir data/odm_survey --split-file data/odm_surv
 #### Interactive Orthophoto Mini-Map Dock Widget
 
 When running `raylabel annotate`, RayLabel extends Labelme with a dedicated, interactive **Orthophoto Mini-Map** dock widget located on the right side of the canvas:
-- **Orthophoto Backdrop & Real-Time Footprints:** Renders the georeferenced orthophoto backdrop centered around the active UAV camera, displaying the active view footprint boundary in bright cyan, optical centers, and boundaries of all overlapping perspective images.
+- **Orthophoto Backdrop & Real-Time Footprints:** Renders the georeferenced orthophoto backdrop centered around the active UAV camera, displaying the active view footprint boundary in bright cyan, optical centers, and boundaries of candidate overlapping perspective images.
+- **Dropdown View Filter (`All Views` / `Has Propagated Labels` / `Has Any Labels` / `Has No Labels` / `Overlap With Selected Feature`):**
+  - *All Views*: Displays outlines of all overlapping camera frustums and cycles through all overlapping frames.
+  - *Has Propagated Labels*: Filters the mini-map to show and cycle through only candidate views that contain unaccepted propagated shapes awaiting review.
+  - *Has Any Labels*: Displays only views with existing annotations.
+  - *Has No Labels*: Displays only completely unannotated frames to assist in rapid data completion.
+  - *Overlap With Selected Feature*: Instantly filters candidate camera outlines to only those views that physically observe the specific bounding box or polygon currently selected on the canvas (via 3D raycast visibility and shared `link_id`), allowing you to scroll through and audit all candidate views for that specific feature.
 - **`Ctrl + MouseWheel`:** Smoothly zooms into or out of the orthophoto overview.
 - **`Ctrl + LeftDrag` or `Middle-Click Drag`:** Pans the mini-map viewport across the terrain.
-- **Plain `MouseWheel` (without Ctrl):** Cycles through layers of overlapping camera views, highlighting each candidate view in yellow and displaying an on-screen HUD badge with the image name and overlap percentage.
+- **Plain `MouseWheel` (without Ctrl):** Cycles through candidate layers matching the active filter, highlighting each candidate view in yellow and displaying an on-screen HUD badge with the image name, filter mode, and overlap percentage.
 - **Direct View Switching:** Left-clicking any overlapping camera border, center dot, or highlighted layer badge immediately loads and switches to that raw UAV image in Labelme.
 - **Explicit Orthophoto Path (`--ortho`):** RayLabel automatically discovers `odm_orthophoto/odm_orthophoto.tif` within `--odm-dir`. You can also pass `--ortho <path>` to specify a custom orthophoto GeoTIFF.
 
-#### In-GUI Label Propagation Controls & Shortcuts
+#### In-GUI Label Propagation Controls & Verification Shortcuts
 
 RayLabel connects directly to Labelme canvas events and provides toolbar actions and menu items for fluid multi-view labeling:
+- **Dashed Outlines for Propagated Shapes:** All propagated shapes are rendered on the canvas with distinct dashed lines (`Qt.PenStyle.DashLine`), immediately distinguishing them from manual or verified annotations.
+- **Accept Propagated Shape (`A`):** Press `A` (or click **RayLabel -> Accept Propagated Shape**) to accept the selected propagated shape as verified, instantly transitioning its outline from dashed to solid and atomically saving the updated sidecar (`flags.propagated = False`, `flags.accepted = True`).
+- **Accept All on Active Image (`Shift+A`):** Press `Shift+A` to accept all propagated shapes on the currently displayed raw UAV image.
+- **Toggleable Auto-Accept on Edit:** By default, dragging or resizing a propagated shape tracks human modification (`flags.edited = True`) while preserving its dashed outline until explicitly accepted via `A` or `Shift+A`. Enabling **RayLabel -> Auto-Accept on Edit** automatically marks any modified shape as a verified, solid annotation upon edit.
 - **Automatic & On-Demand Propagation (`P`):** Creating or editing a shape immediately propagates it to overlapping views when **Auto-Propagate Mode** is toggled on. You can also press `P` (or click **Propagate Now**) at any time to propagate labels on the active view.
-- **Auto-Propagate Toggle:** Toggleable via the toolbar button or **RayLabel -> Auto-Propagate Mode** menu item.
 - **Delete Linked Propagated (`Shift+Delete`):** Deletes the selected shape and automatically removes all associated propagated copies across every sidecar file in the dataset using its unique `link_id`.
 - **Clear All Propagated Shapes:**
-  - *Clear All Propagated Shapes*: Removes all propagated annotations across the entire dataset.
-  - *Clear Only Unedited Propagated Shapes*: Removes only unedited propagated shapes while preserving any propagated shapes that you have manually adjusted (`flags.edited = True`).
-- **Human Modification Tracking:** Any manual adjustment to a propagated shape automatically sets `flags.edited = True`, preventing downstream automated sweeps from overwriting verified user corrections.
+  - *Clear All Propagated Shapes*: Removes all unaccepted propagated annotations across the entire dataset (user-accepted shapes are preserved).
+  - *Clear Only Unedited Propagated Shapes*: Removes only unedited propagated shapes while preserving any shapes that you have manually adjusted (`flags.edited = True`) or accepted (`flags.accepted = True`).
+- **Decoupled Lightly SSL Architecture:** Self-supervised pretraining (`raylabel train-ssl`) and offline active learning audits (`raylabel prelabel`, `raylabel audit-labels`) are kept strictly decoupled as CLI commands rather than embedding heavy PyTorch CUDA training loops into the desktop Qt event loop. This architecture prevents GUI thread freezing, avoids CUDA/PySide6 memory bloat, and eliminates Windows DLL collisions while maintaining maximum annotator responsiveness.
 
 #### Labelme Sidecar Output: Polygon Segmentation (`img_001.json`)
 

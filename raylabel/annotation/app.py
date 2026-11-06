@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
+
 from raylabel._typed.labelme_gui import (
     LabelmeMainWindow,
     QApplication,
@@ -30,6 +32,7 @@ from raylabel.annotation.raycaster import (
     propagate_dataset,
 )
 from raylabel.annotation.sidecar import (
+    PolygonShape,
     TaskType,
     clear_propagated_shapes,
     discover_sidecar_paths,
@@ -125,6 +128,7 @@ class RayLabelMainWindow(LabelmeMainWindow):
         self.ortho_path = ortho_path
         self.task_type = task_type
         self.auto_propagate_enabled: bool = False
+        self.auto_accept_on_edit: bool = False
         self._minimap_widget: Any = None
 
         super().__init__(
@@ -140,6 +144,7 @@ class RayLabelMainWindow(LabelmeMainWindow):
             self,
             on_new_shape=self._on_shape_action,
             on_shape_moved=self._on_shape_action,
+            on_selection_changed=self._on_selection_changed,
         )
 
     def _setup_raylabel_ui(self) -> None:
@@ -154,6 +159,11 @@ class RayLabelMainWindow(LabelmeMainWindow):
             on_delete_linked=self.delete_selected_linked_shapes,
             on_clear_all=lambda: self.clear_propagated_shapes_dataset(only_unedited=False),
             on_clear_unedited=lambda: self.clear_propagated_shapes_dataset(only_unedited=True),
+            images_dir=self.images_dir,
+            annotations_dir=self.annotations_dir,
+            on_accept_selected=self.accept_selected_shape,
+            on_accept_all=self.accept_all_propagated_shapes,
+            on_toggle_auto_accept_on_edit=self.toggle_auto_accept_on_edit,
         )
 
     def _select_image_by_name(self, image_name: str) -> None:
@@ -196,6 +206,99 @@ class RayLabelMainWindow(LabelmeMainWindow):
         msg = f"RayLabel: Auto-propagate {'ON' if enabled else 'OFF'}"
         self._show_status(msg)
 
+    def toggle_auto_accept_on_edit(self, enabled: bool) -> None:
+        self.auto_accept_on_edit = bool(enabled)
+        msg = f"RayLabel: Auto-accept on edit {'ON' if enabled else 'OFF'}"
+        self._show_status(msg)
+
+    def accept_selected_shape(self) -> None:
+        """Accept currently selected propagated shape as verified (shortcut 'A')."""
+        shape = get_selected_canvas_shape(self)
+        if shape is None:
+            self._show_status(
+                "RayLabel: No shape selected to accept (select a shape or press Shift+A)"
+            )
+            return
+
+        flags_raw: Any = getattr(shape, "flags", None)
+        if not isinstance(flags_raw, dict):
+            flags_raw = {}
+            shape.flags = flags_raw
+
+        flags_dict = cast(dict[str, Any], flags_raw)
+        label = str(getattr(shape, "label", "shape"))
+        flags_dict["propagated"] = False
+        flags_dict["accepted"] = True
+        flags_dict["edited"] = True
+
+        refresh_canvas_window(self)
+        self._save_active_canvas_to_sidecar()
+        self._show_status(f"RayLabel: Accepted shape '{label}' as verified solid annotation")
+        if self._minimap_widget is not None and hasattr(self._minimap_widget, "refresh_filter"):
+            self._minimap_widget.refresh_filter()
+
+    def accept_all_propagated_shapes(self) -> None:
+        """Accept all propagated shapes on the current image as verified (shortcut 'Shift+A')."""
+        shapes = get_canvas_shapes(self)
+        count = 0
+        for s in shapes:
+            flags_raw: Any = getattr(s, "flags", None)
+            if isinstance(flags_raw, dict):
+                flags_dict = cast(dict[str, Any], flags_raw)
+                if bool(flags_dict.get("propagated")):
+                    flags_dict["propagated"] = False
+                    flags_dict["accepted"] = True
+                    flags_dict["edited"] = True
+                    count += 1
+
+        if count > 0:
+            refresh_canvas_window(self)
+            self._save_active_canvas_to_sidecar()
+            self._show_status(f"RayLabel: Accepted {count} propagated shape(s) on active image")
+            if self._minimap_widget is not None and hasattr(self._minimap_widget, "refresh_filter"):
+                self._minimap_widget.refresh_filter()
+        else:
+            self._show_status("RayLabel: No unaccepted propagated shapes on current image")
+
+    def _on_selection_changed(self) -> None:
+        shape = get_selected_canvas_shape(self)
+        if shape is not None and self._minimap_widget is not None:
+            poly = extract_polygon_shape(shape)
+            if poly is not None and hasattr(self._minimap_widget, "update_selected_feature"):
+                pts = np.asarray(poly.points, dtype=np.float64)
+                self._minimap_widget.update_selected_feature(points=pts, link_id=poly.link_id)
+        elif self._minimap_widget is not None and hasattr(
+            self._minimap_widget, "update_selected_feature"
+        ):
+            self._minimap_widget.update_selected_feature(points=None, link_id=None)
+
+    def _save_active_canvas_to_sidecar(self) -> None:
+        """Persist current canvas shapes to disk."""
+        active_path_str = get_active_image_path(self)
+        if not active_path_str:
+            return
+        active_path = Path(active_path_str)
+        sidecar_path = resolve_sidecar_path(
+            active_path.name,
+            images_dir=self.images_dir,
+            annotations_dir=self.annotations_dir,
+        )
+        canvas_shapes = get_canvas_shapes(self)
+        poly_shapes: list[PolygonShape] = []
+        for s in canvas_shapes:
+            p = extract_polygon_shape(s)
+            if p is not None:
+                poly_shapes.append(p)
+
+        sidecar_data = load_or_create_sidecar(sidecar_path, active_path, 0, 0)
+        sidecar_data.polygons = poly_shapes
+        sync_save_sidecar(
+            sidecar=sidecar_data,
+            primary_path=sidecar_path,
+            images_dir=self.images_dir,
+            annotations_dir=self.annotations_dir,
+        )
+
     def _show_status(self, msg: str) -> None:
         show_status_message(self, msg)
         logger.info(msg)
@@ -213,6 +316,13 @@ class RayLabelMainWindow(LabelmeMainWindow):
             ):
                 flags_dict = cast(dict[str, bool], shape.flags)
                 flags_dict["edited"] = True
+                if self.auto_accept_on_edit:
+                    flags_dict["propagated"] = False
+                    flags_dict["accepted"] = True
+
+        if self.auto_accept_on_edit:
+            refresh_canvas_window(self)
+            self._save_active_canvas_to_sidecar()
 
         if not self.auto_propagate_enabled:
             return

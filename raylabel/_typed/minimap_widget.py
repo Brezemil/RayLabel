@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 from shapely.geometry import Polygon as ShapelyPolygon  # type: ignore[import-untyped]
@@ -43,22 +43,34 @@ if HAS_QT:
         QPixmap,
         QPolygonF,
     )
-    from PySide6.QtWidgets import QWidget  # type: ignore[import-untyped,import-not-found]
+    from PySide6.QtWidgets import QComboBox, QWidget  # type: ignore[import-untyped,import-not-found]
 
     class OrthophotoMiniMapWidget(QWidget):  # type: ignore[misc]
         """Interactive dock widget displaying zoomed orthophoto and overlapping camera views."""
 
         image_selected = Signal(str)
 
+        FILTER_MODES: ClassVar[list[str]] = [
+            "All Views",
+            "Has Propagated Labels",
+            "Has Any Labels",
+            "Has No Labels",
+            "Overlap With Selected Feature",
+        ]
+
         def __init__(
             self,
             engine: RaycastingEngine,
             ortho_path: Path | None = None,
+            images_dir: Path | None = None,
+            annotations_dir: Path | None = None,
             parent: QWidget | None = None,
         ) -> None:
             super().__init__(parent)
             self.engine = engine
             self.ortho_path = ortho_path
+            self.images_dir = images_dir
+            self.annotations_dir = annotations_dir
             self.active_image: str | None = None
             self.zoom_factor: float = 1.0
             self.pan_offset: QPointF = QPointF(0.0, 0.0)
@@ -66,7 +78,12 @@ if HAS_QT:
 
             self._view_footprints: dict[str, ViewFootprintInfo] = {}
             self._shapely_polygons: dict[str, ShapelyPolygon] = {}
-            self._overlapping_views: list[tuple[str, float]] = []  # (name, overlap_pct)
+            self._all_overlapping_views: list[tuple[str, float]] = []
+            self._overlapping_views: list[tuple[str, float]] = []  # filtered (name, overlap_pct)
+            self._filter_mode: str = "All Views"
+            self._selected_feature_points: np.ndarray | None = None
+            self._selected_feature_link_id: str | None = None
+
             self._ortho_pixmap: QPixmap | None = None
             self._ortho_extent: tuple[float, float, float, float] | None = None
 
@@ -78,8 +95,19 @@ if HAS_QT:
             self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             self.setMouseTracking(True)
 
+            self.filter_combo = QComboBox(self)
+            self.filter_combo.addItems(self.FILTER_MODES)
+            self.filter_combo.setToolTip("Filter overlapping camera views shown on the mini-map")
+            self.filter_combo.currentIndexChanged.connect(self._on_filter_changed)
+
             self._init_orthophoto()
             self._init_footprints()
+
+        def resizeEvent(self, event: Any) -> None:  # noqa: N802
+            super().resizeEvent(event)
+            if hasattr(self, "filter_combo"):
+                combo_w = min(260, max(self.width() - 16, 120))
+                self.filter_combo.setGeometry(8, 8, combo_w, 26)
 
         def _init_orthophoto(self) -> None:
             """Load orthophoto backdrop into QPixmap if available."""
@@ -177,8 +205,8 @@ if HAS_QT:
             self.cycle_layer_index = 0
             self.pan_offset = QPointF(0.0, 0.0)
 
-            # Recompute overlapping views
-            self._overlapping_views.clear()
+            # Recompute all overlapping views
+            self._all_overlapping_views.clear()
             act_geom = self._shapely_polygons.get(resolved)
             act_area = float(act_geom.area) if act_geom is not None else 0.0
 
@@ -191,12 +219,170 @@ if HAS_QT:
                             inter_area = float(act_geom.intersection(other_geom).area)
                             pct = (inter_area / act_area) * 100.0
                             if pct >= 0.1:
-                                self._overlapping_views.append((other_name, pct))
+                                self._all_overlapping_views.append((other_name, pct))
                     except Exception:
                         pass
                 # Sort overlapping descending by overlap percentage
-                self._overlapping_views.sort(key=lambda x: x[1], reverse=True)
+                self._all_overlapping_views.sort(key=lambda x: x[1], reverse=True)
 
+            self._apply_filter()
+            self.update()
+
+        def _on_filter_changed(self, index: int) -> None:
+            if 0 <= index < len(self.FILTER_MODES):
+                self._filter_mode = self.FILTER_MODES[index]
+                self._apply_filter()
+                self.update()
+
+        @property
+        def filter_mode(self) -> str:
+            return self._filter_mode
+
+        def set_filter_mode(self, mode: str) -> None:
+            """Programmatically change active view filter."""
+            self._filter_mode = mode
+            if hasattr(self, "filter_combo"):
+                for idx in range(self.filter_combo.count()):
+                    if self.filter_combo.itemText(idx) == mode:
+                        self.filter_combo.setCurrentIndex(idx)
+                        break
+            self._apply_filter()
+            self.update()
+
+        def _get_sidecar(self, name: str) -> Any:
+            if self.images_dir is None:
+                return None
+            try:
+                from raylabel.annotation.sidecar import load_sidecar, resolve_sidecar_path
+
+                p = resolve_sidecar_path(name, self.images_dir, self.annotations_dir)
+                if p.is_file():
+                    return load_sidecar(p)
+            except Exception:
+                pass
+            return None
+
+        def _view_has_propagated_labels(self, name: str) -> bool:
+            sc = self._get_sidecar(name)
+            if sc is None:
+                return False
+            for p in getattr(sc, "polygons", []):
+                if getattr(p, "propagated", False) and not getattr(p, "accepted", False):
+                    return True
+            return False
+
+        def _view_has_any_labels(self, name: str) -> bool:
+            sc = self._get_sidecar(name)
+            if sc is None:
+                return False
+            return bool(
+                len(getattr(sc, "polygons", [])) > 0 or len(getattr(sc, "other_shapes", [])) > 0
+            )
+
+        def _compute_feature_overlapping_views(self) -> set[str]:
+            matching: set[str] = set()
+            # 1. Match views that already contain this shape's link_id
+            if self._selected_feature_link_id:
+                for name, _ in self._all_overlapping_views:
+                    sc = self._get_sidecar(name)
+                    if sc is not None:
+                        for p in getattr(sc, "polygons", []):
+                            if getattr(p, "link_id", None) == self._selected_feature_link_id:
+                                matching.add(name)
+                                break
+
+            # 2. Match views that physically cover this feature via 3D raycasting
+            if (
+                self._selected_feature_points is not None
+                and self.active_image is not None
+                and self.active_image in self.engine.views
+            ):
+                act_v = self.engine.views[self.active_image]
+                pts = np.asarray(self._selected_feature_points, dtype=np.float64)
+                if len(pts) >= 2:
+                    if len(pts) == 2:
+                        x0, y0 = float(pts[0][0]), float(pts[0][1])
+                        x1, y1 = float(pts[1][0]), float(pts[1][1])
+                        sample_pts = np.array(
+                            [
+                                [x0, y0],
+                                [0.5 * (x0 + x1), y0],
+                                [x1, y0],
+                                [x1, 0.5 * (y0 + y1)],
+                                [x1, y1],
+                                [0.5 * (x0 + x1), y1],
+                                [x0, y1],
+                                [x0, 0.5 * (y0 + y1)],
+                                [0.5 * (x0 + x1), 0.5 * (y0 + y1)],
+                            ],
+                            dtype=np.float64,
+                        )
+                    else:
+                        sample_pts = pts
+
+                    try:
+                        pts_3d, hit = self.engine.raycast_pixels(act_v, sample_pts)
+                        hit_mask = np.asarray(hit, dtype=bool)
+                        if int(np.count_nonzero(hit_mask)) >= 1:
+                            hit_3d = pts_3d[hit_mask]
+                            for name, _ in self._all_overlapping_views:
+                                target_v = self.engine.views.get(name)
+                                if target_v is not None:
+                                    _, vis, _ = self.engine.project_and_test_visibility(
+                                        target_v, hit_3d
+                                    )
+                                    if int(np.count_nonzero(vis)) >= 1:
+                                        matching.add(name)
+                    except Exception:
+                        pass
+            return matching
+
+        def _apply_filter(self) -> None:
+            if self._filter_mode == "All Views":
+                self._overlapping_views = list(self._all_overlapping_views)
+            elif self._filter_mode == "Has Propagated Labels":
+                filtered: list[tuple[str, float]] = []
+                for name, pct in self._all_overlapping_views:
+                    if self._view_has_propagated_labels(name):
+                        filtered.append((name, pct))
+                self._overlapping_views = filtered
+            elif self._filter_mode == "Has Any Labels":
+                filtered = []
+                for name, pct in self._all_overlapping_views:
+                    if self._view_has_any_labels(name):
+                        filtered.append((name, pct))
+                self._overlapping_views = filtered
+            elif self._filter_mode == "Has No Labels":
+                filtered = []
+                for name, pct in self._all_overlapping_views:
+                    if not self._view_has_any_labels(name):
+                        filtered.append((name, pct))
+                self._overlapping_views = filtered
+            elif self._filter_mode == "Overlap With Selected Feature":
+                filtered = []
+                matching_names = self._compute_feature_overlapping_views()
+                for name, pct in self._all_overlapping_views:
+                    if name in matching_names:
+                        filtered.append((name, pct))
+                self._overlapping_views = filtered
+
+            if self.cycle_layer_index > len(self._overlapping_views):
+                self.cycle_layer_index = 0
+
+        def update_selected_feature(self, points: Any = None, link_id: str | None = None) -> None:
+            """Update selected shape geometry for feature overlap filtering."""
+            if points is not None:
+                self._selected_feature_points = np.asarray(points, dtype=np.float64)
+            else:
+                self._selected_feature_points = None
+            self._selected_feature_link_id = link_id
+            if self._filter_mode == "Overlap With Selected Feature":
+                self._apply_filter()
+                self.update()
+
+        def refresh_filter(self) -> None:
+            """Recompute filtered overlapping views when sidecar states change."""
+            self._apply_filter()
             self.update()
 
         def _get_viewport_bounds(self) -> tuple[float, float, float, float]:
@@ -391,8 +577,8 @@ if HAS_QT:
                     painter.drawEllipse(QPointF(acx_px, acy_px), 6.5, 6.5)
 
             # 5. Top Overlay HUD Banner
-            banner_h = 50.0
-            banner_rect = QRectF(8.0, 8.0, float(w - 16), banner_h)
+            banner_h = 46.0
+            banner_rect = QRectF(8.0, 38.0, float(w - 16), banner_h)
             self._banner_rect = banner_rect
 
             painter.setPen(QPen(QColor(100, 116, 139, 160), 1))
@@ -403,17 +589,18 @@ if HAS_QT:
             if highlighted_name is not None:
                 pct = self._overlapping_views[self.cycle_layer_index - 1][1]
                 painter.setPen(QColor(245, 158, 11))  # amber
-                line1 = f"Layer [{self.cycle_layer_index}/{len(self._overlapping_views)}]: {Path(highlighted_name).name} ({pct:.1f}% overlap)"
+                prefix = f"[{self._filter_mode}] " if self._filter_mode != "All Views" else ""
+                line1 = f"{prefix}Layer [{self.cycle_layer_index}/{len(self._overlapping_views)}]: {Path(highlighted_name).name} ({pct:.1f}% overlap)"
                 painter.drawText(
-                    QRectF(16.0, 12.0, float(w - 32), 20.0),
+                    QRectF(16.0, 42.0, float(w - 32), 18.0),
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                     line1,
                 )
                 painter.setFont(QFont("Segoe UI", 8))
                 painter.setPen(QColor(203, 213, 225))  # slate-300
-                line2 = "Click banner or press Enter to switch to this image"
+                line2 = "Click banner, press Enter, or click dot to switch to this image"
                 painter.drawText(
-                    QRectF(16.0, 32.0, float(w - 32), 18.0),
+                    QRectF(16.0, 62.0, float(w - 32), 16.0),
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                     line2,
                 )
@@ -422,16 +609,24 @@ if HAS_QT:
                 painter.setPen(QColor(16, 185, 129))  # green
                 line1 = f"Active: {act_label}"
                 painter.drawText(
-                    QRectF(16.0, 12.0, float(w - 32), 20.0),
+                    QRectF(16.0, 42.0, float(w - 32), 18.0),
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                     line1,
                 )
                 painter.setFont(QFont("Segoe UI", 8))
                 painter.setPen(QColor(148, 163, 184))  # slate-400
                 n_over = len(self._overlapping_views)
-                line2 = f"{n_over} overlapping views | Scroll: cycle layers | Ctrl+Scroll: zoom"
+                if (
+                    self._filter_mode == "Overlap With Selected Feature"
+                    and not self._overlapping_views
+                ):
+                    line2 = "Feature filter: select a shape on canvas to filter views"
+                elif self._filter_mode != "All Views":
+                    line2 = f"Filter: {self._filter_mode} ({n_over} views) | Scroll: cycle"
+                else:
+                    line2 = f"{n_over} overlapping views | Scroll: cycle layers | Ctrl+Scroll: zoom"
                 painter.drawText(
-                    QRectF(16.0, 32.0, float(w - 32), 18.0),
+                    QRectF(16.0, 62.0, float(w - 32), 16.0),
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                     line2,
                 )
@@ -537,11 +732,22 @@ else:
         image_selected: Any = None
         cycle_layer_index: int = 0
         active_image: str | None = None
+        filter_mode: str = "All Views"
+        filter_combo: Any = None
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             pass
 
         def set_active_image(self, image_name: str) -> None:
+            pass
+
+        def set_filter_mode(self, mode: str) -> None:
+            pass
+
+        def update_selected_feature(self, points: Any = None, link_id: str | None = None) -> None:
+            pass
+
+        def refresh_filter(self) -> None:
             pass
 
         @property

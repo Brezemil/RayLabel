@@ -82,6 +82,10 @@ class PolygonShape:
     def edited(self) -> bool:
         return bool(self.flags.get("edited", False))
 
+    @property
+    def accepted(self) -> bool:
+        return bool(self.flags.get("accepted", False))
+
     def ring_points(self) -> Points2D:
         if self.shape_type == "rectangle" or len(self.points) == 2:
             return bbox_to_ring_points(self.points)
@@ -285,7 +289,7 @@ def group_id_for_link(link_id: str) -> int:
 def merge_propagated(sidecar: Sidecar, link_id: str, shapes: list[PolygonShape]) -> int:
     """Replace previously propagated shapes of ``link_id`` with ``shapes``.
 
-    Manual (non-propagated) shapes are never touched, even if they share the link id.
+    Manual, edited, or user-accepted shapes are never touched, even if they share the link id.
 
     Returns:
         Number of shapes removed.
@@ -293,7 +297,7 @@ def merge_propagated(sidecar: Sidecar, link_id: str, shapes: list[PolygonShape])
     keep: list[PolygonShape] = []
     removed = 0
     for p in sidecar.polygons:
-        if p.propagated and p.link_id == link_id:
+        if p.propagated and not p.accepted and not p.edited and p.link_id == link_id:
             removed += 1
         else:
             keep.append(p)
@@ -565,7 +569,7 @@ def clear_propagated_shapes(sidecar: Sidecar, only_unedited: bool = False) -> in
         sidecar: Sidecar document to modify.
         only_unedited: If True, only removes propagated shapes that have not been
             manually edited (flags['edited'] is False or missing). If False,
-            removes all propagated shapes.
+            removes all propagated shapes that have not been explicitly accepted.
 
     Returns:
         Number of removed shapes.
@@ -574,7 +578,7 @@ def clear_propagated_shapes(sidecar: Sidecar, only_unedited: bool = False) -> in
     removed = 0
     for poly in sidecar.polygons:
         if poly.propagated:
-            if only_unedited and poly.edited:
+            if poly.accepted or (only_unedited and poly.edited):
                 kept.append(poly)
             else:
                 removed += 1
