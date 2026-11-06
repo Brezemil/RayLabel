@@ -229,8 +229,14 @@ def enable_raylabel_canvas_rendering() -> bool:
         def _custom_render_context(self: Any, *, shape: Any, highlighted: bool) -> Any:
             ctx = _orig_render(self, shape=shape, highlighted=highlighted)
             flags = getattr(shape, "flags", None)
-            if isinstance(flags, dict) and flags.get("propagated") and not flags.get("accepted"):
-                return dataclasses.replace(cast(Any, ctx), line_style=Qt.PenStyle.DashLine)  # type: ignore[type-var]
+            if isinstance(flags, dict):
+                is_candidate = (
+                    bool(flags.get("propagated"))
+                    or bool(flags.get("prelabeled"))
+                    or bool(flags.get("audit_fn_candidate"))
+                )
+                if is_candidate and not bool(flags.get("accepted")):
+                    return dataclasses.replace(cast(Any, ctx), line_style=Qt.PenStyle.DashLine)  # type: ignore[type-var]
             return ctx
 
         c_canvas._render_context = _custom_render_context

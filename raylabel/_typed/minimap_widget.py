@@ -267,7 +267,13 @@ if HAS_QT:
             if sc is None:
                 return False
             for p in getattr(sc, "polygons", []):
-                if getattr(p, "propagated", False) and not getattr(p, "accepted", False):
+                flags = getattr(p, "flags", {})
+                is_candidate = (
+                    getattr(p, "propagated", False)
+                    or bool(flags.get("prelabeled", False))
+                    or bool(flags.get("audit_fn_candidate", False))
+                )
+                if is_candidate and not getattr(p, "accepted", False):
                     return True
             return False
 

@@ -323,10 +323,12 @@ def test_raylabel_acceptance_and_filter_actions(tmp_path: Path) -> None:
     s1 = MockShapeLive("roof", propagated=True)
     s2 = MockShapeLive("panel", propagated=True)
     s3 = MockShapeLive("chimney", propagated=False)
+    s4 = MockShapeLive("turbine", propagated=False)
+    s4.flags = {"prelabeled": True}
 
     canvas = getattr(window, "canvas", None)
     if canvas is not None:
-        canvas.shapes = [s1, s2, s3]
+        canvas.shapes = [s1, s2, s3, s4]
         canvas.selectedShape = s1
 
         # Test accept selected shape ('A')
@@ -334,7 +336,13 @@ def test_raylabel_acceptance_and_filter_actions(tmp_path: Path) -> None:
         assert not s1.flags.get("propagated")
         assert s1.flags.get("accepted")
 
-        # Test accept all shapes ('Shift+A')
+        # Test accept prelabeled shape ('A')
+        canvas.selectedShape = s4
+        window.accept_selected_shape()
+        assert not s4.flags.get("prelabeled")
+        assert s4.flags.get("accepted")
+
+        # Test accept all candidate shapes ('Shift+A')
         window.accept_all_propagated_shapes()
         assert not s2.flags.get("propagated")
         assert s2.flags.get("accepted")

@@ -228,6 +228,8 @@ class RayLabelMainWindow(LabelmeMainWindow):
         flags_dict = cast(dict[str, Any], flags_raw)
         label = str(getattr(shape, "label", "shape"))
         flags_dict["propagated"] = False
+        flags_dict["prelabeled"] = False
+        flags_dict["audit_fn_candidate"] = False
         flags_dict["accepted"] = True
         flags_dict["edited"] = True
 
@@ -245,8 +247,15 @@ class RayLabelMainWindow(LabelmeMainWindow):
             flags_raw: Any = getattr(s, "flags", None)
             if isinstance(flags_raw, dict):
                 flags_dict = cast(dict[str, Any], flags_raw)
-                if bool(flags_dict.get("propagated")):
+                is_candidate = (
+                    bool(flags_dict.get("propagated"))
+                    or bool(flags_dict.get("prelabeled"))
+                    or bool(flags_dict.get("audit_fn_candidate"))
+                )
+                if is_candidate and not bool(flags_dict.get("accepted")):
                     flags_dict["propagated"] = False
+                    flags_dict["prelabeled"] = False
+                    flags_dict["audit_fn_candidate"] = False
                     flags_dict["accepted"] = True
                     flags_dict["edited"] = True
                     count += 1
@@ -254,11 +263,13 @@ class RayLabelMainWindow(LabelmeMainWindow):
         if count > 0:
             refresh_canvas_window(self)
             self._save_active_canvas_to_sidecar()
-            self._show_status(f"RayLabel: Accepted {count} propagated shape(s) on active image")
+            self._show_status(
+                f"RayLabel: Accepted {count} candidate/propagated shape(s) on active image"
+            )
             if self._minimap_widget is not None and hasattr(self._minimap_widget, "refresh_filter"):
                 self._minimap_widget.refresh_filter()
         else:
-            self._show_status("RayLabel: No unaccepted propagated shapes on current image")
+            self._show_status("RayLabel: No unaccepted candidate shapes on current image")
 
     def _on_selection_changed(self) -> None:
         shape = get_selected_canvas_shape(self)

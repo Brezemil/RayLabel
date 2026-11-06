@@ -86,6 +86,21 @@ class PolygonShape:
     def accepted(self) -> bool:
         return bool(self.flags.get("accepted", False))
 
+    @property
+    def prelabeled(self) -> bool:
+        return bool(self.flags.get("prelabeled", False))
+
+    @property
+    def is_candidate(self) -> bool:
+        return (
+            bool(
+                self.propagated
+                or self.flags.get("prelabeled", False)
+                or self.flags.get("audit_fn_candidate", False)
+            )
+            and not self.accepted
+        )
+
     def ring_points(self) -> Points2D:
         if self.shape_type == "rectangle" or len(self.points) == 2:
             return bbox_to_ring_points(self.points)
