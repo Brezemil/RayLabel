@@ -191,7 +191,7 @@ The generated manifest provides partition rosters, footprints, and zero-leakage 
 #### Visual Map & QGIS GeoJSON Inspection
 
 `spatial-split` automatically outputs two companion artifacts alongside the manifest:
-- `spatial_split_map.png`: Publication-grade overview map rendering the split zones (`train` in green, `val` in blue, `test` in purple, and `buffer` in amber) overlaid on the georeferenced orthophoto backdrop.
+- `spatial_split_map.png`: Publication-grade overview map rendering image center dots per split set over the georeferenced orthophoto backdrop (`train` in green `#10b981`, `val` in blue `#3b82f6`, `test` in purple `#a855f7` at 70% opacity, and excluded buffer/dropped images in subtle slate `#94a3b8` at 25% opacity), eliminating text clutter and wireframe boxes from the primary overview while preserving full footprint geometry in QGIS.
 - `spatial_split_qgis.geojson`: Standard RFC 7946 GeoJSON overlay containing camera footprint polygons, optical centers, 3D object footprints, and zone strip bounding boxes, ready to drag-and-drop directly into QGIS to visually inspect partitions.
 
 ---
@@ -213,6 +213,27 @@ pixi run raylabel propagate --odm-dir data/odm_survey --split-file data/odm_surv
 # Option C: Headless propagation with 2-point bounding boxes (confined to train split)
 pixi run raylabel propagate --odm-dir data/odm_survey --split-file data/odm_survey/spatial_split.json --split train --task-type bbox
 ```
+
+#### Interactive Orthophoto Mini-Map Dock Widget
+
+When running `raylabel annotate`, RayLabel extends Labelme with a dedicated, interactive **Orthophoto Mini-Map** dock widget located on the right side of the canvas:
+- **Orthophoto Backdrop & Real-Time Footprints:** Renders the georeferenced orthophoto backdrop centered around the active UAV camera, displaying the active view footprint boundary in bright cyan, optical centers, and boundaries of all overlapping perspective images.
+- **`Ctrl + MouseWheel`:** Smoothly zooms into or out of the orthophoto overview.
+- **`Ctrl + LeftDrag` or `Middle-Click Drag`:** Pans the mini-map viewport across the terrain.
+- **Plain `MouseWheel` (without Ctrl):** Cycles through layers of overlapping camera views, highlighting each candidate view in yellow and displaying an on-screen HUD badge with the image name and overlap percentage.
+- **Direct View Switching:** Left-clicking any overlapping camera border, center dot, or highlighted layer badge immediately loads and switches to that raw UAV image in Labelme.
+- **Explicit Orthophoto Path (`--ortho`):** RayLabel automatically discovers `odm_orthophoto/odm_orthophoto.tif` within `--odm-dir`. You can also pass `--ortho <path>` to specify a custom orthophoto GeoTIFF.
+
+#### In-GUI Label Propagation Controls & Shortcuts
+
+RayLabel connects directly to Labelme canvas events and provides toolbar actions and menu items for fluid multi-view labeling:
+- **Automatic & On-Demand Propagation (`P`):** Creating or editing a shape immediately propagates it to overlapping views when **Auto-Propagate Mode** is toggled on. You can also press `P` (or click **Propagate Now**) at any time to propagate labels on the active view.
+- **Auto-Propagate Toggle:** Toggleable via the toolbar button or **RayLabel -> Auto-Propagate Mode** menu item.
+- **Delete Linked Propagated (`Shift+Delete`):** Deletes the selected shape and automatically removes all associated propagated copies across every sidecar file in the dataset using its unique `link_id`.
+- **Clear All Propagated Shapes:**
+  - *Clear All Propagated Shapes*: Removes all propagated annotations across the entire dataset.
+  - *Clear Only Unedited Propagated Shapes*: Removes only unedited propagated shapes while preserving any propagated shapes that you have manually adjusted (`flags.edited = True`).
+- **Human Modification Tracking:** Any manual adjustment to a propagated shape automatically sets `flags.edited = True`, preventing downstream automated sweeps from overwriting verified user corrections.
 
 #### Labelme Sidecar Output: Polygon Segmentation (`img_001.json`)
 

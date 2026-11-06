@@ -78,6 +78,10 @@ class PolygonShape:
     def propagated(self) -> bool:
         return bool(self.flags.get("propagated", False))
 
+    @property
+    def edited(self) -> bool:
+        return bool(self.flags.get("edited", False))
+
     def ring_points(self) -> Points2D:
         if self.shape_type == "rectangle" or len(self.points) == 2:
             return bbox_to_ring_points(self.points)
@@ -552,3 +556,50 @@ def sync_save_sidecar(
         if resolved_mdir not in seen:
             seen.add(resolved_mdir)
             write_sidecar(mdir / primary_path.name, sidecar)
+
+
+def clear_propagated_shapes(sidecar: Sidecar, only_unedited: bool = False) -> int:
+    """Remove propagated shapes from the sidecar in-place.
+
+    Args:
+        sidecar: Sidecar document to modify.
+        only_unedited: If True, only removes propagated shapes that have not been
+            manually edited (flags['edited'] is False or missing). If False,
+            removes all propagated shapes.
+
+    Returns:
+        Number of removed shapes.
+    """
+    kept: list[PolygonShape] = []
+    removed = 0
+    for poly in sidecar.polygons:
+        if poly.propagated:
+            if only_unedited and poly.edited:
+                kept.append(poly)
+            else:
+                removed += 1
+        else:
+            kept.append(poly)
+    sidecar.polygons = kept
+    return removed
+
+
+def remove_linked_shapes(sidecar: Sidecar, link_id: str) -> int:
+    """Remove any shape with matching link_id from the sidecar in-place.
+
+    Args:
+        sidecar: Sidecar document to modify.
+        link_id: The unique propagation link identifier to match.
+
+    Returns:
+        Number of removed shapes.
+    """
+    kept: list[PolygonShape] = []
+    removed = 0
+    for poly in sidecar.polygons:
+        if poly.link_id == link_id:
+            removed += 1
+        else:
+            kept.append(poly)
+    sidecar.polygons = kept
+    return removed

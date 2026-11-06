@@ -97,6 +97,13 @@ def annotate(
             help="Target split ('train', 'val', or 'test') to label/propagate.",
         ),
     ] = None,
+    ortho: Annotated[
+        Path | None,
+        typer.Option(
+            "--ortho",
+            help="Path to georeferenced orthophoto GeoTIFF (odm_orthophoto.tif).",
+        ),
+    ] = None,
 ) -> None:
     """Launch Labelme GUI with real-time 3D raycast polygon propagation."""
     if odm_dir is not None:
@@ -112,6 +119,8 @@ def annotate(
         colmap_dir = odm_paths.reconstruction_path
         if annotations_dir is None and odm_paths.annotations_dir is not None:
             annotations_dir = odm_paths.annotations_dir
+        if ortho is None and odm_paths.ortho_path is not None and odm_paths.ortho_path.exists():
+            ortho = odm_paths.ortho_path
 
     if images_dir is None or mesh is None or colmap_dir is None:
         console.print(
@@ -135,6 +144,8 @@ def annotate(
         task_type=task_type,
         split_file=split_file,
         split=split,
+        odm_dir=odm_dir,
+        ortho_path=ortho,
     )
     exit_code = launch_annotator(config)
     if exit_code != 0:

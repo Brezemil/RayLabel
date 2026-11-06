@@ -15,6 +15,7 @@ from raylabel.annotation.sidecar import (
     PolygonShape,
     Sidecar,
     bbox_to_ring_points,
+    clear_propagated_shapes,
     discover_sidecar_paths,
     group_id_for_link,
     load_or_create_sidecar,
@@ -22,6 +23,7 @@ from raylabel.annotation.sidecar import (
     merge_propagated,
     new_link_id,
     points_equal,
+    remove_linked_shapes,
     resolve_sidecar_path,
     resolve_view_key,
     ring_to_bbox_points,
@@ -637,3 +639,49 @@ def test_sidecar_resolution_and_shape_extraction(tmp_path: Path) -> None:
     assert shape.points.shape == (2, 2)
     assert shape.points[0, 0] == 10.0
     assert shape.points[1, 1] == 80.0
+
+
+def test_sidecar_clear_and_remove_linked(tmp_path: Path) -> None:
+    pts1: Points2D = np.array([[10.0, 10.0], [50.0, 10.0], [50.0, 40.0]], dtype=np.float64)
+    pts2: Points2D = np.array([[60.0, 10.0], [90.0, 10.0], [90.0, 40.0]], dtype=np.float64)
+    pts3: Points2D = np.array([[10.0, 50.0], [50.0, 50.0], [50.0, 80.0]], dtype=np.float64)
+
+    manual = PolygonShape(label="panel", points=pts1, flags={"manual": True})
+    prop_unedited = PolygonShape(
+        label="panel", points=pts2, flags={"propagated": True}, link_id="link_1"
+    )
+    prop_edited = PolygonShape(
+        label="panel",
+        points=pts3,
+        flags={"propagated": True, "edited": True},
+        link_id="link_2",
+    )
+
+    sidecar = Sidecar(
+        image_path="test.jpg",
+        image_width=100,
+        image_height=100,
+        polygons=[manual, prop_unedited, prop_edited],
+    )
+
+    # 1. Clear only unedited
+    removed = clear_propagated_shapes(sidecar, only_unedited=True)
+    assert removed == 1
+    assert len(sidecar.polygons) == 2
+    assert sidecar.polygons[0].label == "panel"
+    assert not sidecar.polygons[0].propagated
+    assert sidecar.polygons[1].link_id == "link_2"
+    assert sidecar.polygons[1].edited
+
+    # 2. Clear all remaining propagated
+    removed_all = clear_propagated_shapes(sidecar, only_unedited=False)
+    assert removed_all == 1
+    assert len(sidecar.polygons) == 1
+    assert sidecar.polygons[0] == manual
+
+    # 3. Remove linked shapes
+    sidecar.polygons = [manual, prop_unedited, prop_edited]
+    rem_linked = remove_linked_shapes(sidecar, "link_1")
+    assert rem_linked == 1
+    assert len(sidecar.polygons) == 2
+    assert "link_1" not in [p.link_id for p in sidecar.polygons]
