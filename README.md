@@ -6,7 +6,7 @@
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 [![Type Checked: Pyright Strict](https://img.shields.io/badge/pyright-strict-green.svg)](https://github.com/microsoft/pyright)
 
-**RayLabel** is an end-to-end aerial survey photogrammetry, 3D multi-view annotation propagation, and active-learning segmentation engine. It bridges high-resolution raw drone imagery, incremental Structure-from-Motion (COLMAP), 3D surface meshes (Open3D), live raycast polygon propagation with occlusion culling, georeferenced orthophoto synthesis (GDAL), multi-scale offline tile slicing (SAHI), hardware-tiered DINOv3 Self-Supervised Learning (SSL), and closed-loop active learning with false-positive / false-negative label auditing.
+**RayLabel** is an end-to-end aerial survey 3D multi-view annotation propagation, active-learning, and consensus evaluation engine built around **OpenDroneMap (ODM)** photogrammetric outputs. It bridges high-resolution raw drone imagery, calibrated OpenSfM camera poses (`opensfm/reconstruction.json`), 3D surface meshes (`odm_meshing/odm_mesh.ply`), georeferenced true orthophotos (`odm_orthophoto/odm_orthophoto.tif`), live Open3D raycast polygon propagation with occlusion culling, leakage-free 3D spatial dataset splitting, multi-scale offline tile slicing (SAHI), hardware-tiered DINOv3 Self-Supervised Learning (SSL), and closed-loop active learning with false-positive / false-negative label auditing.
 
 ---
 
@@ -14,35 +14,29 @@
 
 ```mermaid
 flowchart TD
-    subgraph Flight["1. Aerial Survey & Georeferencing"]
-        UAV[Raw UAV Camera Images] --> EXIF[EXIF GPS Tags]
-        EXIF --> UTM[WGS84 -> UTM Projection]
+    subgraph ODM["1. OpenDroneMap (ODM) Project Input (--odm-dir)"]
+        UAV[Raw UAV Camera Images: images/]
+        Recon[OpenSfM Poses & Brown/Fisheye Intrinsics: opensfm/reconstruction.json]
+        Mesh[3D Surface Mesh: odm_meshing/odm_mesh.ply]
+        Coords[CRS & Local Offset Frame: odm_georeferencing/coords.txt]
+        OrthoFile[Georeferenced Orthophoto: odm_orthophoto/odm_orthophoto.tif]
     end
 
-    subgraph SfM["2. 3D Reconstruction & True Orthophoto / DSM"]
-        UAV --> COLMAP[COLMAP Incremental SfM]
-        COLMAP --> Sparse[Sparse 3D Reconstruction]
-        UTM & Sparse --> Umeyama[Umeyama Similarity Transform]
-        Umeyama --> Georef[Georeferenced Sparse Model]
-        Georef --> Poisson[Open3D Surface Meshing]
-        Poisson --> Mesh[3D Mesh: mesh.ply]
-        Mesh & Georef --> OrthoGen[Vertical Raycast & Nadir View Sampling]
-        OrthoGen --> OrthoFile[True Orthophoto COG + DSM / DEM]
-    end
-
-    subgraph Propagate["3. Core Goal: Label Once -> 3D Raycast Propagation"]
+    subgraph Propagate["2. Core Goal: Label Once -> 3D Raycast Propagation"]
         direction TB
-        Label1[Annotate 1 Raw UAV View or Orthophoto] --> Densify[Edge Densifier over 3D Relief]
-        Densify --> Raycast[Surface Raycast onto Mesh / DSM]
+        UAV & Recon & Mesh & Coords & OrthoFile --> Engine[RaycastingEngine.from_odm]
+        Engine --> Label1[Annotate 1 Raw UAV View or Orthophoto]
+        Label1 --> Densify[Edge Densifier over 3D Relief]
+        Densify --> Raycast[Surface Raycast onto ODM Mesh in Local Frame]
         Raycast --> LOS[Reverse Line-of-Sight Occlusion Culling]
         LOS --> AutoProject[Project Polygons to ALL Overlapping Raw UAV Views]
         AutoProject --> Sidecars[Atomic Labelme JSON Sidecars]
     end
 
-    subgraph SpatialSplit["4. Leakage-Free 3D Raycast Spatial Dataset Split"]
+    subgraph SpatialSplit["3. Leakage-Free 3D Raycast Spatial Dataset Split"]
         direction TB
-        Sidecars & Mesh & Georef --> RaySplit[raylabel spatial-split: 3D Raycast Splitter]
-        RaySplit --> Manifest[spatial_split.json: 0 Leaked 3D Objects with Buffer]
+        Sidecars & Engine --> RaySplit[raylabel spatial-split --odm-dir]
+        RaySplit --> Manifest[spatial_split.json: 0 Leaked 3D Objects + QGIS GeoJSON & Map]
     end
 
     subgraph TrainingInvariant["Strict Raw-UAV Training Invariant"]
@@ -52,18 +46,18 @@ flowchart TD
         UAVOnly -.->|5-15x multi-view augmentation, no seamline distortion| SAHI
     end
 
-    subgraph ActiveLearning["5. Active Learning, FP/FN Correction & 3D Consensus Evaluation"]
+    subgraph ActiveLearning["4. Active Learning, FP/FN Correction & 3D Consensus Evaluation"]
         Manifest & Sidecars & UAV --> SAHI[Offline SAHI Grid Slicer]
         SAHI --> Slices[Sliced Raw UAV Tile Pyramids]
         Slices --> SSL[raylabel train-ssl: DINOv3 Distillation]
         SSL --> ModelV1[raylabel train-model: Model Iteration 1]
-        ModelV1 & UAV --> Prelabel[raylabel prelabel: Inference + 3D Consensus]
-        Prelabel --> Audit[raylabel audit-labels: Flag FP & FN Candidates]
+        ModelV1 & Engine --> Prelabel[raylabel prelabel --odm-dir: Inference + 3D Consensus]
+        Prelabel --> Audit[raylabel audit-labels --odm-dir: Flag FP & FN Candidates]
         Audit --> Fix[Review in GUI or raylabel audit-labels --auto-correct]
         Fix --> Slices2[Re-slice Corrected Full Raw UAV Dataset]
         Slices2 --> ModelV2[raylabel train-model: Model Iteration 2]
-        ModelV2 & Mesh & Georef --> Eval3D[raylabel eval-3d: 2D + 3D DBSCAN Consensus Grid Search]
-        Eval3D --> EvalPlots[Publication Graphs & Metrics: minpts=1,2,3]
+        ModelV2 & Engine --> Eval3D[raylabel eval-3d --odm-dir: 2D + 3D DBSCAN Consensus Grid Search]
+        Eval3D --> EvalPlots[Publication Graphs, QGIS GeoJSONs & Maps: minpts=1,2,3]
     end
 ```
 
@@ -71,22 +65,22 @@ flowchart TD
 
 ## 8-Step Quick Guide: Real-World ODM Aerial Dataset Walkthrough
 
-The following step-by-step walkthrough exercises the complete photogrammetry, 3D raycasting, leakage-free spatial splitting, offline slicing, model distillation, pre-labeling, active-learning audit, 3D DBSCAN consensus evaluation, and map export lifecycle on an easily downloadable OpenDroneMap (ODM) aerial survey.
+The following step-by-step walkthrough exercises the complete ODM project loading, 3D raycasting, leakage-free spatial splitting, offline slicing, model distillation, pre-labeling, active-learning audit, 3D DBSCAN consensus evaluation, and map export lifecycle on an OpenDroneMap (ODM) aerial survey.
 
 ```
 +---------------------------------------------------------------------------------------------------------+
 |                                    RAYLABEL 8-STEP LIFECYCLE WALKTHROUGH                                |
 |                                                                                                         |
-|   [Step 0] Download Drone Survey & DINOv3 Weights (ODM or Synthetic)                                    |
+|   [Step 0] Download DINOv3 Weights & Prepare ODM Survey Directory (--odm-dir)                           |
 |       │                                                                                                 |
 |       ▼                                                                                                 |
-|   [Step 1] COLMAP SfM ──► Umeyama UTM Georef ──► Open3D Poisson Mesh ──► True Ortho & DSM               |
+|   [Step 1] ODM Input Resolution (images/, opensfm/reconstruction.json, odm_mesh.ply, coords.txt, ortho) |
 |       │                                                                                                 |
 |       ▼                                                                                                 |
-|   [Step 2] 3D Raycast Spatial Split (raylabel spatial-split, 0 Leaked Objects, QGIS GeoJSON + PNG Map)  |
+|   [Step 2] 3D Raycast Spatial Split (raylabel spatial-split --odm-dir, 0 Leaked Objects, GeoJSON + Map) |
 |       │                                                                                                 |
 |       ▼                                                                                                 |
-|   [Step 3] Label Non-Buffer Images (raylabel annotate & propagate --split-file ... --split train)       |
+|   [Step 3] Label Images with Live 3D Propagation (raylabel annotate & propagate --odm-dir)              |
 |       │                                                                                                 |
 |       ▼                                                                                                 |
 |   [Step 4] Offline SAHI Slicing (--split train) ──► DINOv3 Distillation ──► Model Iteration 1           |
@@ -98,16 +92,16 @@ The following step-by-step walkthrough exercises the complete photogrammetry, 3D
 |   [Step 6] Re-slice Cleaned Survey ──► Model Iteration 2 (Retrain on Full Verified Dataset)             |
 |       │                                                                                                 |
 |       ▼                                                                                                 |
-|   [Step 7] 2D + 3D DBSCAN Consensus Evaluation (raylabel eval-3d across minpts=1, 2, 3)                |
+|   [Step 7] 2D + 3D DBSCAN Consensus Evaluation (raylabel eval-3d --odm-dir across minpts=1, 2, 3)       |
 |       │                                                                                                 |
 |       ▼                                                                                                 |
-|   [Step 8] Map Creation: Predictions vs. GT Map or Predictions-Only Map (raylabel export-map)           |
+|   [Step 8] Map Creation: Predictions vs. GT Map or Predictions-Only Map (raylabel export-map --odm-dir) |
 +---------------------------------------------------------------------------------------------------------+
 ```
 
-### Step 0: Download Example Drone Survey & Official DINOv3 Weights
+### Step 0: Download Official DINOv3 Weights & Prepare an ODM Survey Directory
 
-RayLabel integrates official Meta DINOv3 foundation backbones and automated survey fetching:
+RayLabel integrates official Meta DINOv3 foundation backbones and accepts any finished OpenDroneMap (ODM) project directory via `--odm-dir` (or generates a complete synthetic ODM project for instant offline testing):
 
 ```bash
 # 1. Download official Meta DINOv3 foundation weights via HF_TOKEN
@@ -116,60 +110,43 @@ pixi run raylabel download-weights
 # Or download specific remote sensing or lightweight variants:
 pixi run raylabel download-weights -v sat493m -v convnext-tiny
 
-# 2. Download the real-world OpenDroneMap (ODM) aerial survey sample
-pixi run raylabel fetch-sample --output-dir data/odm_survey --mode download --max-images 20
+# 2. Generate a complete synthetic ODM survey (or point --odm-dir to your own finished ODM folder)
+pixi run raylabel fetch-sample --output-dir data/odm_survey --mode synthetic
 ```
 
-> [!NOTE]
-> For instant offline testing without internet connectivity, replace `--mode download` with `--mode synthetic` to procedurally synthesize a deterministic 3D terrain mesh and multi-view aerial camera survey.
-
-#### Checkpoint Paths & Downloaded Directory Tree
-
+#### Checkpoint Paths
 Downloaded DINOv3 foundation weights are organized under `checkpoints/dinov3/`:
 - `checkpoints/dinov3/vitl16-sat493m/` — Meta DINOv3 satellite foundation model (300M parameters, pre-trained on 493M satellite tiles).
 - `checkpoints/dinov3/vitl16-lvd1689m/` — Meta DINOv3 large vision model (pre-trained on 1.689B curated frames).
 - `checkpoints/dinov3/convnext-tiny/` — Lightweight convolutional backbone for high-FPS edge inference.
 - `checkpoints/dinov3/vits16/` — Compact ViT-S/16 backbone for knowledge distillation on lower-VRAM tiers.
 
-The downloaded aerial survey layout:
+---
+
+### Step 1: ODM Project Directory Contract (`--odm-dir`)
+
+Instead of running a separate reconstruction pipeline, RayLabel directly ingests finished **OpenDroneMap (ODM)** project directories via `--odm-dir` (`-d`):
 
 ```
 data/odm_survey/
-└── images/
-    ├── img_000.jpg          # Raw UAV perspective frame with EXIF GPS tags
-    ├── img_001.jpg          # Oblique perspective frame with pitch and roll
-    ├── img_002.jpg          # Overlapping aerial exposure
-    ├── ...
-    └── img_019.jpg          # High-resolution sensor captures (e.g. 20 MP / 4K)
+├── images/
+│   ├── img_000.jpg                        # Raw UAV perspective frames (with EXIF GPS / RTK tags)
+│   ├── img_001.jpg
+│   └── ...
+├── annotations/                           # Default output directory for Labelme JSON sidecars
+├── opensfm/
+│   └── reconstruction.json                # Calibrated OpenSfM camera intrinsics (Brown/Perspective/Fisheye) & Rodrigues poses
+├── odm_meshing/
+│   └── odm_mesh.ply                       # 3D triangle surface mesh in ODM local offset coordinates
+├── odm_georeferencing/
+│   └── coords.txt                         # CRS definition (e.g. WGS84 UTM 33N -> EPSG:32633) & (X_off, Y_off) offset
+└── odm_orthophoto/
+    └── odm_orthophoto.tif                 # Georeferenced true orthophoto GeoTIFF in global UTM coordinates
 ```
 
-Each image preserves native EXIF GPS tags (latitude, longitude, altitude) and optical sensor MTF without seamlines or orthorectification warping.
-
----
-
-### Step 1: Make the True Orthophoto, DSM & 3D Surface Mesh (`reconstruct`, `georef`, `ortho`)
-
-Transform raw UAV perspective images into calibrated camera poses, a georeferenced metric coordinate frame, a 3D surface mesh, and a true orthophoto:
-
-```bash
-# 1. Incremental Structure-from-Motion and Open3D Poisson Surface Meshing
-pixi run raylabel reconstruct --images-dir data/odm_survey/images --workspace data/odm_survey
-
-# 2. Georeference sparse camera poses into real-world UTM coordinates using EXIF GPS
-pixi run raylabel georef --sparse-dir data/odm_survey/sparse/0 --images-dir data/odm_survey/images --output-dir data/odm_survey/sparse_utm
-
-# 3. Synthesize Digital Surface Model (DSM) and Cloud-Optimized True Orthophoto (COG)
-pixi run raylabel ortho --workspace data/odm_survey --output data/odm_survey/ortho.tif --resolution 0.05
-```
-
-#### Exact Photogrammetric Outputs
-
-- `data/odm_survey/sparse/0/{cameras,images,points3D}.bin`: COLMAP binary models containing calibrated lens intrinsics (pinhole focal length, optical center, radial-tangential distortion parameters) and rigid camera poses ($R \in \mathrm{SO}(3)$, $t \in \mathbb{R}^3$).
-- `data/odm_survey/sparse_utm/`: Metric sparse model aligned to the local UTM coordinate reference system (e.g. EPSG:32632).
-- `data/odm_survey/georef_report.json`: Georeferencing summary recording the resolved UTM EPSG code, the Umeyama 7-DoF similarity transformation (scale $s$, rotation $R$, translation $t$), and the camera position alignment RMSE in meters.
-- `data/odm_survey/mesh.ply`: Watertight 3D Poisson triangle surface mesh capturing roofs, facade slopes, and terrain relief.
-- `data/odm_survey/dsm.tif`: Digital Surface Model raster encoding absolute elevation in meters at 5 cm ground resolution.
-- `data/odm_survey/ortho.tif`: 4-band (RGBA) Cloud-Optimized GeoTIFF true orthophoto generated by casting vertical rays onto the mesh and sampling color from the most-nadir unoccluded camera view.
+#### Dual-Frame Precision Architecture (`Local Frame` vs. `ProjectFrame`)
+- **Sub-Millimeter Raycast Precision in Local Frame:** Open3D's Embree `RaycastingScene` stores mesh vertices in 32-bit floating point (`Float32`). Passing raw UTM coordinates ($X \approx 610{,}860\text{ m}, Y \approx 5{,}277{,}713\text{ m}$) directly into `Float32` would sacrifice ~0.5 m of mantissa precision. RayLabel keeps `odm_mesh.ply` and all OpenSfM camera poses in ODM's centered local coordinate frame (`[-200 m, +200 m]`) during raycasting and camera-to-camera polygon propagation.
+- **Exact `float64` Georeferencing via `ProjectFrame`:** When projecting polygons onto `odm_orthophoto.tif` or exporting QGIS GeoJSON layers and map overlays, RayLabel applies `ProjectFrame(epsg, offset_xyz)` from `odm_georeferencing/coords.txt` in 64-bit floating point (`float64`).
 
 ---
 
@@ -184,8 +161,8 @@ RayLabel's `spatial-split` command eliminates 3D data leakage:
 4. Enforces a strict 3D Euclidean safety buffer (e.g. `--buffer-m 2.0`) between partitions. Views situated inside the buffer zone are sorted out into `buffer_excluded_images` (`split: "buffer"`), strictly guaranteeing **zero cross-split leaked 3D objects**.
 
 ```bash
-# Compute leakage-free 3D spatial split with 2-meter safety buffer and visual map
-pixi run raylabel spatial-split --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --output data/odm_survey/spatial_split.json --buffer-m 2.0
+# Compute leakage-free 3D spatial split with 2-meter safety buffer and visual map from an ODM directory
+pixi run raylabel spatial-split --odm-dir data/odm_survey --output data/odm_survey/spatial_split.json --buffer-m 2.0
 ```
 
 #### Exact Spatial Split Output: `data/odm_survey/spatial_split.json`
@@ -214,25 +191,49 @@ The generated manifest provides partition rosters, footprints, and zero-leakage 
 #### Visual Map & QGIS GeoJSON Inspection
 
 `spatial-split` automatically outputs two companion artifacts alongside the manifest:
-- `spatial_split_map.png`: Publication-grade overview map rendering the split zones (`train` in green, `val` in blue, `test` in purple, and `buffer` in amber) overlaid on the georeferenced orthophoto backdrop.
+- `spatial_split_map.png`: Publication-grade overview map rendering image center dots per split set over the georeferenced orthophoto backdrop (`train` in green `#10b981`, `val` in blue `#3b82f6`, `test` in purple `#a855f7` at 70% opacity, and excluded buffer/dropped images in subtle slate `#94a3b8` at 25% opacity), eliminating text clutter and wireframe boxes from the primary overview while preserving full footprint geometry in QGIS.
 - `spatial_split_qgis.geojson`: Standard RFC 7946 GeoJSON overlay containing camera footprint polygons, optical centers, 3D object footprints, and zone strip bounding boxes, ready to drag-and-drop directly into QGIS to visually inspect partitions.
 
 ---
 
-### Step 3: Label Only the Non-Buffer Images with 3D Raycast Propagation (`annotate` & `propagate --split-file`)
+### Step 3: Label Images with 3D Raycast Propagation (`annotate` & `propagate`)
 
-With the spatial partition established, label objects on a single camera view or the orthophoto. RayLabel projects shapes into 3D, tests for line-of-sight occlusions, clips against viewports, skips `buffer_excluded_images`, and strictly confines propagation within the specified split partition:
+With the ODM project directory (and optional spatial partition) ready, launch the interactive Labelme GUI or run headless batch propagation. RayLabel projects shapes into 3D, tests for line-of-sight occlusions, clips against viewports, skips `buffer_excluded_images`, and strictly confines propagation within the specified split partition:
 
 ```bash
+# Quick Start: Launch interactive Labelme GUI directly on any finished ODM directory
+pixi run raylabel annotate --odm-dir data/odm_survey
+
 # Option A: Launch interactive Labelme GUI restricted to train partition (skips buffer views)
-pixi run raylabel annotate --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --split-file data/odm_survey/spatial_split.json --split train
+pixi run raylabel annotate --odm-dir data/odm_survey --split-file data/odm_survey/spatial_split.json --split train
 
 # Option B: Headless propagation with polygon segmentation (confined to train split)
-pixi run raylabel propagate --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --split train --task-type segmentation
+pixi run raylabel propagate --odm-dir data/odm_survey --split-file data/odm_survey/spatial_split.json --split train --task-type segmentation
 
 # Option C: Headless propagation with 2-point bounding boxes (confined to train split)
-pixi run raylabel propagate --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --split train --task-type bbox
+pixi run raylabel propagate --odm-dir data/odm_survey --split-file data/odm_survey/spatial_split.json --split train --task-type bbox
 ```
+
+#### Interactive Orthophoto Mini-Map Dock Widget
+
+When running `raylabel annotate`, RayLabel extends Labelme with a dedicated, interactive **Orthophoto Mini-Map** dock widget located on the right side of the canvas:
+- **Orthophoto Backdrop & Real-Time Footprints:** Renders the georeferenced orthophoto backdrop centered around the active UAV camera, displaying the active view footprint boundary in bright cyan, optical centers, and boundaries of all overlapping perspective images.
+- **`Ctrl + MouseWheel`:** Smoothly zooms into or out of the orthophoto overview.
+- **`Ctrl + LeftDrag` or `Middle-Click Drag`:** Pans the mini-map viewport across the terrain.
+- **Plain `MouseWheel` (without Ctrl):** Cycles through layers of overlapping camera views, highlighting each candidate view in yellow and displaying an on-screen HUD badge with the image name and overlap percentage.
+- **Direct View Switching:** Left-clicking any overlapping camera border, center dot, or highlighted layer badge immediately loads and switches to that raw UAV image in Labelme.
+- **Explicit Orthophoto Path (`--ortho`):** RayLabel automatically discovers `odm_orthophoto/odm_orthophoto.tif` within `--odm-dir`. You can also pass `--ortho <path>` to specify a custom orthophoto GeoTIFF.
+
+#### In-GUI Label Propagation Controls & Shortcuts
+
+RayLabel connects directly to Labelme canvas events and provides toolbar actions and menu items for fluid multi-view labeling:
+- **Automatic & On-Demand Propagation (`P`):** Creating or editing a shape immediately propagates it to overlapping views when **Auto-Propagate Mode** is toggled on. You can also press `P` (or click **Propagate Now**) at any time to propagate labels on the active view.
+- **Auto-Propagate Toggle:** Toggleable via the toolbar button or **RayLabel -> Auto-Propagate Mode** menu item.
+- **Delete Linked Propagated (`Shift+Delete`):** Deletes the selected shape and automatically removes all associated propagated copies across every sidecar file in the dataset using its unique `link_id`.
+- **Clear All Propagated Shapes:**
+  - *Clear All Propagated Shapes*: Removes all propagated annotations across the entire dataset.
+  - *Clear Only Unedited Propagated Shapes*: Removes only unedited propagated shapes while preserving any propagated shapes that you have manually adjusted (`flags.edited = True`).
+- **Human Modification Tracking:** Any manual adjustment to a propagated shape automatically sets `flags.edited = True`, preventing downstream automated sweeps from overwriting verified user corrections.
 
 #### Labelme Sidecar Output: Polygon Segmentation (`img_001.json`)
 
@@ -339,13 +340,13 @@ Active learning leverages the Iteration-1 model to infer annotations across the 
 
 ```bash
 # 1. Semi-supervised pre-labeling on unlabeled raw UAV frames with 3D consensus
-pixi run raylabel prelabel --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --confidence-threshold 0.50 --only-unlabeled
+pixi run raylabel prelabel --odm-dir data/odm_survey --model checkpoints/model_v1/model.pt --confidence-threshold 0.50 --only-unlabeled
 
 # 2. Audit all annotations (Flag-only mode: inspect candidates without modifying labels)
-pixi run raylabel audit-labels --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --fp-threshold 0.35 --fn-threshold 0.60 --flag-only
+pixi run raylabel audit-labels --odm-dir data/odm_survey --model checkpoints/model_v1/model.pt --fp-threshold 0.35 --fn-threshold 0.60 --flag-only
 
 # 3. Review flagged shapes in Labelme GUI or execute auto-correct
-pixi run raylabel audit-labels --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --model checkpoints/model_v1/model.pt --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --auto-correct
+pixi run raylabel audit-labels --odm-dir data/odm_survey --model checkpoints/model_v1/model.pt --auto-correct
 ```
 
 #### Auditing Output: `audit_report.json`
@@ -433,7 +434,7 @@ To quantify how multi-view 3D consensus improves detection reliability over sing
 4. Generates publication-ready vector plots, structured JSON/CSV reports, and map-space predictions vs. GT visual overlays.
 
 ```bash
-pixi run raylabel eval-3d --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --model checkpoints/model_v2/model.pt --ortho data/odm_survey/ortho.tif --split-file data/odm_survey/spatial_split.json --output-dir eval_3d
+pixi run raylabel eval-3d --odm-dir data/odm_survey --model checkpoints/model_v2/model.pt --split-file data/odm_survey/spatial_split.json --output-dir eval_3d
 ```
 
 #### Evaluation Directory Tree & Artifacts
@@ -554,7 +555,7 @@ Export high-resolution map overlays and standard QGIS GeoJSON vector layers dire
 Compare model consensus detections directly against ground-truth annotations draped on the orthophoto:
 
 ```bash
-pixi run raylabel export-map --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --model checkpoints/model_v2/model.pt --annotations-dir data/odm_survey/annotations --ortho data/odm_survey/ortho.tif --output-dir eval_3d/map
+pixi run raylabel export-map --odm-dir data/odm_survey --model checkpoints/model_v2/model.pt --output-dir eval_3d/map
 ```
 
 Generates:
@@ -568,7 +569,7 @@ Generates:
 When running inference on brand new, unlabeled aerial surveys where ground-truth sidecars do not exist, pass `--predictions-only`:
 
 ```bash
-pixi run raylabel export-map --images-dir data/odm_survey/images --mesh data/odm_survey/mesh.ply --colmap-dir data/odm_survey/sparse/0 --model checkpoints/model_v2/model.pt --ortho data/odm_survey/ortho.tif --predictions-only --output-dir eval_3d/map_pred_only
+pixi run raylabel export-map --odm-dir data/odm_survey --model checkpoints/model_v2/model.pt --predictions-only --output-dir eval_3d/map_pred_only
 ```
 
 Generates:
@@ -693,27 +694,37 @@ A central architectural decision in RayLabel is **pre-computing tile pyramids of
 
 ## Mathematical Foundations
 
-### 1. Camera Projection, Rigid Poses & Lens Distortion
+### 1. Camera Projection, OpenSfM Rigid Poses & Lens Distortion
 
-RayLabel adopts the COLMAP projective camera conventions. Let $X \in \mathbb{R}^3$ denote a 3D point in world coordinates. The point transforms into the camera coordinate system via an orthonormal rotation matrix $R \in \mathrm{SO}(3)$ and translation vector $t \in \mathbb{R}^3$:
+RayLabel adopts the OpenSfM / OpenDroneMap projective camera conventions. Let $X \in \mathbb{R}^3$ denote a 3D point in ODM local reconstruction coordinates. Each shot stores a Rodrigues angle-axis vector $\omega \in \mathbb{R}^3$ and translation vector $t \in \mathbb{R}^3$, transforming points into the camera coordinate system via $R = \exp([\omega]_\times) \in \mathrm{SO}(3)$:
 
 $$
 x_{\mathrm{cam}} = R \, X + t
 $$
 
-The optical center $C \in \mathbb{R}^3$ in world coordinates corresponds to the null-space of the projection:
+The optical center $C \in \mathbb{R}^3$ in local world coordinates corresponds to the null-space of the projection:
 
 $$
 C = -R^T \, t
 $$
 
-Continuous pixel coordinates $(u, v)$ are defined with the top-left pixel center at $(0.5, 0.5)$. Using calibrated pinhole focal lengths and principal point offsets, continuous image points unproject to normalized ray coordinates $(\tilde{u}, \tilde{v})$:
+OpenSfM normalizes camera intrinsics by the largest image dimension $S = \max(W, H)$, translating normalized coordinates to pixel coordinates $(u, v)$ via:
+
+$$
+f_x = f_{\mathrm{norm}} \, S, \quad f_y = f_{\mathrm{norm}} \cdot \alpha \cdot S
+$$
+
+$$
+c_x = \frac{W}{2} + c_{x,\mathrm{norm}} \, S, \quad c_y = \frac{H}{2} + c_{y,\mathrm{norm}} \, S
+$$
+
+Using calibrated focal lengths and principal point offsets, continuous image points unproject to normalized ray coordinates $(\tilde{u}, \tilde{v})$:
 
 $$
 \tilde{u} = \frac{u - c_x}{f_x}, \quad \tilde{v} = \frac{v - c_y}{f_y}
 $$
 
-Accounting for non-linear radial and tangential lens distortion with radial distance $r = \sqrt{\tilde{u}^2 + \tilde{v}^2}$:
+Accounting for non-linear 5-parameter Brown-Conrady (`brown`) radial and tangential lens distortion with radial distance $r = \sqrt{\tilde{u}^2 + \tilde{v}^2}$:
 
 $$
 \delta_r = 1 + k_1 r^2 + k_2 r^4 + k_3 r^6
@@ -723,7 +734,7 @@ $$
 \begin{bmatrix} \tilde{u}_{\mathrm{dist}} \\ \tilde{v}_{\mathrm{dist}} \end{bmatrix} = \delta_r \begin{bmatrix} \tilde{u} \\ \tilde{v} \end{bmatrix} + \begin{bmatrix} 2 p_1 \tilde{u} \tilde{v} + p_2 (r^2 + 2 \tilde{u}^2) \\ p_1 (r^2 + 2 \tilde{v}^2) + 2 p_2 \tilde{u} \tilde{v} \end{bmatrix}
 $$
 
-The normalized ray direction $d_{\mathrm{cam}} = (\tilde{u}, \tilde{v}, 1)^T / \|(\tilde{u}, \tilde{v}, 1)^T\|_2$ transforms into world coordinates:
+The normalized ray direction transforms into local world coordinates via:
 
 $$
 d_{\mathrm{world}} = R^T \, d_{\mathrm{cam}}, \quad \|d_{\mathrm{world}}\|_2 = 1
@@ -779,45 +790,23 @@ $$
 
 Target views exhibiting $< 30\%$ visible area are culled as heavily occluded or out-of-frame.
 
-### 4. Umeyama Similarity Georeferencing, Affine GeoTransform Inversion & True Orthophoto Nadir Selection
+### 4. ODM Local-Offset Frame, ProjectFrame Georeferencing & Affine GeoTransform Inversion
 
-#### Umeyama 7-DoF Similarity Georeferencing
-Georeferencing aligns the COLMAP reconstruction to the real-world UTM coordinate frame by finding the closed-form least-squares similarity transformation $(s, R, t)$ between camera centers $\{c_i\}_{i=1}^n \subset \mathbb{R}^3$ and WGS84 GPS fixes $\{g_i\}_{i=1}^n \subset \mathbb{R}^3$ projected into UTM coordinates:
+#### Dual-Frame Coordinate Transformation
+OpenDroneMap centers `odm_meshing/odm_mesh.ply` and `opensfm/reconstruction.json` around a local topocentric origin by subtracting a 2D horizontal UTM translation offset recorded in `odm_georeferencing/coords.txt`. This keeps all mesh vertex coordinates within $[-250\text{ m}, +250\text{ m}]$, preserving full sub-millimeter precision inside Open3D's 32-bit floating-point (`Float32`) Embree BVH accelerator.
 
-$$
-\min_{s, R, t} \frac{1}{n} \sum_{i=1}^n \|g_i - (s R c_i + t)\|_2^2
-$$
-
-With centroid-subtracted coordinate matrices:
+When transforming 3D surface hit points into global UTM coordinates for orthophoto projection, map rendering, or GeoJSON export, `ProjectFrame` applies the exact offset in 64-bit floating point (`float64`):
 
 $$
-C_0 = [c_1 - \mu_c, \dots, c_n - \mu_c], \quad G_0 = [g_1 - \mu_g, \dots, g_n - \mu_g]
-$$
-
-the cross-covariance matrix is:
-
-$$
-\Sigma = \frac{1}{n} G_0 C_0^T = U D V^T
-$$
-
-The optimal rotation $R \in \mathrm{SO}(3)$, scale $s > 0$, and translation $t \in \mathbb{R}^3$ are given by:
-
-$$
-S = \mathrm{diag}(1, 1, \det(U)\det(V)), \quad R = U S V^T
+P_{\mathrm{UTM}} = P_{\mathrm{local}} + t_{\mathrm{offset}}
 $$
 
 $$
-s = \frac{\mathrm{tr}(D S)}{\frac{1}{n} \sum_{i=1}^n \|c_i - \mu_c\|_2^2}, \quad t = \mu_g - s R \mu_c
-$$
-
-The alignment quality is reported via Root-Mean-Square Error (RMSE) in meters:
-
-$$
-\mathrm{RMSE} = \sqrt{\frac{1}{n} \sum_{i=1}^n \|g_i - (s R c_i + t)\|_2^2}
+P_{\mathrm{local}} = P_{\mathrm{UTM}} - t_{\mathrm{offset}}
 $$
 
 #### Affine GeoTransform and Exact Pixel-Center Inversion
-For a north-up raster with upper-left map anchor $(x_0, y_0)$ and spatial pixel dimensions $dx > 0$ and $dy > 0$, continuous pixel coordinates map to map coordinates $(x, y)$ evaluated at pixel centers:
+For a north-up georeferenced orthophoto (`odm_orthophoto/odm_orthophoto.tif`) with upper-left UTM anchor $(x_0, y_0)$ and spatial pixel dimensions $dx > 0$ and $dy > 0$, continuous pixel coordinates map to global UTM coordinates $(x, y)$ evaluated at pixel centers:
 
 $$
 x = x_0 + (\mathrm{col} + 0.5) \, dx
@@ -827,7 +816,7 @@ $$
 y = y_0 - (\mathrm{row} + 0.5) \, dy
 $$
 
-The exact closed-form inverse transformation from map coordinates $(x, y)$ back to continuous pixel coordinates $(\mathrm{col}, \mathrm{row})$ is:
+The exact closed-form inverse transformation from global UTM coordinates $(x, y)$ back to continuous orthophoto pixel coordinates $(\mathrm{col}, \mathrm{row})$ is:
 
 $$
 \mathrm{col} = \frac{x - x_0}{dx} - 0.5
@@ -836,23 +825,6 @@ $$
 $$
 \mathrm{row} = \frac{y_0 - y}{dy} - 0.5
 $$
-
-#### True Orthophoto Nadir View Selection
-For each pixel center on the orthophoto grid, vertical downward rays are cast from an elevated horizontal plane $z = z_{\max} + 10$ along direction $(0, 0, -1)$, intersecting the 3D surface mesh at $P \in \mathbb{R}^3$.
-
-For each registered camera view $v$ with center $C_v$, the cosine of the optical ray angle relative to the vertical nadir axis is:
-
-$$
-\cos(\theta_{\mathrm{nadir}}) = \frac{(C_v - P)_z}{\|C_v - P\|_2}
-$$
-
-Subject to the reverse LOS unoccluded visibility condition ($t_{\mathrm{hit}} \ge D - \epsilon$), the camera view maximizing nadir alignment is selected:
-
-$$
-v^* = \arg\max_{v \in \mathcal{V}_{\mathrm{unoccluded}}} \cos(\theta_{\mathrm{nadir}})
-$$
-
-RGB values are sampled bilinearly from view $v^*$ and encoded into the output Cloud-Optimized GeoTIFF.
 
 ### 5. Active-Learning Multi-View Consensus & FP/FN Auditing Math
 
@@ -991,7 +963,7 @@ evaluated independently across $N_{\min} \in \{1, 2, 3\}$.
 
 RayLabel automatically inspects device VRAM at runtime and configures optimal execution profiles across 6 hardware tiers:
 
-| GPU Tier | Available VRAM | Default Mode | Backbone Model | Frozen Blocks | Batch Size | Grad Accum | Precision | COLMAP Max Img |
+| GPU Tier | Available VRAM | Default Mode | Backbone Model | Frozen Blocks | Batch Size | Grad Accum | Precision | Max Image Side |
 | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`cpu`** | 0 GB (No CUDA) | `embed` | DINOv3 ViT-S/16 | 12 (All) | 8 | 1 | `32-true` | 1600 px |
 | **`lt2`** | < 2.25 GB (e.g. MX550) | `distill` | DINOv3 → YOLO-n / MobileNet | 12 (All teacher) | 16 | 4 | `16-mixed` | 1600 px |
@@ -1006,7 +978,7 @@ RayLabel automatically inspects device VRAM at runtime and configures optimal ex
 
 ### 1. Prerequisites
 Before running RayLabel, ensure the following are installed on your host system:
-1. **Pixi Package Manager:** RayLabel relies on [Pixi](https://pixi.sh) to isolate CUDA C++ extensions, GDAL, COLMAP, and Open3D:
+1. **Pixi Package Manager:** RayLabel relies on [Pixi](https://pixi.sh) to isolate CUDA C++ extensions, GDAL, and Open3D:
    - **Linux / macOS:**
      ```bash
      curl -fsSL https://pixi.sh/install.sh | bash
@@ -1077,22 +1049,22 @@ RayLabel supports two first-class geometry representations across the entire ann
 The `--task-type` option is supported across all downstream tools:
 ```bash
 # 1. Propagate 2D annotations into bounding boxes across views via 3D raycasting
-pixi run raylabel propagate --task-type bbox --images-dir data/survey/images --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0
+pixi run raylabel propagate --task-type bbox --odm-dir data/odm_survey
 
 # 2. Interactive or Headless Annotation with bounding boxes
-pixi run raylabel annotate --task-type bbox --images-dir data/survey/images --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0
+pixi run raylabel annotate --task-type bbox --odm-dir data/odm_survey
 
 # 3. Offline Multi-Scale Slicing clipping to bounding boxes
-pixi run raylabel slice --task-type bbox --images-dir data/survey/images --annotations-dir data/survey/annotations --output-dir data/slices
+pixi run raylabel slice --task-type bbox --images-dir data/odm_survey/images --annotations-dir data/odm_survey/annotations --output-dir data/slices
 
 # 4. Supervised Model Training on bounding box tiles
 pixi run raylabel train-model --task-type bbox --slices-dir data/slices/512 --output-dir checkpoints/model_bbox
 
 # 5. Pre-Labeling Unlabeled Raw UAV Frames with Bounding Box Predictions
-pixi run raylabel prelabel --task-type bbox --images-dir data/survey/images --model checkpoints/model_bbox/model.pt --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0
+pixi run raylabel prelabel --task-type bbox --odm-dir data/odm_survey --model checkpoints/model_bbox/model.pt
 
 # 6. Auditing & Auto-Correcting Bounding Box Labels
-pixi run raylabel audit-labels --task-type bbox --images-dir data/survey/images --model checkpoints/model_bbox/model.pt --mesh data/survey/mesh.ply --colmap-dir data/survey/sparse/0 --auto-correct
+pixi run raylabel audit-labels --task-type bbox --odm-dir data/odm_survey --model checkpoints/model_bbox/model.pt --auto-correct
 ```
 
 ---
@@ -1104,21 +1076,18 @@ Both `raylabel <command>` and `python -m raylabel <command>` are supported.
 | Command | Purpose |
 | :--- | :--- |
 | `raylabel gpu-info` | Inspect GPU hardware, detected VRAM, and GPU tier execution profiles. |
-| `raylabel fetch-sample` | Download real-world ODM aerial survey or generate deterministic synthetic survey. |
-| `raylabel reconstruct` | Run incremental COLMAP SfM and Open3D Poisson surface meshing. |
-| `raylabel georef` | Align reconstruction to real-world UTM coordinates using EXIF GPS fixes. |
-| `raylabel ortho` | Raycast vertical rays to build DSM and synthesize a Cloud-Optimized True Orthophoto. |
-| `raylabel annotate` | Launch interactive Labelme GUI with real-time 3D raycast propagation. |
-| `raylabel propagate` | Headless batch 3D raycast propagation across camera views (supports `--ortho`). |
-| `raylabel spatial-split` | Leakage-free 3D raycast spatial dataset partitioning with zero cross-split object leakage. |
+| `raylabel fetch-sample` | Generate deterministic synthetic ODM aerial survey or download sample imagery. |
+| `raylabel annotate` | Launch interactive Labelme GUI with real-time 3D raycast propagation (`--odm-dir`). |
+| `raylabel propagate` | Headless batch 3D raycast propagation across camera views and orthophoto (`--odm-dir`). |
+| `raylabel spatial-split` | Leakage-free 3D raycast spatial dataset partitioning with zero cross-split object leakage (`--odm-dir`). |
 | `raylabel slice` | Multi-scale SAHI grid tiling on raw UAV frames with Shapely polygon clipping. |
 | `raylabel download-weights` | Download official Meta DINOv3 model checkpoints from Hugging Face into local directory. |
 | `raylabel train-ssl` | Self-supervised learning and DINOv3 knowledge distillation across GPU tiers. |
 | `raylabel train-model` | Supervised segmentation model training on sliced raw UAV tile pyramids. |
-| `raylabel prelabel` | Pre-label unlabeled raw UAV images with sliding-window inference & 3D consensus. |
-| `raylabel audit-labels` | Flag & correct False Positive (FP) and False Negative (FN) annotations across raw images. |
-| `raylabel eval-3d` | 2D vs. 3D DBSCAN consensus grid search & F1-confidence evaluation across minpts=1,2,3. |
-| `raylabel export-map` | Generate map-space consensus predictions and optional predictions vs. GT map overlays. |
+| `raylabel prelabel` | Pre-label unlabeled raw UAV images with sliding-window inference & 3D consensus (`--odm-dir`). |
+| `raylabel audit-labels` | Flag & correct False Positive (FP) and False Negative (FN) annotations across raw images (`--odm-dir`). |
+| `raylabel eval-3d` | 2D vs. 3D DBSCAN consensus grid search & F1-confidence evaluation across minpts=1,2,3 (`--odm-dir`). |
+| `raylabel export-map` | Generate map-space consensus predictions and optional predictions vs. GT map overlays (`--odm-dir`). |
 | `raylabel embed` | Extract L2-normalized feature embeddings from tiles into `embeddings.pt`. |
 | `raylabel similar` | Nearest-neighbor tile retrieval ranked by cosine similarity. |
 

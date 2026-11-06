@@ -104,11 +104,11 @@ class ObjectFootprint3D:
         )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class SpatialSplitConfig:
-    images_dir: Path
-    mesh_path: Path
-    colmap_dir: Path
+    images_dir: Path = Path("images")
+    mesh_path: Path = Path("mesh.ply")
+    colmap_dir: Path = Path("opensfm")
     annotations_dir: Path | None = None
     output_path: Path = Path("data/spatial_split.json")
     train_ratio: float = 0.70
@@ -121,6 +121,38 @@ class SpatialSplitConfig:
     ortho_path: Path | None = None
     map_output_path: Path | None = None
     geojson_output_path: Path | None = None
+    odm_dir: Path | None = None
+    reconstruction_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.odm_dir is not None:
+            from raylabel._typed.odm import resolve_odm_paths
+
+            paths = resolve_odm_paths(
+                self.odm_dir,
+                images_dir=self.images_dir if self.images_dir != Path("images") else None,
+                mesh_path=self.mesh_path if self.mesh_path != Path("mesh.ply") else None,
+                reconstruction_path=(
+                    self.reconstruction_path
+                    if self.reconstruction_path is not None
+                    else (self.colmap_dir if self.colmap_dir != Path("opensfm") else None)
+                ),
+                ortho_path=self.ortho_path,
+                annotations_dir=self.annotations_dir,
+            )
+            self.images_dir = paths.images_dir
+            self.mesh_path = paths.mesh_path
+            self.colmap_dir = paths.reconstruction_path
+            if self.ortho_path is None:
+                self.ortho_path = paths.ortho_path
+            if (
+                self.annotations_dir is None
+                and paths.annotations_dir is not None
+                and paths.annotations_dir.exists()
+            ):
+                self.annotations_dir = paths.annotations_dir
+        if self.reconstruction_path is not None:
+            self.colmap_dir = self.reconstruction_path
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +308,14 @@ def export_spatial_split_geojson(
         m = re.search(r'AUTHORITY\["EPSG",\s*"(\d+)"\]', manifest.crs_wkt)
         if m:
             epsg = int(m.group(1))
+        else:
+            try:
+                import pyproj
+
+                crs = pyproj.CRS.from_wkt(manifest.crs_wkt)
+                epsg = crs.to_epsg()
+            except Exception:
+                epsg = None
 
     features: list[dict[str, Any]] = []
 
@@ -549,9 +589,10 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
             xmax = float(c_cam[0])
             ymax = float(c_cam[1])
 
-        cw_tuple = (float(c_world[0]), float(c_world[1]), float(c_world[2]))
-        bounds_tuple = (xmin, ymin, xmax, ymax)
-        centroids_2d.append((float(c_world[0]), float(c_world[1])))
+        cw_raw = (float(c_world[0]), float(c_world[1]), float(c_world[2]))
+        cw_tuple = engine.project_frame.to_utm_vec3(cw_raw)
+        bounds_tuple = engine.project_frame.to_utm_bounds_xy((xmin, ymin, xmax, ymax))
+        centroids_2d.append((cw_tuple[0], cw_tuple[1]))
         view_records.append(
             {
                 "image_name": img_p.name,
@@ -741,6 +782,9 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
                     rad = 1.0
                     pts_stored = c3d[None, :]
 
+            c3d = np.asarray(engine.project_frame.to_utm_vec3(c3d), dtype=np.float64)
+            pts_stored = engine.project_frame.to_utm_xyz(pts_stored)
+
             observations.append(
                 _AnnotationObs(
                     image_name=img_p.name,
@@ -921,6 +965,8 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
             crs_wkt_val, _ = read_raster_crs(config.ortho_path)
         except Exception:
             crs_wkt_val = ""
+    if not crs_wkt_val and engine.project_frame.crs_wkt:
+        crs_wkt_val = engine.project_frame.crs_wkt
 
     manifest = SpatialSplitManifest(
         train_images=train_images,

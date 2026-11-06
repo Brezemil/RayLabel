@@ -14,9 +14,9 @@ from typing import Annotated
 import typer
 from rich.table import Table
 
-from raylabel._typed.colmap import load_reconstruction
 from raylabel._typed.labelme_gui import is_gui_available
 from raylabel._typed.o3d import MeshScene
+from raylabel._typed.odm import load_reconstruction, resolve_odm_paths
 from raylabel.annotation.app import AnnotateConfig, launch_annotator
 from raylabel.annotation.raycaster import PropagationConfig, RaycastingEngine, propagate_dataset
 from raylabel.annotation.sidecar import TaskType
@@ -27,30 +27,39 @@ from raylabel.training import SplitName
 
 @app.command("annotate")
 def annotate(
+    odm_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--odm-dir",
+            "-d",
+            help="Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho)",
+        ),
+    ] = None,
     images_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--images-dir",
             "-i",
             help="Directory of aerial survey images.",
         ),
-    ],
+    ] = None,
     mesh: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--mesh",
             "-m",
             help="Path to 3D surface mesh (mesh.ply).",
         ),
-    ],
+    ] = None,
     colmap_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option(
+            "--reconstruction",
             "--colmap-dir",
             "-c",
-            help="Path to COLMAP sparse model directory.",
+            help="Path to OpenSfM reconstruction.json or ODM directory.",
         ),
-    ],
+    ] = None,
     annotations_dir: Annotated[
         Path | None,
         typer.Option(
@@ -88,8 +97,37 @@ def annotate(
             help="Target split ('train', 'val', or 'test') to label/propagate.",
         ),
     ] = None,
+    ortho: Annotated[
+        Path | None,
+        typer.Option(
+            "--ortho",
+            help="Path to georeferenced orthophoto GeoTIFF (odm_orthophoto.tif).",
+        ),
+    ] = None,
 ) -> None:
     """Launch Labelme GUI with real-time 3D raycast polygon propagation."""
+    if odm_dir is not None:
+        odm_paths = resolve_odm_paths(
+            odm_dir,
+            images_dir=images_dir,
+            mesh_path=mesh,
+            reconstruction_path=colmap_dir,
+            annotations_dir=annotations_dir,
+        )
+        images_dir = odm_paths.images_dir
+        mesh = odm_paths.mesh_path
+        colmap_dir = odm_paths.reconstruction_path
+        if annotations_dir is None and odm_paths.annotations_dir is not None:
+            annotations_dir = odm_paths.annotations_dir
+        if ortho is None and odm_paths.ortho_path is not None and odm_paths.ortho_path.exists():
+            ortho = odm_paths.ortho_path
+
+    if images_dir is None or mesh is None or colmap_dir is None:
+        console.print(
+            "[red]Error:[/red] Provide --odm-dir or explicit --images-dir, --mesh, and --reconstruction."
+        )
+        raise typer.Exit(code=1)
+
     if not is_gui_available() and not headless:
         console.print(
             "[yellow]Display server not available. Falling back to headless propagation mode.[/yellow]"
@@ -106,6 +144,8 @@ def annotate(
         task_type=task_type,
         split_file=split_file,
         split=split,
+        odm_dir=odm_dir,
+        ortho_path=ortho,
     )
     exit_code = launch_annotator(config)
     if exit_code != 0:
@@ -115,30 +155,39 @@ def annotate(
 
 @app.command("propagate")
 def propagate(
+    odm_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--odm-dir",
+            "-d",
+            help="Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho)",
+        ),
+    ] = None,
     images_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--images-dir",
             "-i",
             help="Directory of aerial survey images.",
         ),
-    ],
+    ] = None,
     mesh: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--mesh",
             "-m",
             help="Path to 3D surface mesh (mesh.ply).",
         ),
-    ],
+    ] = None,
     colmap_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option(
+            "--reconstruction",
             "--colmap-dir",
             "-c",
-            help="Path to COLMAP sparse model directory.",
+            help="Path to OpenSfM reconstruction.json or ODM directory.",
         ),
-    ],
+    ] = None,
     annotations_dir: Annotated[
         Path | None,
         typer.Option(
@@ -199,6 +248,29 @@ def propagate(
     ] = None,
 ) -> None:
     """Propagate 2D polygon annotations across camera views using 3D raycasting."""
+    if odm_dir is not None:
+        odm_paths = resolve_odm_paths(
+            odm_dir,
+            images_dir=images_dir,
+            mesh_path=mesh,
+            reconstruction_path=colmap_dir,
+            ortho_path=ortho_path,
+            annotations_dir=annotations_dir,
+        )
+        images_dir = odm_paths.images_dir
+        mesh = odm_paths.mesh_path
+        colmap_dir = odm_paths.reconstruction_path
+        if ortho_path is None and odm_paths.ortho_path is not None:
+            ortho_path = odm_paths.ortho_path
+        if annotations_dir is None and odm_paths.annotations_dir is not None:
+            annotations_dir = odm_paths.annotations_dir
+
+    if images_dir is None or mesh is None or colmap_dir is None:
+        console.print(
+            "[red]Error:[/red] Provide --odm-dir or explicit --images-dir, --mesh, and --reconstruction."
+        )
+        raise typer.Exit(code=1)
+
     console.print(f"[bold]Propagating polygon annotations across views in {images_dir}...[/bold]")
     scene = MeshScene(mesh)
     rec = load_reconstruction(colmap_dir)

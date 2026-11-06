@@ -15,6 +15,7 @@ import typer
 from rich.panel import Panel
 from rich.table import Table
 
+from raylabel._typed.odm import resolve_odm_paths
 from raylabel.annotation.sidecar import TaskType
 from raylabel.cli._common import app, console
 from raylabel.tiers import GpuTier
@@ -31,30 +32,39 @@ from raylabel.training import (
 
 @app.command("spatial-split")
 def spatial_split_cmd(
+    odm_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--odm-dir",
+            "-d",
+            help="Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho)",
+        ),
+    ] = None,
     images_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--images-dir",
             "-i",
             help="Directory containing full-resolution raw UAV aerial survey images.",
         ),
-    ],
+    ] = None,
     mesh: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--mesh",
             "-m",
             help="Path to 3D surface mesh (mesh.ply).",
         ),
-    ],
+    ] = None,
     colmap_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option(
+            "--reconstruction",
             "--colmap-dir",
             "-c",
-            help="Path to COLMAP sparse model directory.",
+            help="Path to OpenSfM reconstruction.json or ODM directory.",
         ),
-    ],
+    ] = None,
     annotations_dir: Annotated[
         Path | None,
         typer.Option(
@@ -129,6 +139,29 @@ def spatial_split_cmd(
     ] = None,
 ) -> None:
     """Compute a leakage-free 3D raycast spatial dataset split for multi-view UAV aerial photogrammetry."""
+    if odm_dir is not None:
+        odm_paths = resolve_odm_paths(
+            odm_dir,
+            images_dir=images_dir,
+            mesh_path=mesh,
+            reconstruction_path=colmap_dir,
+            ortho_path=ortho,
+            annotations_dir=annotations_dir,
+        )
+        images_dir = odm_paths.images_dir
+        mesh = odm_paths.mesh_path
+        colmap_dir = odm_paths.reconstruction_path
+        if ortho is None and odm_paths.ortho_path is not None:
+            ortho = odm_paths.ortho_path
+        if annotations_dir is None and odm_paths.annotations_dir is not None:
+            annotations_dir = odm_paths.annotations_dir
+
+    if images_dir is None or mesh is None or colmap_dir is None:
+        console.print(
+            "[red]Error:[/red] Provide --odm-dir or explicit --images-dir, --mesh, and --reconstruction."
+        )
+        raise typer.Exit(code=1)
+
     console.print(f"[bold]Computing leakage-free 3D spatial split for {images_dir}...[/bold]")
     config = SpatialSplitConfig(
         images_dir=images_dir,
@@ -144,6 +177,7 @@ def spatial_split_cmd(
         ortho_path=ortho,
         map_output_path=map_output,
         geojson_output_path=geojson_output,
+        odm_dir=odm_dir,
     )
     try:
         manifest = compute_spatial_split(config)
@@ -171,32 +205,41 @@ def spatial_split_cmd(
 
 @app.command("eval-3d")
 def eval_3d_cmd(
+    odm_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--odm-dir",
+            "-d",
+            help="Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho)",
+        ),
+    ] = None,
     images_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--images-dir",
             "--images",
             "-i",
             help="Directory containing full-resolution raw UAV aerial survey images.",
         ),
-    ],
+    ] = None,
     mesh: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--mesh",
             "-m",
             help="Path to 3D surface mesh (mesh.ply).",
         ),
-    ],
+    ] = None,
     colmap_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option(
+            "--reconstruction",
             "--colmap-dir",
             "--sparse",
             "-c",
-            help="Path to COLMAP sparse model directory.",
+            help="Path to OpenSfM reconstruction.json or ODM directory.",
         ),
-    ],
+    ] = None,
     model: Annotated[
         Path | None,
         typer.Option(
@@ -303,6 +346,29 @@ def eval_3d_cmd(
     ] = None,
 ) -> None:
     """Evaluate 2D detections vs 3D DBSCAN consensus and run hyperparameter grid search across minpts 1, 2, 3."""
+    if odm_dir is not None:
+        odm_paths = resolve_odm_paths(
+            odm_dir,
+            images_dir=images_dir,
+            mesh_path=mesh,
+            reconstruction_path=colmap_dir,
+            ortho_path=ortho,
+            annotations_dir=annotations_dir,
+        )
+        images_dir = odm_paths.images_dir
+        mesh = odm_paths.mesh_path
+        colmap_dir = odm_paths.reconstruction_path
+        if ortho is None and odm_paths.ortho_path is not None:
+            ortho = odm_paths.ortho_path
+        if annotations_dir is None and odm_paths.annotations_dir is not None:
+            annotations_dir = odm_paths.annotations_dir
+
+    if images_dir is None or mesh is None or colmap_dir is None:
+        console.print(
+            "[red]Error:[/red] Provide --odm-dir or explicit --images-dir, --mesh, and --reconstruction."
+        )
+        raise typer.Exit(code=1)
+
     console.print(f"[bold]Evaluating 3D consensus performance on {images_dir}...[/bold]")
     eps_grid = tuple(eps) if eps is not None else (0.5, 1.0, 1.5, 2.0, 3.0, 5.0)
     iou_grid = tuple(iou) if iou is not None else (0.25, 0.50, 0.75)
@@ -323,6 +389,7 @@ def eval_3d_cmd(
         task_type=task_type,
         gpu_tier=gpu_tier,
         ortho_path=ortho,
+        odm_dir=odm_dir,
     )
     try:
         summary = evaluate_3d_consensus(config)
@@ -404,32 +471,41 @@ def eval_3d_cmd(
 
 @app.command("export-map")
 def export_map_cmd(
+    odm_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--odm-dir",
+            "-d",
+            help="Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho)",
+        ),
+    ] = None,
     images_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--images-dir",
             "--images",
             "-i",
             help="Directory containing full-resolution raw UAV aerial survey images.",
         ),
-    ],
+    ] = None,
     mesh: Annotated[
-        Path,
+        Path | None,
         typer.Option(
             "--mesh",
             "-m",
             help="Path to 3D surface mesh (mesh.ply).",
         ),
-    ],
+    ] = None,
     colmap_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option(
+            "--reconstruction",
             "--colmap-dir",
             "--sparse",
             "-c",
-            help="Path to COLMAP sparse model directory.",
+            help="Path to OpenSfM reconstruction.json or ODM directory.",
         ),
-    ],
+    ] = None,
     output_dir: Annotated[
         Path,
         typer.Option(
@@ -559,6 +635,29 @@ def export_map_cmd(
     ] = None,
 ) -> None:
     """Generate map-space consensus predictions and optional predictions vs. GT map overlays."""
+    if odm_dir is not None:
+        odm_paths = resolve_odm_paths(
+            odm_dir,
+            images_dir=images_dir,
+            mesh_path=mesh,
+            reconstruction_path=colmap_dir,
+            ortho_path=ortho,
+            annotations_dir=annotations_dir,
+        )
+        images_dir = odm_paths.images_dir
+        mesh = odm_paths.mesh_path
+        colmap_dir = odm_paths.reconstruction_path
+        if ortho is None and odm_paths.ortho_path is not None:
+            ortho = odm_paths.ortho_path
+        if annotations_dir is None and odm_paths.annotations_dir is not None:
+            annotations_dir = odm_paths.annotations_dir
+
+    if images_dir is None or mesh is None or colmap_dir is None:
+        console.print(
+            "[red]Error:[/red] Provide --odm-dir or explicit --images-dir, --mesh, and --reconstruction."
+        )
+        raise typer.Exit(code=1)
+
     console.print(f"[bold]Generating map-space prediction map for {images_dir}...[/bold]")
     config = ExportMapConfig(
         images_dir=images_dir,
@@ -580,6 +679,7 @@ def export_map_cmd(
         overlap=overlap,
         task_type=task_type,
         gpu_tier=gpu_tier,
+        odm_dir=odm_dir,
     )
     try:
         summary = export_prediction_map(config)

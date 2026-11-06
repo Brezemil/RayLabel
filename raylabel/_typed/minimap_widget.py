@@ -1,0 +1,569 @@
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false, reportAttributeAccessIssue=false
+"""Typed interactive orthophoto mini-map and overlapping view selector dock widget."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from shapely.geometry import Polygon as ShapelyPolygon  # type: ignore[import-untyped]
+
+from raylabel._typed.eval_viz import load_ortho_backdrop
+from raylabel._typed.labelme_gui import HAS_QT
+
+if TYPE_CHECKING:
+    from raylabel.annotation.raycaster import RaycastingEngine
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class ViewFootprintInfo:
+    """Ground footprint geometry and bounds for a single camera view."""
+
+    image_name: str
+    centroid_utm: tuple[float, float]
+    polygon_utm: list[tuple[float, float]]
+    bounds_utm: tuple[float, float, float, float]  # (xmin, ymin, xmax, ymax)
+
+
+if HAS_QT:
+    from PySide6 import QtGui  # type: ignore[import-untyped,import-not-found]
+    from PySide6.QtCore import QPointF, QRectF, Qt, Signal  # type: ignore[import-untyped,import-not-found]
+    from PySide6.QtGui import (  # type: ignore[import-untyped,import-not-found]
+        QBrush,
+        QColor,
+        QFont,
+        QImage,
+        QPainter,
+        QPen,
+        QPixmap,
+        QPolygonF,
+    )
+    from PySide6.QtWidgets import QWidget  # type: ignore[import-untyped,import-not-found]
+
+    class OrthophotoMiniMapWidget(QWidget):  # type: ignore[misc]
+        """Interactive dock widget displaying zoomed orthophoto and overlapping camera views."""
+
+        image_selected = Signal(str)
+
+        def __init__(
+            self,
+            engine: RaycastingEngine,
+            ortho_path: Path | None = None,
+            parent: QWidget | None = None,
+        ) -> None:
+            super().__init__(parent)
+            self.engine = engine
+            self.ortho_path = ortho_path
+            self.active_image: str | None = None
+            self.zoom_factor: float = 1.0
+            self.pan_offset: QPointF = QPointF(0.0, 0.0)
+            self.cycle_layer_index: int = 0  # 0 = none selected, 1..N = overlapping layer index
+
+            self._view_footprints: dict[str, ViewFootprintInfo] = {}
+            self._shapely_polygons: dict[str, ShapelyPolygon] = {}
+            self._overlapping_views: list[tuple[str, float]] = []  # (name, overlap_pct)
+            self._ortho_pixmap: QPixmap | None = None
+            self._ortho_extent: tuple[float, float, float, float] | None = None
+
+            self._is_dragging: bool = False
+            self._drag_start: QPointF = QPointF(0.0, 0.0)
+            self._banner_rect: QRectF | None = None
+
+            self.setMinimumSize(280, 240)
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            self.setMouseTracking(True)
+
+            self._init_orthophoto()
+            self._init_footprints()
+
+        def _init_orthophoto(self) -> None:
+            """Load orthophoto backdrop into QPixmap if available."""
+            if self.ortho_path is None or not self.ortho_path.exists():
+                return
+            try:
+                backdrop = load_ortho_backdrop(self.ortho_path)
+                if backdrop is not None:
+                    rgb, extent = backdrop
+                    h, w, c = rgb.shape
+                    bytes_per_line = c * w
+                    # Ensure contiguous buffer
+                    contig_rgb = np.ascontiguousarray(rgb)
+                    qimg = QImage(
+                        contig_rgb.data,
+                        w,
+                        h,
+                        bytes_per_line,
+                        QImage.Format.Format_RGB888,
+                    )
+                    self._ortho_pixmap = QPixmap.fromImage(qimg)
+                    self._ortho_extent = extent
+                    logger.info("Loaded orthophoto mini-map backdrop with extent %s", extent)
+            except Exception:
+                logger.warning("Failed to load orthophoto backdrop for mini-map", exc_info=True)
+
+        def _init_footprints(self) -> None:
+            """Precompute 3D raycast ground footprints in UTM coordinates for all views."""
+            for name, view in self.engine.views.items():
+                w, h = float(view.width), float(view.height)
+                # Sample 8 points around perimeter (corners + edge midpoints)
+                perimeter_px = np.array(
+                    [
+                        [0.5, 0.5],
+                        [w * 0.5, 0.5],
+                        [w - 0.5, 0.5],
+                        [w - 0.5, h * 0.5],
+                        [w - 0.5, h - 0.5],
+                        [w * 0.5, h - 0.5],
+                        [0.5, h - 0.5],
+                        [0.5, h * 0.5],
+                    ],
+                    dtype=np.float64,
+                )
+                pts_3d, hit = self.engine.raycast_pixels(view, perimeter_px)
+                hit_mask = np.asarray(hit, dtype=bool)
+
+                if int(np.count_nonzero(hit_mask)) >= 3:
+                    hit_pts = pts_3d[hit_mask]
+                    utm_pts = self.engine.project_frame.to_utm_xyz(hit_pts)
+                    polygon_utm = [(float(p[0]), float(p[1])) for p in utm_pts]
+                    cx = float(np.mean(utm_pts[:, 0]))
+                    cy = float(np.mean(utm_pts[:, 1]))
+                    min_x = float(np.min(utm_pts[:, 0]))
+                    min_y = float(np.min(utm_pts[:, 1]))
+                    max_x = float(np.max(utm_pts[:, 0]))
+                    max_y = float(np.max(utm_pts[:, 1]))
+                    bounds = (min_x, min_y, max_x, max_y)
+                else:
+                    c_cam = self.engine.project_frame.to_utm_vec3(tuple(view.center))
+                    cx, cy = float(c_cam[0]), float(c_cam[1])
+                    d = 15.0
+                    polygon_utm = [
+                        (cx - d, cy - d),
+                        (cx + d, cy - d),
+                        (cx + d, cy + d),
+                        (cx - d, cy + d),
+                    ]
+                    bounds = (cx - d, cy - d, cx + d, cy + d)
+
+                info = ViewFootprintInfo(
+                    image_name=name,
+                    centroid_utm=(cx, cy),
+                    polygon_utm=polygon_utm,
+                    bounds_utm=bounds,
+                )
+                self._view_footprints[name] = info
+                try:
+                    poly_geom = ShapelyPolygon(polygon_utm).buffer(0)
+                    self._shapely_polygons[name] = poly_geom
+                except Exception:
+                    pass
+
+        def set_active_image(self, image_name: str) -> None:
+            """Update the active image, re-center mini-map, and compute overlapping views."""
+            resolved = None
+            for k in self._view_footprints:
+                if k == image_name or Path(k).name == Path(image_name).name:
+                    resolved = k
+                    break
+            if resolved is None:
+                return
+
+            self.active_image = resolved
+            self.cycle_layer_index = 0
+            self.pan_offset = QPointF(0.0, 0.0)
+
+            # Recompute overlapping views
+            self._overlapping_views.clear()
+            act_geom = self._shapely_polygons.get(resolved)
+            act_area = float(act_geom.area) if act_geom is not None else 0.0
+
+            if act_geom is not None and act_area > 0:
+                for other_name, other_geom in self._shapely_polygons.items():
+                    if other_name == resolved:
+                        continue
+                    try:
+                        if act_geom.intersects(other_geom):
+                            inter_area = float(act_geom.intersection(other_geom).area)
+                            pct = (inter_area / act_area) * 100.0
+                            if pct >= 0.1:
+                                self._overlapping_views.append((other_name, pct))
+                    except Exception:
+                        pass
+                # Sort overlapping descending by overlap percentage
+                self._overlapping_views.sort(key=lambda x: x[1], reverse=True)
+
+            self.update()
+
+        def _get_viewport_bounds(self) -> tuple[float, float, float, float]:
+            """Compute current visible UTM bounding box (xmin, ymin, xmax, ymax) factoring pan and zoom."""
+            if self.active_image is not None and self.active_image in self._view_footprints:
+                fp = self._view_footprints[self.active_image]
+                cx, cy = fp.centroid_utm
+                bx0, by0, bx1, by1 = fp.bounds_utm
+                half_w = max((bx1 - bx0) * 0.85, 20.0)
+                half_h = max((by1 - by0) * 0.85, 20.0)
+            elif self._ortho_extent is not None:
+                ox0, ox1, oy0, oy1 = self._ortho_extent
+                cx = 0.5 * (ox0 + ox1)
+                cy = 0.5 * (oy0 + oy1)
+                half_w = 0.5 * (ox1 - ox0)
+                half_h = 0.5 * (oy1 - oy0)
+            else:
+                cx, cy = 0.0, 0.0
+                half_w, half_h = 50.0, 50.0
+
+            # Apply zoom
+            span_w = (half_w * 2.0) / max(self.zoom_factor, 0.05)
+            span_h = (half_h * 2.0) / max(self.zoom_factor, 0.05)
+
+            # Maintain aspect ratio of widget
+            widget_w = max(self.width(), 10)
+            widget_h = max(self.height(), 10)
+            widget_aspect = float(widget_w) / float(widget_h)
+            span_aspect = span_w / max(span_h, 1e-6)
+
+            if span_aspect > widget_aspect:
+                span_h = span_w / widget_aspect
+            else:
+                span_w = span_h * widget_aspect
+
+            # Convert pan_offset in pixels to UTM coordinates
+            m_per_px_x = span_w / float(widget_w)
+            m_per_px_y = span_h / float(widget_h)
+
+            utm_cx = cx - float(self.pan_offset.x()) * m_per_px_x
+            utm_cy = cy + float(self.pan_offset.y()) * m_per_px_y
+
+            return (
+                utm_cx - 0.5 * span_w,
+                utm_cy - 0.5 * span_h,
+                utm_cx + 0.5 * span_w,
+                utm_cy + 0.5 * span_h,
+            )
+
+        def _utm_to_pixel(
+            self, x: float, y: float, v_bounds: tuple[float, float, float, float]
+        ) -> tuple[float, float]:
+            """Convert UTM (x, y) to widget pixel coordinates (px, py)."""
+            v_xmin, v_ymin, v_xmax, v_ymax = v_bounds
+            w = float(self.width())
+            h = float(self.height())
+            px = ((x - v_xmin) / max(v_xmax - v_xmin, 1e-6)) * w
+            py = ((v_ymax - y) / max(v_ymax - v_ymin, 1e-6)) * h
+            return (px, py)
+
+        def _pixel_to_utm(
+            self, px: float, py: float, v_bounds: tuple[float, float, float, float]
+        ) -> tuple[float, float]:
+            """Convert widget pixel coordinates (px, py) to UTM (x, y)."""
+            v_xmin, v_ymin, v_xmax, v_ymax = v_bounds
+            w = float(self.width())
+            h = float(self.height())
+            x = v_xmin + (px / max(w, 1.0)) * (v_xmax - v_xmin)
+            y = v_ymax - (py / max(h, 1.0)) * (v_ymax - v_ymin)
+            return (x, y)
+
+        @property
+        def view_footprints(self) -> dict[str, ViewFootprintInfo]:
+            """Mapping of image name to ViewFootprintInfo."""
+            return self._view_footprints
+
+        @property
+        def overlapping_views(self) -> list[tuple[str, float]]:
+            """List of (image_name, overlap_pct) for current active view."""
+            return self._overlapping_views
+
+        def get_viewport_bounds(self) -> tuple[float, float, float, float]:
+            """Compute current visible UTM bounding box (xmin, ymin, xmax, ymax)."""
+            return self._get_viewport_bounds()
+
+        def utm_to_pixel(
+            self, x: float, y: float, v_bounds: tuple[float, float, float, float]
+        ) -> tuple[float, float]:
+            """Convert UTM (x, y) to widget pixel coordinates (px, py)."""
+            return self._utm_to_pixel(x, y, v_bounds)
+
+        def pixel_to_utm(
+            self, px: float, py: float, v_bounds: tuple[float, float, float, float]
+        ) -> tuple[float, float]:
+            """Convert widget pixel coordinates (px, py) to UTM (x, y)."""
+            return self._pixel_to_utm(px, py, v_bounds)
+
+        def paintEvent(self, event: Any) -> None:  # noqa: N802
+            """Render orthophoto backdrop, active camera footprint, overlapping views, and overlay HUD."""
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+            w = self.width()
+            h = self.height()
+            v_bounds = self._get_viewport_bounds()
+
+            # 1. Background Fill
+            painter.fillRect(0, 0, w, h, QColor(15, 23, 42))  # slate-900
+
+            # 2. Draw Orthophoto Pixmap
+            if self._ortho_pixmap is not None and self._ortho_extent is not None:
+                ox0, ox1, oy0, oy1 = self._ortho_extent
+                px_left, py_top = self._utm_to_pixel(ox0, oy1, v_bounds)
+                px_right, py_bottom = self._utm_to_pixel(ox1, oy0, v_bounds)
+                target_rect = QRectF(px_left, py_top, px_right - px_left, py_bottom - py_top)
+                painter.drawPixmap(
+                    target_rect, self._ortho_pixmap, QRectF(self._ortho_pixmap.rect())
+                )
+            else:
+                # Draw subtle grid lines
+                painter.setPen(QPen(QColor(51, 65, 85, 120), 1, Qt.PenStyle.DashLine))
+                for step_x in np.linspace(0, w, 6):
+                    painter.drawLine(int(step_x), 0, int(step_x), h)
+                for step_y in np.linspace(0, h, 6):
+                    painter.drawLine(0, int(step_y), w, int(step_y))
+
+            # 3. Draw Overlapping Views (unselected: subtle blue; highlighted: bright amber)
+            highlighted_name = None
+            if self.cycle_layer_index > 0 and self.cycle_layer_index <= len(
+                self._overlapping_views
+            ):
+                highlighted_name = self._overlapping_views[self.cycle_layer_index - 1][0]
+
+            for other_name, _ in reversed(self._overlapping_views):
+                if other_name == highlighted_name:
+                    continue  # Draw highlighted on top
+                fp = self._view_footprints.get(other_name)
+                if fp is None or len(fp.polygon_utm) < 3:
+                    continue
+
+                poly_pts = [
+                    QPointF(*self._utm_to_pixel(pt[0], pt[1], v_bounds)) for pt in fp.polygon_utm
+                ]
+                qpoly = QPolygonF(poly_pts)
+
+                painter.setPen(QPen(QColor(59, 130, 246, 180), 1.2, Qt.PenStyle.DashLine))
+                painter.setBrush(QBrush(QColor(59, 130, 246, 15)))
+                painter.drawPolygon(qpoly)
+
+                # Center dot
+                cx_px, cy_px = self._utm_to_pixel(fp.centroid_utm[0], fp.centroid_utm[1], v_bounds)
+                painter.setPen(QPen(QColor(255, 255, 255, 200), 1))
+                painter.setBrush(QBrush(QColor(59, 130, 246, 220)))
+                painter.drawEllipse(QPointF(cx_px, cy_px), 3.5, 3.5)
+
+            # Draw Highlighted Overlapping Layer
+            if highlighted_name is not None:
+                h_fp = self._view_footprints.get(highlighted_name)
+                if h_fp is not None and len(h_fp.polygon_utm) >= 3:
+                    h_pts = [
+                        QPointF(*self._utm_to_pixel(pt[0], pt[1], v_bounds))
+                        for pt in h_fp.polygon_utm
+                    ]
+                    painter.setPen(QPen(QColor(245, 158, 11, 240), 2.5, Qt.PenStyle.SolidLine))
+                    painter.setBrush(QBrush(QColor(245, 158, 11, 40)))
+                    painter.drawPolygon(QPolygonF(h_pts))
+
+                    hcx_px, hcy_px = self._utm_to_pixel(
+                        h_fp.centroid_utm[0], h_fp.centroid_utm[1], v_bounds
+                    )
+                    painter.setPen(QPen(QColor(255, 255, 255), 1.5))
+                    painter.setBrush(QBrush(QColor(245, 158, 11)))
+                    painter.drawEllipse(QPointF(hcx_px, hcy_px), 6.0, 6.0)
+
+            # 4. Draw Active View Footprint (bold green)
+            if self.active_image is not None and self.active_image in self._view_footprints:
+                act_fp = self._view_footprints[self.active_image]
+                if len(act_fp.polygon_utm) >= 3:
+                    act_pts = [
+                        QPointF(*self._utm_to_pixel(pt[0], pt[1], v_bounds))
+                        for pt in act_fp.polygon_utm
+                    ]
+                    painter.setPen(QPen(QColor(16, 185, 129, 250), 2.8, Qt.PenStyle.SolidLine))
+                    painter.setBrush(QBrush(QColor(16, 185, 129, 35)))
+                    painter.drawPolygon(QPolygonF(act_pts))
+
+                    acx_px, acy_px = self._utm_to_pixel(
+                        act_fp.centroid_utm[0], act_fp.centroid_utm[1], v_bounds
+                    )
+                    painter.setPen(QPen(QColor(255, 255, 255), 1.5))
+                    painter.setBrush(QBrush(QColor(16, 185, 129)))
+                    painter.drawEllipse(QPointF(acx_px, acy_px), 6.5, 6.5)
+
+            # 5. Top Overlay HUD Banner
+            banner_h = 50.0
+            banner_rect = QRectF(8.0, 8.0, float(w - 16), banner_h)
+            self._banner_rect = banner_rect
+
+            painter.setPen(QPen(QColor(100, 116, 139, 160), 1))
+            painter.setBrush(QBrush(QColor(15, 23, 42, 220)))
+            painter.drawRoundedRect(banner_rect, 6.0, 6.0)
+
+            painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+            if highlighted_name is not None:
+                pct = self._overlapping_views[self.cycle_layer_index - 1][1]
+                painter.setPen(QColor(245, 158, 11))  # amber
+                line1 = f"Layer [{self.cycle_layer_index}/{len(self._overlapping_views)}]: {Path(highlighted_name).name} ({pct:.1f}% overlap)"
+                painter.drawText(
+                    QRectF(16.0, 12.0, float(w - 32), 20.0),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    line1,
+                )
+                painter.setFont(QFont("Segoe UI", 8))
+                painter.setPen(QColor(203, 213, 225))  # slate-300
+                line2 = "Click banner or press Enter to switch to this image"
+                painter.drawText(
+                    QRectF(16.0, 32.0, float(w - 32), 18.0),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    line2,
+                )
+            else:
+                act_label = Path(self.active_image).name if self.active_image else "No active image"
+                painter.setPen(QColor(16, 185, 129))  # green
+                line1 = f"Active: {act_label}"
+                painter.drawText(
+                    QRectF(16.0, 12.0, float(w - 32), 20.0),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    line1,
+                )
+                painter.setFont(QFont("Segoe UI", 8))
+                painter.setPen(QColor(148, 163, 184))  # slate-400
+                n_over = len(self._overlapping_views)
+                line2 = f"{n_over} overlapping views | Scroll: cycle layers | Ctrl+Scroll: zoom"
+                painter.drawText(
+                    QRectF(16.0, 32.0, float(w - 32), 18.0),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    line2,
+                )
+
+        def wheelEvent(self, event: QtGui.QWheelEvent) -> None:  # noqa: N802
+            """Handle mouse wheel: Ctrl+Wheel zooms orthophoto, plain Wheel cycles overlapping camera layers."""
+            modifiers = event.modifiers()
+            delta = event.angleDelta().y()
+
+            if modifiers & Qt.KeyboardModifier.ControlModifier:
+                # Zoom in or out
+                if delta > 0:
+                    self.zoom_factor = min(self.zoom_factor * 1.20, 30.0)
+                elif delta < 0:
+                    self.zoom_factor = max(self.zoom_factor / 1.20, 0.10)
+                self.update()
+                event.accept()
+            else:
+                # Cycle overlapping layers
+                n_over = len(self._overlapping_views)
+                if n_over > 0:
+                    if delta > 0:
+                        self.cycle_layer_index = (self.cycle_layer_index + 1) % (n_over + 1)
+                    elif delta < 0:
+                        self.cycle_layer_index = (self.cycle_layer_index - 1) % (n_over + 1)
+                    self.update()
+                    event.accept()
+                else:
+                    super().wheelEvent(event)
+
+        def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
+            """Handle click navigation or start pan gesture."""
+            pos = event.position() if hasattr(event, "position") else event.pos()
+            btn = event.button()
+
+            if btn == Qt.MouseButton.LeftButton:
+                # 1. Click on highlighted layer banner
+                if (
+                    self.cycle_layer_index > 0
+                    and self._banner_rect is not None
+                    and self._banner_rect.contains(pos)
+                ):
+                    target_name = self._overlapping_views[self.cycle_layer_index - 1][0]
+                    self.image_selected.emit(target_name)
+                    return
+
+                # 2. Check if clicked near an image center dot
+                v_bounds = self._get_viewport_bounds()
+                for other_name, _ in self._overlapping_views:
+                    fp = self._view_footprints.get(other_name)
+                    if fp is None:
+                        continue
+                    cx_px, cy_px = self._utm_to_pixel(
+                        fp.centroid_utm[0], fp.centroid_utm[1], v_bounds
+                    )
+                    dist = float(np.hypot(pos.x() - cx_px, pos.y() - cy_px))
+                    if dist <= 12.0:
+                        self.image_selected.emit(other_name)
+                        return
+
+                # Start dragging (pan)
+                self._is_dragging = True
+                self._drag_start = QPointF(pos.x(), pos.y())
+            elif btn == Qt.MouseButton.MiddleButton:
+                self._is_dragging = True
+                self._drag_start = QPointF(pos.x(), pos.y())
+
+        def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
+            """Pan the orthophoto mini-map viewport when dragging."""
+            if self._is_dragging:
+                pos = event.position() if hasattr(event, "position") else event.pos()
+                dx = pos.x() - self._drag_start.x()
+                dy = pos.y() - self._drag_start.y()
+                self._drag_start = QPointF(pos.x(), pos.y())
+                self.pan_offset = QPointF(
+                    self.pan_offset.x() + dx,
+                    self.pan_offset.y() + dy,
+                )
+                self.update()
+
+        def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
+            """Stop pan dragging."""
+            self._is_dragging = False
+
+        def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:  # noqa: N802
+            """Press Enter or Space to switch to highlighted layer."""
+            if (
+                event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
+                and self.cycle_layer_index > 0
+                and self.cycle_layer_index <= len(self._overlapping_views)
+            ):
+                target_name = self._overlapping_views[self.cycle_layer_index - 1][0]
+                self.image_selected.emit(target_name)
+                event.accept()
+            else:
+                super().keyPressEvent(event)
+
+else:
+    # Headless stub when Qt is not installed or display server is absent
+    class OrthophotoMiniMapWidget:  # type: ignore[no-redef]
+        """Headless fallback stub for OrthophotoMiniMapWidget."""
+
+        image_selected: Any = None
+        cycle_layer_index: int = 0
+        active_image: str | None = None
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def set_active_image(self, image_name: str) -> None:
+            pass
+
+        @property
+        def view_footprints(self) -> dict[str, ViewFootprintInfo]:
+            return {}
+
+        @property
+        def overlapping_views(self) -> list[tuple[str, float]]:
+            return []
+
+        def get_viewport_bounds(self) -> tuple[float, float, float, float]:
+            return (0.0, 0.0, 100.0, 100.0)
+
+        def utm_to_pixel(
+            self, x: float, y: float, v_bounds: tuple[float, float, float, float]
+        ) -> tuple[float, float]:
+            return (0.0, 0.0)
+
+        def pixel_to_utm(
+            self, px: float, py: float, v_bounds: tuple[float, float, float, float]
+        ) -> tuple[float, float]:
+            return (0.0, 0.0)
+
+        def keyPressEvent(self, event: Any) -> None:  # noqa: N802
+            pass

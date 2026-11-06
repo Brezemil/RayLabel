@@ -5,7 +5,17 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from raylabel.camera import CameraSpec, PinholeIntrinsics, Pose, View, look_at
+from raylabel.camera import (
+    CameraSpec,
+    FisheyeIntrinsics,
+    OpenCVIntrinsics,
+    PinholeIntrinsics,
+    Pose,
+    View,
+    look_at,
+    rodrigues_to_rotmat,
+    rotmat_to_rodrigues,
+)
 from raylabel.geometry import (
     clip_ring_to_rect,
     cyclic_runs,
@@ -335,3 +345,154 @@ def test_geometry_polygon_helpers() -> None:
     # Clipping completely outside
     clipped_out = clip_ring_to_rect(square, xmin=50.0, ymin=50.0, xmax=60.0, ymax=60.0)
     assert len(clipped_out) == 0
+
+
+def test_rodrigues_roundtrip() -> None:
+    """Test Rodrigues angle-axis vector conversions and matrix invariants."""
+    # 1. Zero rotation vector
+    r_zero = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    r_zero_mat = rodrigues_to_rotmat(r_zero)
+    assert np.allclose(r_zero_mat, np.eye(3), atol=1e-12)
+    assert np.isclose(float(np.linalg.det(r_zero_mat)), 1.0, atol=1e-12)
+    r_zero_rec = rotmat_to_rodrigues(r_zero_mat)
+    assert np.allclose(r_zero_rec, r_zero, atol=1e-12)
+
+    # 2. Arbitrary axis-angle vectors
+    test_vectors = [
+        np.array([0.2, -0.4, 0.8], dtype=np.float64),
+        np.array([-1.2, 0.5, -0.3], dtype=np.float64),
+        np.array([0.01, -0.02, 0.03], dtype=np.float64),
+        np.array([1.5, 0.0, 0.0], dtype=np.float64),
+        np.array([0.0, -2.1, 0.0], dtype=np.float64),
+        np.array([0.0, 0.0, 1.8], dtype=np.float64),
+    ]
+    for rvec in test_vectors:
+        rot_mat = rodrigues_to_rotmat(rvec)
+        # Orthonormality: R @ R.T == I
+        assert np.allclose(rot_mat @ rot_mat.T, np.eye(3), atol=1e-12)
+        assert np.allclose(rot_mat.T @ rot_mat, np.eye(3), atol=1e-12)
+        # Proper rotation: det(R) == 1.0
+        assert np.isclose(float(np.linalg.det(rot_mat)), 1.0, atol=1e-12)
+        # Roundtrip R -> r -> R
+        r_rec = rotmat_to_rodrigues(rot_mat)
+        assert np.allclose(r_rec, rvec, atol=1e-10)
+        rot_rec = rodrigues_to_rotmat(r_rec)
+        assert np.allclose(rot_rec, rot_mat, atol=1e-10)
+
+    # 3. Near-pi rotations
+    axes = [
+        np.array([1.0, 0.0, 0.0], dtype=np.float64),
+        np.array([0.0, 1.0, 0.0], dtype=np.float64),
+        np.array([0.0, 0.0, 1.0], dtype=np.float64),
+        np.array([1.0, 1.0, 0.0], dtype=np.float64) / np.sqrt(2.0),
+        np.array([1.0, -1.0, 1.0], dtype=np.float64) / np.sqrt(3.0),
+    ]
+    for axis in axes:
+        for delta in (0.01, 0.001, 1e-4, 0.0):
+            angle = np.pi - delta
+            rvec = axis * angle
+            near_pi_mat = rodrigues_to_rotmat(rvec)
+            assert np.allclose(near_pi_mat @ near_pi_mat.T, np.eye(3), atol=1e-10)
+            assert np.isclose(float(np.linalg.det(near_pi_mat)), 1.0, atol=1e-10)
+            rec_near_pi = rodrigues_to_rotmat(rotmat_to_rodrigues(near_pi_mat))
+            assert np.allclose(rec_near_pi, near_pi_mat, atol=1e-6)
+
+
+def test_opencv_intrinsics_with_k3_roundtrip() -> None:
+    """Test OpenCV / Brown-Conrady camera model with k3 parameter roundtrip unprojection."""
+    # Realistic OpenSfM Brown camera model from DJI / Autel drone surveys
+    intr = OpenCVIntrinsics(
+        fx=4340.0,
+        fy=4340.0,
+        cx=2720.6,
+        cy=1772.7,
+        k1=0.0400,
+        k2=-0.1769,
+        p1=0.00366,
+        p2=-0.000797,
+        width=5472,
+        height=3648,
+        k3=0.2080,
+    )
+    assert intr.width == 5472
+    assert intr.height == 3648
+    assert intr.k3 == 0.2080
+
+    # Test normalized coordinates across sensor field of view
+    pts_norm = np.array(
+        [
+            [0.0, 0.0],
+            [0.1, 0.05],
+            [-0.2, 0.15],
+            [0.25, -0.2],
+            [-0.25, -0.25],
+            [0.05, -0.1],
+        ],
+        dtype=np.float64,
+    )
+    uv = intr.img_from_cam(pts_norm)
+    # Check that pixel coordinates fall within sensor bounds
+    assert np.all(uv[:, 0] >= 0.0) and np.all(uv[:, 0] <= 5472.0)
+    assert np.all(uv[:, 1] >= 0.0) and np.all(uv[:, 1] <= 3648.0)
+
+    # cam_from_img(img_from_cam(pts)) roundtrip error must be < 1e-6
+    pts_rec = intr.cam_from_img(uv)
+    max_norm_err = float(np.max(np.abs(pts_rec - pts_norm)))
+    assert max_norm_err < 1e-6, f"cam_from_img error {max_norm_err} exceeds 1e-6"
+
+    # img_from_cam roundtrip
+    uv_rec = intr.img_from_cam(pts_rec)
+    max_uv_err = float(np.max(np.abs(uv_rec - uv)))
+    assert max_uv_err < 1e-6, f"img_from_cam error {max_uv_err} exceeds 1e-6"
+
+
+def test_fisheye_intrinsics_roundtrip() -> None:
+    """Test OpenSfM equidistant fisheye camera model roundtrip unprojection and behind-camera rejection."""
+    intr = FisheyeIntrinsics(
+        fx=1500.0,
+        fy=1500.0,
+        cx=2000.0,
+        cy=1500.0,
+        k1=-0.05,
+        k2=0.01,
+        width=4000,
+        height=3000,
+    )
+    assert intr.width == 4000
+    assert intr.height == 3000
+
+    pts_norm = np.array(
+        [
+            [0.0, 0.0],
+            [0.2, 0.1],
+            [-0.3, 0.25],
+            [0.4, -0.3],
+            [-0.5, -0.4],
+        ],
+        dtype=np.float64,
+    )
+    uv = intr.img_from_cam(pts_norm)
+    assert not isinstance(uv, tuple)
+
+    pts_rec, _ = intr.cam_from_img(uv)
+    max_norm_err = float(np.max(np.abs(pts_rec - pts_norm)))
+    assert max_norm_err < 1e-6, f"Fisheye cam_from_img error {max_norm_err} exceeds 1e-6"
+
+    uv_rec = intr.img_from_cam(pts_rec)
+    assert not isinstance(uv_rec, tuple)
+    max_uv_err = float(np.max(np.abs(uv_rec - uv)))
+    assert max_uv_err < 1e-6, f"Fisheye img_from_cam error {max_uv_err} exceeds 1e-6"
+
+    # Behind-camera rejection (3D points with z <= 0)
+    pts_3d = np.array(
+        [
+            [0.0, 0.0, 10.0],
+            [0.5, 0.5, -1.0],
+            [-0.5, -0.5, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    _, valid_3d = intr.img_from_cam(pts_3d)
+    assert bool(valid_3d[0])
+    assert not bool(valid_3d[1])
+    assert not bool(valid_3d[2])

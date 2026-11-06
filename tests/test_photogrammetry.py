@@ -1,43 +1,37 @@
-"""Unit and geometry tests for photogrammetry, Open3D, and COLMAP typed adapters."""
+"""Unit and integration tests for OpenDroneMap (ODM) typed adapters, meshing, and acceptance gates."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import Any
 
 import numpy as np
-import pycolmap  # type: ignore[import-untyped]
 import pytest
 
-from raylabel._typed.colmap import (
-    ColmapIntrinsics,
+from raylabel._typed.o3d import MeshScene, poisson_mesh_from_points, save_mesh
+from raylabel._typed.odm import (
+    ProjectFrame,
+    load_project_frame,
     load_reconstruction,
+    resolve_odm_paths,
     save_synthetic_reconstruction,
 )
-from raylabel._typed.exif import read_gps
-from raylabel._typed.o3d import MeshScene, poisson_mesh_from_points, save_mesh
-from raylabel._typed.raster import RasterReader, raster_size
-from raylabel.camera import PinholeIntrinsics, View
-from raylabel.photogrammetry.georef import (
-    align_reconstruction_to_utm,
-    extract_image_gps_utm,
-    umeyama_similarity_transform,
-    utm_epsg_from_latlon,
-    wgs84_to_utm_epsg,
+from raylabel._typed.raster import RasterReader, read_geotransform, read_raster_crs
+from raylabel.annotation.raycaster import RaycastingEngine
+from raylabel.camera import (
+    FisheyeIntrinsics,
+    OpenCVIntrinsics,
+    PinholeIntrinsics,
+    SimpleRadialIntrinsics,
+    View,
+    rodrigues_to_rotmat,
 )
-from raylabel.photogrammetry.ortho import (
-    GeoTransform,
-    bilinear_sample_rgb,
-    generate_orthomosaic,
-)
-from raylabel.photogrammetry.pipeline import run_meshing
 from raylabel.photogrammetry.sample_data import generate_synthetic_drone_dataset
-from raylabel.types import Mat3, Points3D, Vec3
-
-pc: Any = pycolmap
+from raylabel.types import Float64Array, Points2D, Points3D
 
 
 def test_o3d_mesh_scene_raycasting(tmp_path: Path) -> None:
+    """Test Open3D mesh scene loading, bounding box calculation, and raycasting."""
     # Create a box [0, 1] x [0, 1] x [0, 1]
     v = np.array(
         [
@@ -91,6 +85,7 @@ def test_o3d_mesh_scene_raycasting(tmp_path: Path) -> None:
 
 
 def test_poisson_mesh_from_points(tmp_path: Path) -> None:
+    """Test Screened Poisson surface reconstruction from 3D points."""
     pts = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -108,245 +103,344 @@ def test_poisson_mesh_from_points(tmp_path: Path) -> None:
     assert res.stat().st_size > 0
 
 
-def test_colmap_intrinsics_pinhole_and_opencv() -> None:
-    # 1. SIMPLE_PINHOLE
-    cam_sp = pc.Camera(
-        model="SIMPLE_PINHOLE",
-        width=640,
-        height=480,
-        params=[500.0, 320.0, 240.0],
+def test_odm_project_frame_and_paths(tmp_path: Path) -> None:
+    """Test ProjectFrame coordinate transformations, coords.txt parsing, and ODM path resolution."""
+    # 1. ProjectFrame transformations
+    pf = ProjectFrame(
+        epsg=32633,
+        offset_xyz=(610860.0, 5277713.0, 0.0),
+        proj4="+proj=utm +zone=33 +datum=WGS84 +units=m +no_defs",
     )
-    intr_sp = ColmapIntrinsics(cam_sp)
-    assert intr_sp.width == 640
-    assert intr_sp.height == 480
+    assert pf.has_offset()
 
-    uv = np.array([[320.0, 240.0], [100.0, 150.0]], dtype=np.float64)
-    xy = intr_sp.cam_from_img(uv)
-    assert np.allclose(xy[0], [0.0, 0.0], atol=1e-6)
-    uv_proj = intr_sp.img_from_cam(xy)
-    assert np.allclose(uv, uv_proj, atol=1e-6)
+    pf_zero = ProjectFrame(epsg=32633, offset_xyz=(0.0, 0.0, 0.0))
+    assert not pf_zero.has_offset()
 
-    # 2. OPENCV camera model with distortion parameters
-    cam_cv = pc.Camera(
-        model="OPENCV",
-        width=800,
-        height=600,
-        params=[600.0, 600.0, 400.0, 300.0, 0.05, -0.02, 0.001, -0.001],
+    # 2D points to/from UTM
+    xy: Points2D = np.array([[10.0, 20.0], [0.0, 0.0]], dtype=np.float64)
+    utm_xy = pf.to_utm_xy(xy)
+    assert np.allclose(utm_xy, [[610870.0, 5277733.0], [610860.0, 5277713.0]])
+    loc_xy = pf.to_local_xy(utm_xy)
+    assert np.allclose(loc_xy, xy)
+
+    # 3D points to/from UTM
+    xyz: Points3D = np.array([[10.0, 20.0, 30.0], [0.0, 0.0, -5.0]], dtype=np.float64)
+    utm_xyz = pf.to_utm_xyz(xyz)
+    assert np.allclose(utm_xyz, [[610870.0, 5277733.0, 30.0], [610860.0, 5277713.0, -5.0]])
+    loc_xyz = pf.to_local_xyz(utm_xyz)
+    assert np.allclose(loc_xyz, xyz)
+
+    # Single vector conversion
+    vec: tuple[float, float, float] = (10.0, 20.0, 30.0)
+    utm_vec = pf.to_utm_vec3(vec)
+    assert utm_vec == (610870.0, 5277733.0, 30.0)
+
+    # Bounds conversion
+    bounds_local = (0.0, 0.0, 100.0, 200.0)
+    bounds_utm = pf.to_utm_bounds_xy(bounds_local)
+    assert bounds_utm == (610860.0, 5277713.0, 610960.0, 5277913.0)
+
+    # 2. Parsing coords.txt
+    coords_file = tmp_path / "coords.txt"
+    coords_file.write_text("WGS84 UTM 33N\n610860 5277713\n", encoding="utf-8")
+    loaded_pf = load_project_frame(coords_file)
+    assert loaded_pf.epsg == 32633
+    assert loaded_pf.offset_xyz == (610860.0, 5277713.0, 0.0)
+
+    # 3. Path resolution
+    odm_dir = tmp_path / "odm_project"
+    odm_dir.mkdir()
+    (odm_dir / "images").mkdir()
+    (odm_dir / "odm_meshing").mkdir()
+    (odm_dir / "opensfm").mkdir()
+    (odm_dir / "odm_georeferencing").mkdir()
+    (odm_dir / "odm_orthophoto").mkdir()
+
+    mesh_f = odm_dir / "odm_meshing" / "odm_mesh.ply"
+    mesh_f.touch()
+    rec_f = odm_dir / "opensfm" / "reconstruction.json"
+    rec_f.write_text("[]", encoding="utf-8")
+    coords_f = odm_dir / "odm_georeferencing" / "coords.txt"
+    coords_f.write_text("WGS84 UTM 33N\n610860 5277713\n", encoding="utf-8")
+    ortho_f = odm_dir / "odm_orthophoto" / "odm_orthophoto.tif"
+    ortho_f.touch()
+
+    paths = resolve_odm_paths(odm_dir)
+    assert paths.mesh_path == mesh_f
+    assert paths.reconstruction_path == rec_f
+    assert paths.coords_path == coords_f
+    assert paths.images_dir == odm_dir / "images"
+    assert paths.ortho_path == ortho_f
+
+    # Fallback to 2.5D mesh when 3D mesh is missing
+    mesh_f.unlink()
+    mesh_25d = odm_dir / "odm_meshing" / "odm_25dmesh.ply"
+    mesh_25d.touch()
+    paths_25d = resolve_odm_paths(odm_dir)
+    assert paths_25d.mesh_path == mesh_25d
+
+
+def test_odm_reconstruction_save_load_roundtrip(tmp_path: Path) -> None:
+    """Test saving and loading OpenSfM reconstruction across all camera models."""
+    rec_dir = tmp_path / "recon_test"
+
+    pinhole = PinholeIntrinsics(fx=800.0, fy=800.0, cx=320.0, cy=240.0, w=640, h=480)
+    radial = SimpleRadialIntrinsics(
+        focal=600.0, cx=400.0, cy=300.0, k1=-0.05, width=800, height=600
     )
-    intr_cv = ColmapIntrinsics(cam_cv)
-    uv_cv = np.array([[400.0, 300.0], [200.0, 250.0], [600.0, 450.0]], dtype=np.float64)
-    xy_cv = intr_cv.cam_from_img(uv_cv)
-    uv_cv_proj = intr_cv.img_from_cam(xy_cv)
-    assert np.allclose(uv_cv, uv_cv_proj, atol=1e-5)
-
-
-def test_reconstruction_save_load_roundtrip(tmp_path: Path) -> None:
-    model_dir = tmp_path / "sparse"
-    intr = PinholeIntrinsics(500.0, 500.0, 320.0, 240.0, 640, 480)
-    R: Mat3 = np.eye(3, dtype=np.float64)
-    t: Vec3 = np.array([1.0, 2.0, 3.0], dtype=np.float64)
-    v1 = View("frame_001.jpg", R, t, intr, image_id=1)
-    v2 = View("frame_002.jpg", R, t + np.array([2.0, 0.0, 0.0]), intr, image_id=2)
-
-    pts3d: Points3D = np.array([[0.0, 0.0, 5.0], [1.0, 1.0, 6.0]], dtype=np.float64)
-    colors = np.array([[255, 0, 0], [0, 255, 0]], dtype=np.uint8)
-
-    save_synthetic_reconstruction(model_dir, views=[v1, v2], points3d=pts3d, colors=colors)
-    assert (model_dir / "cameras.bin").exists() or (model_dir / "cameras.txt").exists()
-
-    rec = load_reconstruction(model_dir)
-    assert len(rec.views) == 2
-    assert "frame_001.jpg" in rec.views
-    assert "frame_002.jpg" in rec.views
-
-    v1_loaded = rec.views["frame_001.jpg"]
-    assert np.allclose(v1_loaded.center, v1.center, atol=1e-4)
-    assert len(rec.points3d) == 2
-    assert np.allclose(rec.points3d, pts3d, atol=1e-4)
-
-
-def test_utm_epsg_from_latlon() -> None:
-    # Zurich: lat 47.37, lon 8.54 -> UTM Zone 32N -> EPSG 32632
-    assert utm_epsg_from_latlon(47.37, 8.54) == 32632
-    # San Francisco: lat 37.77, lon -122.41 -> UTM Zone 10N -> EPSG 32610
-    assert utm_epsg_from_latlon(37.77, -122.41) == 32610
-    # Sydney: lat -33.86, lon 151.20 -> UTM Zone 56S -> EPSG 32756
-    assert utm_epsg_from_latlon(-33.86, 151.20) == 32756
-
-    with pytest.raises(ValueError):
-        utm_epsg_from_latlon(89.0, 0.0)
-
-
-def test_umeyama_similarity_transform() -> None:
-    rng = np.random.RandomState(42)
-    src = rng.randn(10, 3)
-    # Known ground-truth transformation
-    theta = np.pi / 4.0
-    R_gt: Mat3 = np.array(
-        [
-            [np.cos(theta), -np.sin(theta), 0.0],
-            [np.sin(theta), np.cos(theta), 0.0],
-            [0.0, 0.0, 1.0],
-        ],
-        dtype=np.float64,
+    brown = OpenCVIntrinsics(
+        fx=4340.0,
+        fy=4340.0,
+        cx=2720.6,
+        cy=1772.7,
+        k1=0.04,
+        k2=-0.17,
+        p1=0.003,
+        p2=-0.001,
+        width=5472,
+        height=3648,
+        k3=0.20,
     )
-    s_gt = 2.5
-    t_gt: Vec3 = np.array([100.0, -50.0, 25.0], dtype=np.float64)
-
-    dst = s_gt * (src @ R_gt.T) + t_gt
-
-    s, R, t = umeyama_similarity_transform(src, dst)
-    assert abs(s - s_gt) < 1e-10
-    assert np.allclose(R, R_gt, atol=1e-10)
-    assert np.allclose(t, t_gt, atol=1e-10)
-
-
-def test_bilinear_sample_rgb() -> None:
-    # Create simple 2x2 image
-    img = np.array(
-        [
-            [[10, 20, 30], [50, 60, 70]],
-            [[90, 100, 110], [130, 140, 150]],
-        ],
-        dtype=np.uint8,
+    fisheye = FisheyeIntrinsics(
+        fx=1500.0,
+        fy=1500.0,
+        cx=2000.0,
+        cy=1500.0,
+        k1=-0.05,
+        k2=0.01,
+        width=4000,
+        height=3000,
     )
-    # Sampling at center of pixel (0, 0) in COLMAP convention is uv = (0.5, 0.5)
-    uv_center = np.array([[0.5, 0.5]], dtype=np.float64)
-    c00 = bilinear_sample_rgb(img, uv_center)
-    assert np.allclose(c00[0], [10, 20, 30])
 
-    # Midpoint between (0.5, 0.5) and (1.5, 0.5) is (1.0, 0.5) -> average of [10,20,30] and [50,60,70]
-    uv_mid = np.array([[1.0, 0.5]], dtype=np.float64)
-    c_mid = bilinear_sample_rgb(img, uv_mid)
-    assert np.allclose(c_mid[0], [30, 40, 50])
+    v1 = View(
+        "v1.jpg", R=np.eye(3, dtype=np.float64), t=np.array([1.0, 2.0, 3.0]), intrinsics=pinhole
+    )
+    v2 = View(
+        "v2.jpg",
+        R=rodrigues_to_rotmat(np.array([0.1, 0.2, -0.3])),
+        t=np.array([4.0, 5.0, 6.0]),
+        intrinsics=radial,
+    )
+    v3 = View(
+        "v3.jpg",
+        R=rodrigues_to_rotmat(np.array([-0.2, 0.4, 0.1])),
+        t=np.array([7.0, 8.0, 9.0]),
+        intrinsics=brown,
+    )
+    v4 = View(
+        "v4.jpg",
+        R=rodrigues_to_rotmat(np.array([0.3, -0.1, 0.2])),
+        t=np.array([10.0, 11.0, 12.0]),
+        intrinsics=fisheye,
+    )
 
+    pts3d: Points3D = np.array(
+        [[0.0, 0.0, 5.0], [1.0, 1.0, 6.0], [-2.0, 3.0, 10.0]], dtype=np.float64
+    )
+    colors = np.array([[255, 0, 0], [0, 255, 0], [0, 0, 255]], dtype=np.uint8)
+    pf = ProjectFrame(
+        epsg=32632,
+        offset_xyz=(500000.0, 5200000.0, 0.0),
+        proj4="+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs",
+    )
 
-def test_generate_synthetic_drone_dataset_and_ortho(tmp_path: Path) -> None:
-    workspace = tmp_path / "survey"
-    res = generate_synthetic_drone_dataset(workspace, num_images=4, image_size=200)
+    save_synthetic_reconstruction(
+        rec_dir,
+        views=[v1, v2, v3, v4],
+        points3d=pts3d,
+        colors=colors,
+        project_frame=pf,
+    )
 
-    images_dir = res["images"]
-    sparse_dir = res["sparse"]
-    mesh_path = res["mesh"]
-    annotations_dir = res["annotations"]
-
-    assert images_dir.exists()
-    assert sparse_dir.exists()
-    assert mesh_path.exists()
-    assert annotations_dir.exists()
-
-    image_files = list(images_dir.glob("*.jpg"))
-    assert len(image_files) == 4
-
-    # Verify EXIF GPS fix on rendered images
-    gps0 = read_gps(image_files[0])
-    assert gps0 is not None
-    assert abs(gps0.latitude - 47.3769) < 0.1
-    assert abs(gps0.longitude - 8.5417) < 0.1
-
-    # Verify COLMAP reconstruction
-    rec = load_reconstruction(sparse_dir)
+    rec = load_reconstruction(rec_dir)
     assert len(rec.views) == 4
-    assert len(rec.points3d) > 0
 
-    # Verify sidecar JSON
-    sidecar_files = list(annotations_dir.glob("*.json"))
-    assert len(sidecar_files) >= 1
+    for v in (v1, v2, v3, v4):
+        loaded_v = rec.views[v.name]
+        assert np.allclose(loaded_v.R, v.R, atol=1e-5)
+        assert np.allclose(loaded_v.t, v.t, atol=1e-5)
+        assert np.allclose(loaded_v.center, v.center, atol=1e-5)
+        assert loaded_v.width == v.width
+        assert loaded_v.height == v.height
 
-    # Test GPS extraction and reconstruction alignment
-    coords, epsg = extract_image_gps_utm(images_dir)
-    assert len(coords) == 4
-    assert epsg == 32632
+        # Intrinsics projection equivalence at image center
+        norm_pt: Points2D = np.array([[0.05, -0.05]], dtype=np.float64)
+        uv_orig_res = v.intrinsics.img_from_cam(norm_pt)
+        uv_orig = uv_orig_res[0] if isinstance(uv_orig_res, tuple) else uv_orig_res
+        uv_load_res = loaded_v.intrinsics.img_from_cam(norm_pt)
+        uv_load = uv_load_res[0] if isinstance(uv_load_res, tuple) else uv_load_res
+        assert np.allclose(uv_orig, uv_load, atol=1e-3)
 
-    out_aligned = workspace / "sparse_utm"
-    georef_json = workspace / "georef.json"
-    n_aligned = align_reconstruction_to_utm(
-        sparse_dir,
-        images_dir,
-        out_aligned,
-        georef_json,
+    assert len(rec.points3d) == 3
+    assert np.allclose(rec.points3d, pts3d, atol=1e-5)
+
+    assert rec.project_frame is not None
+    assert rec.project_frame.epsg == 32632
+    assert rec.project_frame.offset_xyz == (500000.0, 5200000.0, 0.0)
+
+
+def test_generate_synthetic_drone_dataset_odm_layout(tmp_path: Path) -> None:
+    """Test synthetic drone dataset generator produces canonical ODM directory layout."""
+    workspace = tmp_path / "survey"
+    paths = generate_synthetic_drone_dataset(workspace, num_images=4, image_size=200)
+
+    images_dir = paths["images"]
+    opensfm_dir = paths["sparse"]
+    mesh_path = paths["mesh"]
+    ortho_path = paths["ortho"]
+    ann_dir = paths["annotations"]
+
+    assert images_dir.is_dir()
+    assert (opensfm_dir / "reconstruction.json").is_file()
+    assert mesh_path.is_file()
+    assert ortho_path.is_file()
+    assert ann_dir.is_dir()
+    assert (workspace / "odm_georeferencing" / "coords.txt").is_file()
+
+    # Verify cleanly constructable via RaycastingEngine.from_odm
+    engine = RaycastingEngine.from_odm(workspace)
+    assert len(engine.views) == 4
+    assert engine.scene is not None
+    assert engine.project_frame is not None
+    assert engine.project_frame.epsg == 32632
+
+
+HELENENSCHACHT_DIR = Path(r"C:\Users\emilb\Documents\GitHub\__data\odm_data_helenenschacht")
+
+
+def _has_helenenschacht() -> bool:
+    try:
+        return HELENENSCHACHT_DIR.is_dir()
+    except OSError:
+        return False
+
+
+HELENENSCHACHT_PRESENT = _has_helenenschacht()
+
+
+@pytest.mark.skipif(
+    not HELENENSCHACHT_PRESENT,
+    reason="Real ODM dataset odm_data_helenenschacht not present",
+)
+def test_helenenschacht_odm_loader_and_gates() -> None:
+    """Validate real-world Helenenschacht ODM reconstruction against all 6 acceptance gates."""
+    # 1. Load via resolve_odm_paths and load_reconstruction
+    paths = resolve_odm_paths(HELENENSCHACHT_DIR)
+    assert paths.odm_dir == HELENENSCHACHT_DIR
+    rec = load_reconstruction(HELENENSCHACHT_DIR)
+
+    # 2. Verify view count and canonical project frame
+    assert len(rec.views) == 176
+    assert rec.project_frame is not None
+    assert rec.project_frame.epsg == 32633
+    assert rec.project_frame.offset_xyz == (610860.0, 5277713.0, 0.0)
+
+    # 3. Gate 3 (Camera centers vs RTK GPS)
+    rec_json_path = HELENENSCHACHT_DIR / "opensfm" / "reconstruction.json"
+    rec_data = json.loads(rec_json_path.read_text(encoding="utf-8"))
+    shots = rec_data[0]["shots"]
+
+    gps_errors: list[float] = []
+    for shot_name, shot in shots.items():
+        if "gps_position" in shot and shot_name in rec.views:
+            gps_pos = np.array(shot["gps_position"], dtype=np.float64)
+            view = rec.views[shot_name]
+            err = float(np.linalg.norm(view.center - gps_pos))
+            gps_errors.append(err)
+
+    assert len(gps_errors) > 0
+    median_gps_err = float(np.median(gps_errors))
+    assert median_gps_err < 1.0, f"Gate 3 failed: median GPS error {median_gps_err:.3f} m >= 1.0 m"
+
+    # 4. Gate 4 (Image dimensions & orientation)
+    images_dir = HELENENSCHACHT_DIR / "images"
+    img_files = list(images_dir.glob("*.JPG")) + list(images_dir.glob("*.jpg"))
+    assert len(img_files) > 0
+    from PIL import Image
+
+    with Image.open(img_files[0]) as im:
+        raw_w, raw_h = im.width, im.height
+    assert raw_w == 5472
+    assert raw_h == 3648
+
+    for view in rec.views.values():
+        assert view.width == 5472
+        assert view.height == 3648
+
+    # 5. Gate 5 (Orthophoto alignment)
+    ortho_path = HELENENSCHACHT_DIR / "odm_orthophoto" / "odm_orthophoto.tif"
+    assert ortho_path.exists()
+    gt = read_geotransform(ortho_path)
+    _, ortho_epsg = read_raster_crs(ortho_path)
+    assert ortho_epsg == 32633
+    with RasterReader(ortho_path) as rr:
+        ortho_w, ortho_h = rr.width, rr.height
+    x_min = gt[0]
+    x_max = x_min + gt[1] * ortho_w
+    y_max = gt[3]
+    y_min = y_max + gt[5] * ortho_h
+
+    # Verify bounds contain the UTM-shifted camera centers
+    for view in rec.views.values():
+        utm_x, utm_y, _ = rec.project_frame.to_utm_vec3(view.center)
+        # Margin of 20 m for drone turning / flight borders
+        assert x_min - 20.0 <= utm_x <= x_max + 20.0
+        assert y_min - 20.0 <= utm_y <= y_max + 20.0
+
+    # 6. Gate 6 (Multi-view GCP raycast & reprojection)
+    gcp_file = HELENENSCHACHT_DIR / "GCP" / "gcp_list.txt"
+    assert gcp_file.exists()
+    lines = [
+        line.strip() for line in gcp_file.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    obs_lines = lines[1:]  # skip CRS header line
+    assert len(obs_lines) == 35
+
+    gcp_groups: dict[str, list[tuple[str, float, float]]] = {}
+    for line in obs_lines:
+        parts = line.split()
+        if len(parts) >= 7:
+            px_x = float(parts[3])
+            px_y = float(parts[4])
+            img_name = parts[5]
+            gcp_id = parts[6]
+            gcp_groups.setdefault(gcp_id, []).append((img_name, px_x, px_y))
+
+    assert len(gcp_groups) == 5
+    for obs_list in gcp_groups.values():
+        assert len(obs_list) == 7
+
+    engine = RaycastingEngine.from_odm(HELENENSCHACHT_DIR)
+    spreads: list[float] = []
+    reproj_errors: list[float] = []
+
+    for gcp_id, obs_list in gcp_groups.items():
+        pts_3d_list: list[Float64Array] = []
+        for img_name, px_x, px_y in obs_list:
+            view = engine.views[img_name]
+            uv: Points2D = np.array([[px_x, px_y]], dtype=np.float64)
+            hit_pts, valid = engine.raycast_pixels(view, uv)
+            assert bool(valid[0]), f"GCP {gcp_id} raycast missed mesh in {img_name}"
+            pts_3d_list.append(hit_pts[0])
+
+        pts_3d_arr = np.array(pts_3d_list, dtype=np.float64)
+        centroid_3d = np.mean(pts_3d_arr, axis=0)
+        dists = np.linalg.norm(pts_3d_arr - centroid_3d, axis=1)
+        spreads.append(float(np.mean(dists)))
+
+        for img_name, px_x, px_y in obs_list:
+            view = engine.views[img_name]
+            proj_uv, valid_proj = view.project(centroid_3d[None, :])
+            assert bool(valid_proj[0]), f"Centroid behind camera {img_name}"
+            target_px: Points2D = np.array([[px_x, px_y]], dtype=np.float64)
+            diff: Float64Array = proj_uv[0] - target_px[0]
+            err = float(np.sqrt(float(np.sum(diff * diff))))
+            reproj_errors.append(err)
+
+    mean_spread = float(np.mean(spreads))
+    median_reproj_err = float(np.median(reproj_errors))
+
+    assert mean_spread < 0.15, f"Gate 6 failed: mean spread {mean_spread:.3f} m >= 0.15 m"
+    assert median_reproj_err < 6.0, (
+        f"Gate 6 failed: median reprojection error {median_reproj_err:.3f} px >= 6.0 px"
     )
-    assert n_aligned == 4
-    assert out_aligned.exists()
-
-    # Test true orthophoto and DSM generation
-    ortho_tif = workspace / "ortho.tif"
-    out_ortho, out_dsm = generate_orthomosaic(
-        workspace=workspace,
-        output_tif=ortho_tif,
-        resolution=0.5,
-        mesh_path=mesh_path,
-        sparse_dir=sparse_dir,
-        images_dir=images_dir,
-    )
-    assert out_ortho.exists()
-    assert out_dsm.exists()
-
-    w, h = raster_size(out_ortho)
-    assert w > 10 and h > 10
-    with RasterReader(out_ortho) as rr:
-        assert rr.bands == 4
-        rgb = rr.read_rgb(0, 0, 10, 10)
-        assert rgb.shape == (10, 10, 3)
-
-    # Test sparse meshing fallback in pipeline
-    out_mesh = workspace / "sparse_mesh.ply"
-    mesh_res = run_meshing(dense_dir=None, sparse_dir=sparse_dir, output_mesh=out_mesh)
-    assert mesh_res.exists()
-
-
-def test_geotransform_pixel_to_map_roundtrip() -> None:
-    gt = GeoTransform(x_origin=500000.0, y_origin=5200000.0, dx=0.05, dy=0.05)
-
-    # 1. Scalar coordinates
-    x0, y0 = gt.pixel_to_map(0.0, 0.0)
-    assert np.isclose(x0, 500000.025)
-    assert np.isclose(y0, 5200000.0 - 0.025)
-
-    c0, r0 = gt.map_to_pixel(x0, y0)
-    assert np.isclose(c0, 0.0)
-    assert np.isclose(r0, 0.0)
-
-    # Subpixel coordinates
-    col_in = 123.456
-    row_in = 789.012
-    mx, my = gt.pixel_to_map(col_in, row_in)
-    col_out, row_out = gt.map_to_pixel(mx, my)
-    assert np.isclose(col_out, col_in)
-    assert np.isclose(row_out, row_in)
-
-    # 2. Vectorized 1D arrays
-    cols = np.array([0.0, 10.0, 100.5, 512.75], dtype=np.float64)
-    rows = np.array([0.0, 20.0, 200.5, 256.25], dtype=np.float64)
-    xs, ys = gt.pixel_to_map(cols, rows)
-    cols_rec, rows_rec = gt.map_to_pixel(xs, ys)
-    assert np.allclose(cols_rec, cols, atol=1e-8)
-    assert np.allclose(rows_rec, rows, atol=1e-8)
-
-    # 3. from_gdal tuple (x0, dx, rot_x, y0, rot_y, -dy)
-    gdal_gt = (500000.0, 0.05, 0.0, 5200000.0, 0.0, -0.05)
-    gt_from_gdal = GeoTransform.from_gdal(gdal_gt)
-    assert gt_from_gdal.x_origin == 500000.0
-    assert gt_from_gdal.y_origin == 5200000.0
-    assert gt_from_gdal.dx == 0.05
-    assert gt_from_gdal.dy == 0.05
-
-
-def test_wgs84_to_utm_epsg_zones() -> None:
-    # Alias check
-    assert wgs84_to_utm_epsg is utm_epsg_from_latlon
-
-    # Zurich, Switzerland: lat 47.3769, lon 8.5417 -> Zone 32N (32632)
-    assert wgs84_to_utm_epsg(47.3769, 8.5417) == 32632
-
-    # Sydney, Australia: lat -33.8688, lon 151.2093 -> Zone 56S (32756)
-    assert wgs84_to_utm_epsg(-33.8688, 151.2093) == 32756
-
-    # Prime meridian: lon 0.0 -> Zone 31N (32631)
-    assert wgs84_to_utm_epsg(51.5074, 0.0) == 32631
-
-    # Latitude out of bounds
-    with pytest.raises(ValueError, match="bounds"):
-        wgs84_to_utm_epsg(85.0, 0.0)
-    with pytest.raises(ValueError, match="bounds"):
-        wgs84_to_utm_epsg(-85.0, 0.0)

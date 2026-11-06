@@ -21,7 +21,9 @@ Use this skill when modifying or extending RayLabel's photogrammetry, annotation
 ## 3. Raw-UAV Perspective Imagery Guard
 - Always call `is_derived_geo_raster(path)` from `raylabel.slicing.slicer` (or `validate_raw_uav_images`) before training, slicing, prelabeling, auditing, or evaluating.
 
-## 4. Modular CLI Architecture (`raylabel/cli/`)
+## 4. ODM Project Resolution & Modular CLI Architecture (`raylabel/cli/`)
+- Always resolve ODM project directories via `resolve_odm_paths`, `load_reconstruction`, and `ProjectFrame` from `raylabel._typed.odm`.
+- Keep Open3D raycasting in ODM's local offset frame and apply `engine.project_frame` (`to_utm_xyz`, `to_utm_vec3`, `to_utm_bounds_xy`) in `float64` when exporting map-space footprints, GeoJSONs, and orthophoto backdrops.
 - Place CLI commands in their respective domain module under `raylabel/cli/` (`photogrammetry.py`, `annotation.py`, `training.py`, `evaluation.py`) using the shared `app` and `console` from `raylabel/cli/_common.py`.
 - Re-export any new command function in `raylabel/cli/__init__.py` (`__all__`) to maintain backward compatibility.
 

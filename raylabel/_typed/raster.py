@@ -300,3 +300,19 @@ def read_raster_crs(path: Path) -> tuple[str, int | None]:
             with contextlib.suppress(ValueError, TypeError):
                 epsg = int(code)
     return wkt, epsg
+
+
+def write_rgba_cog(
+    path: Path,
+    rgba: UInt8Image,
+    geotransform: tuple[float, float, float, float, float, float],
+    epsg: int,
+) -> Path:
+    """Write an RGBA image array to disk as a Cloud-Optimized GeoTIFF (COG)."""
+    h, w = rgba.shape[:2]
+    x0, res_x, _, y0, _, _ = geotransform
+    res = float(res_x)
+    grid = GeoGrid(x0=float(x0), y0=float(y0), res=res, width=w, height=h, epsg=epsg)
+    writer = GeoTiffWriter(path, grid=grid, bands=4, dtype="uint8")
+    writer.write_block(0, 0, rgba)
+    return writer.finalize(cog=True)

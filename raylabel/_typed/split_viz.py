@@ -27,32 +27,36 @@ ZONE_COLORS: dict[str, dict[str, Any]] = {
     "train": {
         "fill": "#10b981",
         "edge": "#059669",
+        "dot": "#10b981",
         "alpha_zone": 0.15,
-        "alpha_fp": 0.25,
+        "alpha_dot": 0.70,
         "hatch": None,
         "label": "Train",
     },
     "val": {
         "fill": "#3b82f6",
         "edge": "#2563eb",
+        "dot": "#3b82f6",
         "alpha_zone": 0.15,
-        "alpha_fp": 0.25,
+        "alpha_dot": 0.70,
         "hatch": None,
         "label": "Val",
     },
     "test": {
         "fill": "#a855f7",
         "edge": "#9333ea",
+        "dot": "#a855f7",
         "alpha_zone": 0.15,
-        "alpha_fp": 0.25,
+        "alpha_dot": 0.70,
         "hatch": None,
         "label": "Test",
     },
     "buffer": {
         "fill": "#f59e0b",
         "edge": "#d97706",
-        "alpha_zone": 0.30,
-        "alpha_fp": 0.35,
+        "dot": "#94a3b8",
+        "alpha_zone": 0.25,
+        "alpha_dot": 0.25,
         "hatch": "//",
         "label": "Buffer (Excluded)",
     },
@@ -282,47 +286,51 @@ def plot_spatial_split_map(
             )
             ax.add_patch(v_patch)
 
-    # 3. Camera view footprint rectangles and optical centers
+    # 3. Camera view optical center dots (distinct colors per set, dropped/buffer in greyish)
+    split_views: dict[str, list[tuple[float, float]]] = {
+        "train": [],
+        "val": [],
+        "test": [],
+        "buffer": [],
+    }
     for vf in manifest.view_footprints:
-        z_col = ZONE_COLORS.get(vf.split, ZONE_COLORS["train"])
-        bx0, by0, bx1, by1 = vf.bounds_xy
-        width = max(bx1 - bx0, 0.5)
-        height = max(by1 - by0, 0.5)
-        rect = patches.Rectangle(
-            (bx0, by0),
-            width,
-            height,
-            linewidth=1.2,
-            edgecolor=z_col["edge"],
-            facecolor=z_col["fill"],
-            alpha=z_col["alpha_fp"],
-            hatch=z_col["hatch"],
+        cx, cy, _ = vf.centroid_world
+        split_key = vf.split if vf.split in split_views else "train"
+        split_views[split_key].append((cx, cy))
+
+    # Render buffer/dropped images first with greyish tone and high transparency (alpha ~ 0.25)
+    buf_pts = split_views["buffer"]
+    if buf_pts:
+        bx = [p[0] for p in buf_pts]
+        by = [p[1] for p in buf_pts]
+        ax.scatter(
+            bx,
+            by,
+            color=ZONE_COLORS["buffer"]["dot"],
+            edgecolor="#64748b",
+            linewidth=0.6,
+            s=42,
+            alpha=ZONE_COLORS["buffer"]["alpha_dot"],
             zorder=4,
         )
-        ax.add_patch(rect)
 
-        # Centroid dot
-        cx, cy, _ = vf.centroid_world
+    # Render active partition image centers with distinct split colors (alpha ~ 0.70)
+    for sp_name in ("train", "val", "test"):
+        pts = split_views[sp_name]
+        if not pts:
+            continue
+        pxs = [p[0] for p in pts]
+        pys = [p[1] for p in pts]
+        z_col = ZONE_COLORS[sp_name]
         ax.scatter(
-            [cx],
-            [cy],
-            color=z_col["edge"],
+            pxs,
+            pys,
+            color=z_col["dot"],
             edgecolor="white",
             linewidth=0.8,
-            s=40,
+            s=48,
+            alpha=z_col["alpha_dot"],
             zorder=5,
-        )
-        # Centroid label
-        short_name = Path(vf.image_name).stem
-        ax.annotate(
-            short_name,
-            (cx, cy),
-            textcoords="offset points",
-            xytext=(3, 3),
-            fontsize=7,
-            color="#1e293b",
-            fontweight="bold",
-            zorder=6,
         )
 
     # 4. 3D Ground Object Footprints
@@ -362,47 +370,72 @@ def plot_spatial_split_map(
     )
     ax.grid(True, linestyle=":", alpha=0.45, zorder=0)
 
-    # Legend handles
+    # Legend handles using clean dot markers
+    from matplotlib.lines import Line2D  # type: ignore[import-untyped]
+
     legend_elements: list[Any] = [
-        patches.Patch(
-            facecolor=ZONE_COLORS["train"]["fill"],
-            edgecolor=ZONE_COLORS["train"]["edge"],
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="w",
+            markerfacecolor=ZONE_COLORS["train"]["dot"],
+            markeredgecolor="white",
+            markersize=8,
             label=f"Train ({len(manifest.train_images)} views)",
-            alpha=0.6,
+            alpha=0.85,
         ),
-        patches.Patch(
-            facecolor=ZONE_COLORS["val"]["fill"],
-            edgecolor=ZONE_COLORS["val"]["edge"],
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="w",
+            markerfacecolor=ZONE_COLORS["val"]["dot"],
+            markeredgecolor="white",
+            markersize=8,
             label=f"Val ({len(manifest.val_images)} views)",
-            alpha=0.6,
+            alpha=0.85,
         ),
     ]
     if manifest.test_images:
         legend_elements.append(
-            patches.Patch(
-                facecolor=ZONE_COLORS["test"]["fill"],
-                edgecolor=ZONE_COLORS["test"]["edge"],
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                color="w",
+                markerfacecolor=ZONE_COLORS["test"]["dot"],
+                markeredgecolor="white",
+                markersize=8,
                 label=f"Test ({len(manifest.test_images)} views)",
-                alpha=0.6,
+                alpha=0.85,
             )
         )
     if manifest.buffer_excluded_images:
         legend_elements.append(
-            patches.Patch(
-                facecolor=ZONE_COLORS["buffer"]["fill"],
-                edgecolor=ZONE_COLORS["buffer"]["edge"],
-                hatch="//",
-                label=f"Buffer Excluded ({len(manifest.buffer_excluded_images)} views)",
-                alpha=0.6,
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                color="w",
+                markerfacecolor=ZONE_COLORS["buffer"]["dot"],
+                markeredgecolor="#64748b",
+                markersize=8,
+                label=f"Buffer / Dropped ({len(manifest.buffer_excluded_images)} views)",
+                alpha=0.60,
             )
         )
     if manifest.object_footprints:
         legend_elements.append(
-            patches.Patch(
-                facecolor="#ef4444",
-                edgecolor="#b91c1c",
+            Line2D(
+                [0],
+                [0],
+                marker="*",
+                color="w",
+                markerfacecolor="#b91c1c",
+                markeredgecolor="#7f1d1d",
+                markersize=9,
                 label=f"3D Objects ({len(manifest.object_footprints)})",
-                alpha=0.6,
             )
         )
     if has_ortho:

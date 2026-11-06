@@ -60,9 +60,9 @@ logger = logging.getLogger(__name__)
 class ConsensusEvalConfig:
     """Configuration for 3D DBSCAN consensus model evaluation and grid search."""
 
-    images_dir: Path
-    mesh_path: Path
-    colmap_dir: Path
+    images_dir: Path = Path("images")
+    mesh_path: Path = Path("mesh.ply")
+    colmap_dir: Path = Path("opensfm")
     model_path: Path | None = None
     annotations_dir: Path | None = None
     predictions_dir: Path | None = None
@@ -77,6 +77,38 @@ class ConsensusEvalConfig:
     task_type: TaskType = "segmentation"
     gpu_tier: GpuTier | None = None
     ortho_path: Path | None = None
+    odm_dir: Path | None = None
+    reconstruction_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.odm_dir is not None:
+            from raylabel._typed.odm import resolve_odm_paths
+
+            paths = resolve_odm_paths(
+                self.odm_dir,
+                images_dir=self.images_dir if self.images_dir != Path("images") else None,
+                mesh_path=self.mesh_path if self.mesh_path != Path("mesh.ply") else None,
+                reconstruction_path=(
+                    self.reconstruction_path
+                    if self.reconstruction_path is not None
+                    else (self.colmap_dir if self.colmap_dir != Path("opensfm") else None)
+                ),
+                ortho_path=self.ortho_path,
+                annotations_dir=self.annotations_dir,
+            )
+            object.__setattr__(self, "images_dir", paths.images_dir)
+            object.__setattr__(self, "mesh_path", paths.mesh_path)
+            object.__setattr__(self, "colmap_dir", paths.reconstruction_path)
+            if self.ortho_path is None:
+                object.__setattr__(self, "ortho_path", paths.ortho_path)
+            if (
+                self.annotations_dir is None
+                and paths.annotations_dir is not None
+                and paths.annotations_dir.exists()
+            ):
+                object.__setattr__(self, "annotations_dir", paths.annotations_dir)
+        if self.reconstruction_path is not None:
+            object.__setattr__(self, "colmap_dir", self.reconstruction_path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,9 +171,9 @@ class ConsensusEvalSummary:
 class ExportMapConfig:
     """Configuration for standalone or integrated map creation."""
 
-    images_dir: Path
-    mesh_path: Path
-    colmap_dir: Path
+    images_dir: Path = Path("images")
+    mesh_path: Path = Path("mesh.ply")
+    colmap_dir: Path = Path("opensfm")
     output_dir: Path = Path("eval_3d/map")
     model_path: Path | None = None
     predictions_dir: Path | None = None
@@ -158,6 +190,38 @@ class ExportMapConfig:
     overlap: float = 0.2
     task_type: TaskType = "segmentation"
     gpu_tier: GpuTier | None = None
+    odm_dir: Path | None = None
+    reconstruction_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.odm_dir is not None:
+            from raylabel._typed.odm import resolve_odm_paths
+
+            paths = resolve_odm_paths(
+                self.odm_dir,
+                images_dir=self.images_dir if self.images_dir != Path("images") else None,
+                mesh_path=self.mesh_path if self.mesh_path != Path("mesh.ply") else None,
+                reconstruction_path=(
+                    self.reconstruction_path
+                    if self.reconstruction_path is not None
+                    else (self.colmap_dir if self.colmap_dir != Path("opensfm") else None)
+                ),
+                ortho_path=self.ortho_path,
+                annotations_dir=self.annotations_dir,
+            )
+            object.__setattr__(self, "images_dir", paths.images_dir)
+            object.__setattr__(self, "mesh_path", paths.mesh_path)
+            object.__setattr__(self, "colmap_dir", paths.reconstruction_path)
+            if self.ortho_path is None:
+                object.__setattr__(self, "ortho_path", paths.ortho_path)
+            if (
+                self.annotations_dir is None
+                and paths.annotations_dir is not None
+                and paths.annotations_dir.exists()
+            ):
+                object.__setattr__(self, "annotations_dir", paths.annotations_dir)
+        if self.reconstruction_path is not None:
+            object.__setattr__(self, "colmap_dir", self.reconstruction_path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +331,7 @@ def _export_predictions_vs_gt_geojson(
     clusters: list[_ConsensusCluster],
     cluster_is_tp: dict[int, bool],
     out_path: Path,
+    epsg: int | None = None,
 ) -> Path:
     features: list[dict[str, Any]] = []
 
@@ -316,11 +381,16 @@ def _export_predictions_vs_gt_geojson(
             }
         )
 
-    feature_collection = {
+    feature_collection: dict[str, Any] = {
         "type": "FeatureCollection",
         "name": "predictions_vs_gt",
         "features": features,
     }
+    if epsg is not None:
+        feature_collection["crs"] = {
+            "type": "name",
+            "properties": {"name": f"urn:ogc:def:crs:EPSG::{epsg}"},
+        }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(feature_collection, indent=2), encoding="utf-8")
     return out_path
@@ -329,6 +399,7 @@ def _export_predictions_vs_gt_geojson(
 def _export_predictions_only_geojson(
     clusters: list[_ConsensusCluster],
     out_path: Path,
+    epsg: int | None = None,
 ) -> Path:
     features: list[dict[str, Any]] = []
 
@@ -352,11 +423,16 @@ def _export_predictions_only_geojson(
             }
         )
 
-    feature_collection = {
+    feature_collection: dict[str, Any] = {
         "type": "FeatureCollection",
         "name": "predictions_only",
         "features": features,
     }
+    if epsg is not None:
+        feature_collection["crs"] = {
+            "type": "name",
+            "properties": {"name": f"urn:ogc:def:crs:EPSG::{epsg}"},
+        }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(feature_collection, indent=2), encoding="utf-8")
     return out_path
@@ -397,6 +473,8 @@ def _raycast_shape_to_3d(
     hit_count = int(np.count_nonzero(hit))
     if hit_count >= 1:
         pts_valid = pts_all[hit]
+        if engine.project_frame.has_offset():
+            pts_valid = engine.project_frame.to_utm_xyz(pts_valid)
         centroid = np.mean(pts_valid, axis=0)
         footprint = compute_convex_hull_2d(pts_valid[:, :2], buffer_radius=0.5)
         return centroid, footprint, pts_valid, True
@@ -1195,6 +1273,15 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
     engine = RaycastingEngine.from_files(config.mesh_path, config.colmap_dir)
     engine.config.task_type = config.task_type
 
+    export_epsg = engine.project_frame.epsg
+    if export_epsg is None and config.ortho_path is not None and config.ortho_path.exists():
+        from raylabel._typed.raster import read_raster_crs
+
+        try:
+            _, export_epsg = read_raster_crs(config.ortho_path)
+        except Exception:
+            export_epsg = None
+
     # 3. Ground truth 3D reference objects
     gt_objects, gt_2d_by_view = _build_ground_truth_3d_objects(
         engine=engine,
@@ -1521,10 +1608,12 @@ def evaluate_3d_consensus(config: ConsensusEvalConfig) -> ConsensusEvalSummary:
             clusters=accepted_clusters,
             cluster_is_tp=best_cluster_is_tp,
             out_path=minpts_folder / "predictions_vs_gt.geojson",
+            epsg=export_epsg,
         )
         geojson_only = _export_predictions_only_geojson(
             clusters=accepted_clusters,
             out_path=minpts_folder / "predictions_only.geojson",
+            epsg=export_epsg,
         )
 
         # Save Metrics JSON
@@ -1818,6 +1907,15 @@ def export_prediction_map(config: ExportMapConfig) -> ExportMapSummary:
     engine = RaycastingEngine.from_files(config.mesh_path, config.colmap_dir)
     engine.config.task_type = config.task_type
 
+    export_epsg = engine.project_frame.epsg
+    if export_epsg is None and config.ortho_path is not None and config.ortho_path.exists():
+        from raylabel._typed.raster import read_raster_crs
+
+        try:
+            _, export_epsg = read_raster_crs(config.ortho_path)
+        except Exception:
+            export_epsg = None
+
     # Handle split filter if provided
     selected_views: set[str] | None = None
     if config.split_file is not None and config.split_file.is_file() and config.split is not None:
@@ -1920,7 +2018,7 @@ def export_prediction_map(config: ExportMapConfig) -> ExportMapSummary:
         ortho_path=config.ortho_path,
         title="Map-Space Multi-View Consensus Predictions",
     )
-    _export_predictions_only_geojson(clusters, pred_only_geojson)
+    _export_predictions_only_geojson(clusters, pred_only_geojson, epsg=export_epsg)
 
     # 2. Predictions vs. GT Map & GeoJSON (if GT is present and not predictions_only)
     map_vs_gt_png: Path | None = None
@@ -1958,6 +2056,7 @@ def export_prediction_map(config: ExportMapConfig) -> ExportMapSummary:
             clusters=clusters,
             cluster_is_tp=cluster_is_tp,
             out_path=vs_gt_geojson,
+            epsg=export_epsg,
         )
 
         prec_map = float(eval_res["precision_3d"])

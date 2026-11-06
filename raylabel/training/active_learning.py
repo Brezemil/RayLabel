@@ -633,8 +633,8 @@ def predict_raw_image(
 class PrelabelConfig:
     """Configuration for pre-labeling unlabeled raw UAV images."""
 
-    images_dir: Path
-    model_path: Path
+    images_dir: Path = Path("images")
+    model_path: Path = Path("model.pt")
     annotations_dir: Path | None = None
     mesh_path: Path | None = None
     colmap_dir: Path | None = None
@@ -646,11 +646,42 @@ class PrelabelConfig:
     split_file: Path | None = None
     split: Literal["train", "val", "test"] | None = None
     split_name: Literal["train", "val", "test"] | None = None
+    odm_dir: Path | None = None
+    reconstruction_path: Path | None = None
 
     def __post_init__(self) -> None:
         normalized = self.split or self.split_name
         self.split = normalized
         self.split_name = normalized
+
+        if self.odm_dir is not None:
+            from raylabel._typed.odm import resolve_odm_paths
+
+            paths = resolve_odm_paths(
+                self.odm_dir,
+                images_dir=self.images_dir if self.images_dir != Path("images") else None,
+                mesh_path=self.mesh_path,
+                reconstruction_path=(
+                    self.reconstruction_path
+                    if self.reconstruction_path is not None
+                    else self.colmap_dir
+                ),
+                annotations_dir=self.annotations_dir,
+            )
+            self.images_dir = paths.images_dir
+            if self.mesh_path is None:
+                self.mesh_path = paths.mesh_path
+            if self.colmap_dir is None:
+                self.colmap_dir = paths.reconstruction_path
+            if (
+                self.annotations_dir is None
+                and paths.annotations_dir is not None
+                and paths.annotations_dir.exists()
+            ):
+                self.annotations_dir = paths.annotations_dir
+
+        if self.reconstruction_path is not None and self.colmap_dir is None:
+            self.colmap_dir = self.reconstruction_path
 
 
 @dataclass(slots=True)
@@ -837,8 +868,8 @@ def prelabel_raw_images(config: PrelabelConfig) -> PrelabelSummary:
 class AuditConfig:
     """Configuration for auditing dataset labels and active-learning candidates."""
 
-    images_dir: Path
-    model_path: Path
+    images_dir: Path = Path("images")
+    model_path: Path = Path("model.pt")
     annotations_dir: Path | None = None
     mesh_path: Path | None = None
     colmap_dir: Path | None = None
@@ -852,11 +883,42 @@ class AuditConfig:
     split_file: Path | None = None
     split: Literal["train", "val", "test"] | None = None
     split_name: Literal["train", "val", "test"] | None = None
+    odm_dir: Path | None = None
+    reconstruction_path: Path | None = None
 
     def __post_init__(self) -> None:
         normalized = self.split or self.split_name
         self.split = normalized
         self.split_name = normalized
+
+        if self.odm_dir is not None:
+            from raylabel._typed.odm import resolve_odm_paths
+
+            paths = resolve_odm_paths(
+                self.odm_dir,
+                images_dir=self.images_dir if self.images_dir != Path("images") else None,
+                mesh_path=self.mesh_path,
+                reconstruction_path=(
+                    self.reconstruction_path
+                    if self.reconstruction_path is not None
+                    else self.colmap_dir
+                ),
+                annotations_dir=self.annotations_dir,
+            )
+            self.images_dir = paths.images_dir
+            if self.mesh_path is None:
+                self.mesh_path = paths.mesh_path
+            if self.colmap_dir is None:
+                self.colmap_dir = paths.reconstruction_path
+            if (
+                self.annotations_dir is None
+                and paths.annotations_dir is not None
+                and paths.annotations_dir.exists()
+            ):
+                self.annotations_dir = paths.annotations_dir
+
+        if self.reconstruction_path is not None and self.colmap_dir is None:
+            self.colmap_dir = self.reconstruction_path
 
 
 @dataclass(slots=True)

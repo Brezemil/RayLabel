@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from raylabel._typed.labelme_gui import (
     LabelmeMainWindow,
@@ -14,8 +14,13 @@ from raylabel._typed.labelme_gui import (
     extract_polygon_shape,
     get_active_image_path,
     get_canvas_shapes,
+    get_selected_canvas_shape,
     is_gui_available,
+    notify_minimap_active_image,
     refresh_canvas_window,
+    select_image_in_labelme,
+    setup_raylabel_gui_widgets,
+    show_status_message,
     update_canvas_shape_metadata,
 )
 from raylabel.annotation.raycaster import (
@@ -26,10 +31,13 @@ from raylabel.annotation.raycaster import (
 )
 from raylabel.annotation.sidecar import (
     TaskType,
+    clear_propagated_shapes,
+    discover_sidecar_paths,
     load_or_create_sidecar,
     load_sidecar,
     merge_propagated,
     points_equal,
+    remove_linked_shapes,
     resolve_sidecar_path,
     resolve_view_key,
     sync_save_sidecar,
@@ -42,14 +50,60 @@ logger = logging.getLogger(__name__)
 class AnnotateConfig:
     """Configuration for interactive or headless annotation session."""
 
-    images_dir: Path
-    mesh_path: Path
-    colmap_dir: Path
+    images_dir: Path | None = None
+    mesh_path: Path | None = None
+    colmap_dir: Path | None = None
     annotations_dir: Path | None = None
     headless: bool = False
     task_type: TaskType = "segmentation"
     split_file: Path | None = None
     split: SplitName | None = None
+    odm_dir: Path | None = None
+    reconstruction_path: Path | None = None
+    ortho_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.odm_dir is not None:
+            from raylabel._typed.odm import resolve_odm_paths
+
+            paths = resolve_odm_paths(
+                self.odm_dir,
+                images_dir=self.images_dir,
+                mesh_path=self.mesh_path,
+                reconstruction_path=(
+                    self.reconstruction_path
+                    if self.reconstruction_path is not None
+                    else self.colmap_dir
+                ),
+                annotations_dir=self.annotations_dir,
+            )
+            if self.images_dir is None:
+                self.images_dir = paths.images_dir
+            if self.mesh_path is None:
+                self.mesh_path = paths.mesh_path
+            if self.colmap_dir is None:
+                self.colmap_dir = paths.reconstruction_path
+            if (
+                self.annotations_dir is None
+                and paths.annotations_dir is not None
+                and paths.annotations_dir.exists()
+            ):
+                self.annotations_dir = paths.annotations_dir
+            if (
+                self.ortho_path is None
+                and paths.ortho_path is not None
+                and paths.ortho_path.exists()
+            ):
+                self.ortho_path = paths.ortho_path
+
+        if self.reconstruction_path is not None and self.colmap_dir is None:
+            self.colmap_dir = self.reconstruction_path
+
+        if self.images_dir is None or self.mesh_path is None or self.colmap_dir is None:
+            raise ValueError(
+                "AnnotateConfig requires 'images_dir', 'mesh_path', and 'colmap_dir' "
+                "(or 'odm_dir' resolving them)."
+            )
 
 
 class RayLabelMainWindow(LabelmeMainWindow):
@@ -62,27 +116,114 @@ class RayLabelMainWindow(LabelmeMainWindow):
         annotations_dir: Path | None = None,
         config_file: Path | None = None,
         config_overrides: dict[str, Any] | None = None,
+        ortho_path: Path | None = None,
+        task_type: TaskType = "segmentation",
     ) -> None:
         self.engine = engine
         self.images_dir = images_dir
         self.annotations_dir = annotations_dir
+        self.ortho_path = ortho_path
+        self.task_type = task_type
+        self.auto_propagate_enabled: bool = False
+        self._minimap_widget: Any = None
+
         super().__init__(
             config_file=config_file,
             config_overrides=config_overrides,
             file_or_dir=str(images_dir),
             output_dir=str(annotations_dir) if annotations_dir is not None else None,
         )
+
+        self._setup_raylabel_ui()
+
         self._connected = connect_canvas_signals(
             self,
             on_new_shape=self._on_shape_action,
             on_shape_moved=self._on_shape_action,
         )
 
+    def _setup_raylabel_ui(self) -> None:
+        """Initialize RayLabel interactive widgets, menus, and keyboard shortcuts."""
+        self._minimap_widget = setup_raylabel_gui_widgets(
+            window=self,
+            engine=self.engine,
+            ortho_path=self.ortho_path,
+            on_select_view=self._select_image_by_name,
+            on_toggle_auto_propagate=self.toggle_auto_propagate,
+            on_propagate=self.propagate_active_labels,
+            on_delete_linked=self.delete_selected_linked_shapes,
+            on_clear_all=lambda: self.clear_propagated_shapes_dataset(only_unedited=False),
+            on_clear_unedited=lambda: self.clear_propagated_shapes_dataset(only_unedited=True),
+        )
+
+    def _select_image_by_name(self, image_name: str) -> None:
+        """Switch active image in Labelme to the chosen view."""
+        select_image_in_labelme(self, image_name, self.images_dir)
+
+    def _load_file(self, *args: Any, **kwargs: Any) -> bool:
+        """Intercept Labelme _load_file to notify mini-map."""
+        filename = kwargs.get("image_or_label_path")
+        if not filename and args:
+            filename = str(args[0])
+            kwargs["image_or_label_path"] = filename
+            args = ()
+
+        res: bool = super()._load_file(**kwargs)
+        fn_str: str = f"{filename}" if filename is not None else ""
+        if fn_str:
+            notify_minimap_active_image(self._minimap_widget, fn_str)
+        return res
+
+    def loadFile(self, *args: Any, **kwargs: Any) -> bool:  # noqa: N802
+        """Intercept Labelme loadFile to notify mini-map."""
+        filename = kwargs.get("image_or_label_path")
+        if not filename and args:
+            filename = str(args[0])
+            kwargs["image_or_label_path"] = filename
+            args = ()
+
+        res: bool = super().loadFile(*args, **kwargs)
+        fn_str: str = f"{filename}" if filename is not None else ""
+        if fn_str:
+            notify_minimap_active_image(self._minimap_widget, fn_str)
+        return res
+
     def _resolve_view_name(self, image_path: Path) -> str | None:
         return resolve_view_key(self.engine.views, image_path)
 
+    def toggle_auto_propagate(self, enabled: bool) -> None:
+        self.auto_propagate_enabled = bool(enabled)
+        msg = f"RayLabel: Auto-propagate {'ON' if enabled else 'OFF'}"
+        self._show_status(msg)
+
+    def _show_status(self, msg: str) -> None:
+        show_status_message(self, msg)
+        logger.info(msg)
+
     def _on_shape_action(self) -> None:
-        """Handle canvas shape creation or modification."""
+        """Handle canvas shape creation or movement."""
+        canvas_shapes = get_canvas_shapes(self)
+        for shape in canvas_shapes:
+            poly = extract_polygon_shape(shape)
+            if (
+                poly is not None
+                and poly.propagated
+                and hasattr(shape, "flags")
+                and isinstance(getattr(shape, "flags", None), dict)
+            ):
+                flags_dict = cast(dict[str, bool], shape.flags)
+                flags_dict["edited"] = True
+
+        if not self.auto_propagate_enabled:
+            return
+
+        self._propagate_current_view(force=False)
+
+    def propagate_active_labels(self) -> None:
+        """On-demand propagation of current view labels to overlapping views (shortcut 'P')."""
+        self._propagate_current_view(force=True)
+
+    def _propagate_current_view(self, force: bool = False) -> None:
         active_path_str = get_active_image_path(self)
         if not active_path_str:
             return
@@ -100,15 +241,25 @@ class RayLabelMainWindow(LabelmeMainWindow):
             manifest = load_spatial_split(self.engine.config.split_file)
             allowed_images = manifest.active_images(self.engine.config.split)
             if source_name in manifest.buffer_excluded_images or source_name not in allowed_images:
+                self._show_status(
+                    f"Skipping propagation: {source_name} is in buffer or excluded split"
+                )
                 return
             src_split = manifest.split_for_image(source_name)
             if src_split is None or src_split == "buffer":
                 return
 
         canvas_shapes = get_canvas_shapes(self)
+        propagated_count = 0
+        target_views_updated: set[str] = set()
+
         for shape in canvas_shapes:
             poly = extract_polygon_shape(shape)
-            if poly is None or poly.propagated:
+            if poly is None:
+                continue
+            if poly.propagated and not force:
+                continue
+            if poly.propagated and not poly.edited:
                 continue
 
             propagated = self.engine.propagate_polygon(source_name, poly)
@@ -144,6 +295,8 @@ class RayLabelMainWindow(LabelmeMainWindow):
                     images_dir=self.images_dir,
                     annotations_dir=self.annotations_dir,
                 )
+                target_views_updated.add(target_name)
+                propagated_count += len(target_shapes)
 
             # Persist updated link_id and group_id on source sidecar if on disk
             source_sc_p = resolve_sidecar_path(
@@ -175,6 +328,79 @@ class RayLabelMainWindow(LabelmeMainWindow):
                     logger.debug("Could not sync source sidecar %s", source_sc_p, exc_info=True)
 
         refresh_canvas_window(self)
+        if target_views_updated:
+            self._show_status(
+                f"Propagated {propagated_count} shape(s) across {len(target_views_updated)} view(s)"
+            )
+
+    def delete_selected_linked_shapes(self) -> None:
+        """Delete the selected shape and all linked copies across views (Shift+Delete)."""
+        selected_shape = get_selected_canvas_shape(self)
+        if selected_shape is None:
+            self._show_status("No shape selected to delete linked copies")
+            return
+
+        poly = extract_polygon_shape(selected_shape)
+        if poly is None or poly.link_id is None:
+            self._show_status("Selected shape has no raylabel link_id")
+            return
+
+        link_id = poly.link_id
+        sidecar_paths = discover_sidecar_paths(self.images_dir, self.annotations_dir)
+        total_deleted = 0
+        for sc_p in sidecar_paths:
+            try:
+                sc = load_sidecar(sc_p)
+                removed = remove_linked_shapes(sc, link_id)
+                if removed > 0:
+                    total_deleted += removed
+                    sync_save_sidecar(
+                        sc,
+                        sc_p,
+                        images_dir=self.images_dir,
+                        annotations_dir=self.annotations_dir,
+                    )
+            except Exception:
+                logger.debug("Failed removing linked shape from %s", sc_p, exc_info=True)
+
+        active_p = get_active_image_path(self)
+        if active_p:
+            load_fn = getattr(self, "_load_file", None) or getattr(self, "loadFile", None)
+            if callable(load_fn):
+                load_fn(active_p)
+        self._show_status(f"Deleted {total_deleted} linked shape(s) for link {link_id[:8]}")
+
+    def clear_propagated_shapes_dataset(self, only_unedited: bool = False) -> None:
+        """Clear all propagated shapes (or only unedited ones) across the entire dataset."""
+        sidecar_paths = discover_sidecar_paths(self.images_dir, self.annotations_dir)
+        total_removed = 0
+        views_modified = 0
+        for sc_p in sidecar_paths:
+            try:
+                sc = load_sidecar(sc_p)
+                removed = clear_propagated_shapes(sc, only_unedited=only_unedited)
+                if removed > 0:
+                    total_removed += removed
+                    views_modified += 1
+                    sync_save_sidecar(
+                        sc,
+                        sc_p,
+                        images_dir=self.images_dir,
+                        annotations_dir=self.annotations_dir,
+                    )
+            except Exception:
+                logger.debug("Failed clearing propagated shapes from %s", sc_p, exc_info=True)
+
+        active_p = get_active_image_path(self)
+        if active_p:
+            load_fn = getattr(self, "_load_file", None) or getattr(self, "loadFile", None)
+            if callable(load_fn):
+                load_fn(active_p)
+
+        mode_str = "unedited" if only_unedited else "all"
+        self._show_status(
+            f"Cleared {total_removed} {mode_str} propagated shape(s) across {views_modified} views"
+        )
 
 
 def launch_app(
@@ -182,6 +408,8 @@ def launch_app(
     images_dir: Path,
     annotations_dir: Path | None = None,
     headless: bool = False,
+    ortho_path: Path | None = None,
+    task_type: TaskType = "segmentation",
 ) -> int:
     """Launch the RayLabel annotation GUI, or run batch propagation if headless.
 
@@ -190,6 +418,8 @@ def launch_app(
         images_dir: Directory containing input images.
         annotations_dir: Directory for sidecar JSONs (defaults to images_dir).
         headless: If True, bypass GUI and run offline batch dataset propagation.
+        ortho_path: Optional path to georeferenced orthophoto for mini-map view.
+        task_type: Annotation task type ('segmentation' or 'bbox').
 
     Returns:
         0 on success.
@@ -210,6 +440,8 @@ def launch_app(
         engine=engine,
         images_dir=images_dir,
         annotations_dir=annotations_dir,
+        ortho_path=ortho_path,
+        task_type=task_type,
     )
     window.show()
     res = app.exec() if hasattr(app, "exec") and callable(app.exec) else app.exec_()
@@ -220,7 +452,7 @@ def launch_annotator(config: AnnotateConfig) -> int:
     """Launch the RayLabel annotation GUI, or run batch propagation if headless.
 
     Constructs a PropagationConfig with task_type=config.task_type, builds the
-    RaycastingEngine from the mesh and COLMAP reconstruction, and launches the app.
+    RaycastingEngine from the mesh and reconstruction, and launches the app.
 
     Args:
         config: AnnotateConfig instance.
@@ -228,6 +460,10 @@ def launch_annotator(config: AnnotateConfig) -> int:
     Returns:
         0 on success, or non-zero exit code.
     """
+    assert config.images_dir is not None
+    assert config.mesh_path is not None
+    assert config.colmap_dir is not None
+
     prop_config = PropagationConfig(
         task_type=config.task_type,
         split_file=config.split_file,
@@ -243,4 +479,6 @@ def launch_annotator(config: AnnotateConfig) -> int:
         images_dir=config.images_dir,
         annotations_dir=config.annotations_dir,
         headless=config.headless,
+        ortho_path=config.ortho_path,
+        task_type=config.task_type,
     )
