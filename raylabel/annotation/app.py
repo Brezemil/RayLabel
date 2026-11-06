@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -15,6 +16,7 @@ from raylabel._typed.labelme_gui import (
     connect_canvas_signals,
     extract_polygon_shape,
     get_active_image_path,
+    get_canvas,
     get_canvas_shapes,
     get_selected_canvas_shape,
     is_gui_available,
@@ -129,6 +131,7 @@ class RayLabelMainWindow(LabelmeMainWindow):
         self.task_type = task_type
         self.auto_propagate_enabled: bool = False
         self.auto_accept_on_edit: bool = False
+        self._is_loading_image: bool = False
         self._minimap_widget: Any = None
 
         super().__init__(
@@ -178,10 +181,16 @@ class RayLabelMainWindow(LabelmeMainWindow):
             kwargs["image_or_label_path"] = filename
             args = ()
 
-        res: bool = super()._load_file(**kwargs)
+        self._is_loading_image = True
+        try:
+            res: bool = super()._load_file(**kwargs)
+        finally:
+            self._is_loading_image = False
+
         fn_str: str = f"{filename}" if filename is not None else ""
         if fn_str:
             notify_minimap_active_image(self._minimap_widget, fn_str)
+            self._reselect_linked_shape_if_present()
         return res
 
     def loadFile(self, *args: Any, **kwargs: Any) -> bool:  # noqa: N802
@@ -192,11 +201,39 @@ class RayLabelMainWindow(LabelmeMainWindow):
             kwargs["image_or_label_path"] = filename
             args = ()
 
-        res: bool = super().loadFile(*args, **kwargs)
+        self._is_loading_image = True
+        try:
+            res: bool = super().loadFile(*args, **kwargs)
+        finally:
+            self._is_loading_image = False
+
         fn_str: str = f"{filename}" if filename is not None else ""
         if fn_str:
             notify_minimap_active_image(self._minimap_widget, fn_str)
+            self._reselect_linked_shape_if_present()
         return res
+
+    def _reselect_linked_shape_if_present(self) -> None:
+        """If a feature with link_id was selected on a previous view, re-select it on new view."""
+        if self._minimap_widget is None:
+            return
+        link_id = getattr(self._minimap_widget, "selected_feature_link_id", None)
+        if not link_id:
+            return
+        canvas: Any = get_canvas(self)
+        if canvas is None:
+            return
+        shapes: list[Any] = get_canvas_shapes(self)
+        for s in shapes:
+            poly = extract_polygon_shape(s)
+            if poly is not None and poly.link_id == link_id:
+                if hasattr(canvas, "select_shapes") and callable(canvas.select_shapes):
+                    canvas.select_shapes(shapes=[s])
+                elif hasattr(canvas, "selected_shapes"):
+                    canvas.selected_shapes = [s]
+                    if hasattr(canvas, "update") and callable(canvas.update):
+                        canvas.update()
+                break
 
     def _resolve_view_name(self, image_path: Path) -> str | None:
         return resolve_view_key(self.engine.views, image_path)
@@ -271,13 +308,34 @@ class RayLabelMainWindow(LabelmeMainWindow):
         else:
             self._show_status("RayLabel: No unaccepted candidate shapes on current image")
 
-    def _on_selection_changed(self) -> None:
-        shape = get_selected_canvas_shape(self)
+    def _on_selection_changed(self, *args: Any) -> None:
+        if getattr(self, "_is_loading_image", False):
+            # Ignore transient shape de-selection events during image loading/file switching
+            return
+
+        # Check if selected shapes were passed directly via args[0]
+        shape: Any = None
+        if len(args) > 0:
+            first_arg: Any = args[0]
+            if isinstance(first_arg, (list, tuple)):
+                items = cast(Sequence[Any], first_arg)
+                if len(items) > 0:
+                    shape = items[0]
+        if shape is None:
+            shape = get_selected_canvas_shape(self)
+
         if shape is not None and self._minimap_widget is not None:
             poly = extract_polygon_shape(shape)
             if poly is not None and hasattr(self._minimap_widget, "update_selected_feature"):
                 pts = np.asarray(poly.points, dtype=np.float64)
-                self._minimap_widget.update_selected_feature(points=pts, link_id=poly.link_id)
+                active_p = get_active_image_path(self)
+                v_key = resolve_view_key(self.engine.views, Path(active_p)) if active_p else None
+                self._minimap_widget.update_selected_feature(
+                    points=pts,
+                    link_id=poly.link_id,
+                    label=poly.label,
+                    source_view=v_key,
+                )
         elif self._minimap_widget is not None and hasattr(
             self._minimap_widget, "update_selected_feature"
         ):

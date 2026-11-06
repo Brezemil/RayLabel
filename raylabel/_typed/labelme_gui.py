@@ -267,7 +267,7 @@ def connect_canvas_signals(
 
     def _wrap_sel(*args: Any, **kwargs: Any) -> None:
         if on_selection_changed is not None:
-            on_selection_changed()
+            on_selection_changed(*args)
 
     # Connect new shape signal (supports both camelCase and snake_case variants)
     if hasattr(canvas, "new_shape"):

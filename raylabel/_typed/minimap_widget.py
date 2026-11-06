@@ -83,6 +83,10 @@ if HAS_QT:
             self._filter_mode: str = "All Views"
             self._selected_feature_points: np.ndarray | None = None
             self._selected_feature_link_id: str | None = None
+            self._selected_feature_label: str | None = None
+            self._selected_feature_3d: np.ndarray | None = None
+            self._selected_feature_utm: np.ndarray | None = None
+            self._selected_feature_source_view: str | None = None
 
             self._ortho_pixmap: QPixmap | None = None
             self._ortho_extent: tuple[float, float, float, float] | None = None
@@ -298,49 +302,25 @@ if HAS_QT:
                                 break
 
             # 2. Match views that physically cover this feature via 3D raycasting
-            if (
-                self._selected_feature_points is not None
-                and self.active_image is not None
-                and self.active_image in self.engine.views
-            ):
-                act_v = self.engine.views[self.active_image]
-                pts = np.asarray(self._selected_feature_points, dtype=np.float64)
-                if len(pts) >= 2:
-                    if len(pts) == 2:
-                        x0, y0 = float(pts[0][0]), float(pts[0][1])
-                        x1, y1 = float(pts[1][0]), float(pts[1][1])
-                        sample_pts = np.array(
-                            [
-                                [x0, y0],
-                                [0.5 * (x0 + x1), y0],
-                                [x1, y0],
-                                [x1, 0.5 * (y0 + y1)],
-                                [x1, y1],
-                                [0.5 * (x0 + x1), y1],
-                                [x0, y1],
-                                [x0, 0.5 * (y0 + y1)],
-                                [0.5 * (x0 + x1), 0.5 * (y0 + y1)],
-                            ],
-                            dtype=np.float64,
-                        )
-                    else:
-                        sample_pts = pts
+            if self._selected_feature_3d is not None and len(self._selected_feature_3d) >= 1:
+                for name, _ in self._all_overlapping_views:
+                    target_v = self.engine.views.get(name)
+                    if target_v is None:
+                        from raylabel.annotation.sidecar import resolve_view_key
 
-                    try:
-                        pts_3d, hit = self.engine.raycast_pixels(act_v, sample_pts)
-                        hit_mask = np.asarray(hit, dtype=bool)
-                        if int(np.count_nonzero(hit_mask)) >= 1:
-                            hit_3d = pts_3d[hit_mask]
-                            for name, _ in self._all_overlapping_views:
-                                target_v = self.engine.views.get(name)
-                                if target_v is not None:
-                                    _, vis, _ = self.engine.project_and_test_visibility(
-                                        target_v, hit_3d
-                                    )
-                                    if int(np.count_nonzero(vis)) >= 1:
-                                        matching.add(name)
-                    except Exception:
-                        pass
+                        vk = resolve_view_key(self.engine.views, Path(name))
+                        if vk is not None:
+                            target_v = self.engine.views.get(vk)
+
+                    if target_v is not None:
+                        try:
+                            _, vis, _ = self.engine.project_and_test_visibility(
+                                target_v, self._selected_feature_3d
+                            )
+                            if int(np.count_nonzero(vis)) >= 1:
+                                matching.add(name)
+                        except Exception:
+                            pass
             return matching
 
         def _apply_filter(self) -> None:
@@ -375,16 +355,107 @@ if HAS_QT:
             if self.cycle_layer_index > len(self._overlapping_views):
                 self.cycle_layer_index = 0
 
-        def update_selected_feature(self, points: Any = None, link_id: str | None = None) -> None:
+        @property
+        def selected_feature_link_id(self) -> str | None:
+            """link_id of the currently selected feature."""
+            return self._selected_feature_link_id
+
+        @property
+        def selected_feature_3d(self) -> np.ndarray | None:
+            """ODM local frame 3D points of currently selected feature."""
+            return self._selected_feature_3d
+
+        @property
+        def selected_feature_utm(self) -> np.ndarray | None:
+            """UTM coordinates of currently selected feature."""
+            return self._selected_feature_utm
+
+        def update_selected_feature(
+            self,
+            points: Any = None,
+            link_id: str | None = None,
+            label: str | None = None,
+            source_view: str | None = None,
+        ) -> None:
             """Update selected shape geometry for feature overlap filtering."""
-            if points is not None:
-                self._selected_feature_points = np.asarray(points, dtype=np.float64)
+            if points is not None or link_id is not None:
+                self._selected_feature_link_id = link_id
+                self._selected_feature_label = label
+
+                if points is not None:
+                    pts = np.asarray(points, dtype=np.float64)
+                    self._selected_feature_points = pts
+                    src_name = source_view or self.active_image
+                    act_v = None
+                    if src_name is not None:
+                        if src_name in self.engine.views:
+                            act_v = self.engine.views[src_name]
+                        else:
+                            from raylabel.annotation.sidecar import resolve_view_key
+
+                            vk = resolve_view_key(self.engine.views, Path(src_name))
+                            if vk is not None:
+                                act_v = self.engine.views.get(vk)
+
+                    if act_v is not None and len(pts) >= 2:
+                        if len(pts) == 2:
+                            x0, y0 = float(pts[0][0]), float(pts[0][1])
+                            x1, y1 = float(pts[1][0]), float(pts[1][1])
+                            min_x, max_x = min(x0, x1), max(x0, x1)
+                            min_y, max_y = min(y0, y1), max(y0, y1)
+                            sample_pts = np.array(
+                                [
+                                    [min_x, min_y],
+                                    [0.5 * (min_x + max_x), min_y],
+                                    [max_x, min_y],
+                                    [max_x, 0.5 * (min_y + max_y)],
+                                    [max_x, max_y],
+                                    [0.5 * (min_x + max_x), max_y],
+                                    [min_x, max_y],
+                                    [min_x, 0.5 * (min_y + max_y)],
+                                    [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)],
+                                ],
+                                dtype=np.float64,
+                            )
+                        else:
+                            centroid = np.mean(pts, axis=0, keepdims=True)
+                            sample_pts = np.vstack([pts, centroid])
+
+                        try:
+                            pts_3d, hit = self.engine.raycast_pixels(act_v, sample_pts)
+                            hit_mask = np.asarray(hit, dtype=bool)
+                            if int(np.count_nonzero(hit_mask)) >= 1:
+                                hit_3d = pts_3d[hit_mask]
+                                self._selected_feature_3d = hit_3d
+                                self._selected_feature_utm = self.engine.project_frame.to_utm_xyz(
+                                    hit_3d
+                                )
+                                self._selected_feature_source_view = src_name
+                            else:
+                                self._selected_feature_3d = None
+                                self._selected_feature_utm = None
+                        except Exception:
+                            self._selected_feature_3d = None
+                            self._selected_feature_utm = None
+                    else:
+                        self._selected_feature_3d = None
+                        self._selected_feature_utm = None
+                else:
+                    self._selected_feature_points = None
+                    self._selected_feature_3d = None
+                    self._selected_feature_utm = None
+                    self._selected_feature_source_view = None
             else:
                 self._selected_feature_points = None
-            self._selected_feature_link_id = link_id
+                self._selected_feature_link_id = None
+                self._selected_feature_label = None
+                self._selected_feature_3d = None
+                self._selected_feature_utm = None
+                self._selected_feature_source_view = None
+
             if self._filter_mode == "Overlap With Selected Feature":
                 self._apply_filter()
-                self.update()
+            self.update()
 
         def refresh_filter(self) -> None:
             """Recompute filtered overlapping views when sidecar states change."""
@@ -582,6 +653,46 @@ if HAS_QT:
                     painter.setBrush(QBrush(QColor(16, 185, 129)))
                     painter.drawEllipse(QPointF(acx_px, acy_px), 6.5, 6.5)
 
+            # 4b. Draw Selected Feature Ground Footprint & Target Marker
+            if self._selected_feature_utm is not None and len(self._selected_feature_utm) >= 1:
+                feat_pts_utm = self._selected_feature_utm
+                fcx = float(np.mean(feat_pts_utm[:, 0]))
+                fcy = float(np.mean(feat_pts_utm[:, 1]))
+                fpx, fpy = self._utm_to_pixel(fcx, fcy, v_bounds)
+
+                # If 3 or more points, draw ground polygon outline
+                if len(feat_pts_utm) >= 3:
+                    f_poly_pts = [
+                        QPointF(*self._utm_to_pixel(float(p[0]), float(p[1]), v_bounds))
+                        for p in feat_pts_utm
+                    ]
+                    painter.setPen(QPen(QColor(236, 72, 153, 230), 2.0, Qt.PenStyle.SolidLine))
+                    painter.setBrush(QBrush(QColor(236, 72, 153, 50)))
+                    painter.drawPolygon(QPolygonF(f_poly_pts))
+
+                # Glowing target marker
+                painter.setPen(QPen(QColor(236, 72, 153, 240), 2.0))
+                painter.setBrush(QBrush(QColor(236, 72, 153, 100)))
+                painter.drawEllipse(QPointF(fpx, fpy), 7.0, 7.0)
+
+                painter.setPen(QPen(QColor(255, 255, 255), 1.5))
+                painter.setBrush(QBrush(QColor(236, 72, 153)))
+                painter.drawEllipse(QPointF(fpx, fpy), 3.0, 3.0)
+
+                # Floating badge with label
+                lbl_text = self._selected_feature_label or "Selected Feature"
+                painter.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+                painter.setPen(QColor(255, 255, 255))
+                painter.setBrush(QBrush(QColor(15, 23, 42, 200)))
+                badge_w = max(len(lbl_text) * 6.5 + 8.0, 40.0)
+                badge_rect = QRectF(fpx + 9.0, fpy - 8.0, badge_w, 15.0)
+                painter.drawRoundedRect(badge_rect, 3.0, 3.0)
+                painter.drawText(
+                    badge_rect,
+                    Qt.AlignmentFlag.AlignCenter,
+                    lbl_text,
+                )
+
             # 5. Top Overlay HUD Banner
             banner_h = 46.0
             banner_rect = QRectF(8.0, 38.0, float(w - 16), banner_h)
@@ -613,7 +724,12 @@ if HAS_QT:
             else:
                 act_label = Path(self.active_image).name if self.active_image else "No active image"
                 painter.setPen(QColor(16, 185, 129))  # green
-                line1 = f"Active: {act_label}"
+                feat_suffix = (
+                    f" | Feature: {self._selected_feature_label}"
+                    if self._selected_feature_label
+                    else ""
+                )
+                line1 = f"Active: {act_label}{feat_suffix}"
                 painter.drawText(
                     QRectF(16.0, 42.0, float(w - 32), 18.0),
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -622,11 +738,13 @@ if HAS_QT:
                 painter.setFont(QFont("Segoe UI", 8))
                 painter.setPen(QColor(148, 163, 184))  # slate-400
                 n_over = len(self._overlapping_views)
-                if (
-                    self._filter_mode == "Overlap With Selected Feature"
-                    and not self._overlapping_views
-                ):
-                    line2 = "Feature filter: select a shape on canvas to filter views"
+                if self._filter_mode == "Overlap With Selected Feature":
+                    if self._selected_feature_3d is None:
+                        line2 = "Feature filter: select a shape on canvas to filter views"
+                    elif n_over == 0:
+                        line2 = "Feature filter: 0 other views observe this feature"
+                    else:
+                        line2 = f"Feature filter: {n_over} views observe selected feature | Scroll: cycle"
                 elif self._filter_mode != "All Views":
                     line2 = f"Filter: {self._filter_mode} ({n_over} views) | Scroll: cycle"
                 else:
@@ -741,6 +859,10 @@ else:
         filter_mode: str = "All Views"
         filter_combo: Any = None
 
+        selected_feature_link_id: str | None = None
+        selected_feature_3d: Any = None
+        selected_feature_utm: Any = None
+
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             pass
 
@@ -750,7 +872,13 @@ else:
         def set_filter_mode(self, mode: str) -> None:
             pass
 
-        def update_selected_feature(self, points: Any = None, link_id: str | None = None) -> None:
+        def update_selected_feature(
+            self,
+            points: Any = None,
+            link_id: str | None = None,
+            label: str | None = None,
+            source_view: str | None = None,
+        ) -> None:
             pass
 
         def refresh_filter(self) -> None:

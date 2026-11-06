@@ -406,3 +406,24 @@ def test_raylabel_acceptance_and_filter_actions(tmp_path: Path) -> None:
         assert minimap.filter_mode == "Overlap With Selected Feature"
         matching_names = [vname for vname, _ in minimap.overlapping_views]
         assert images[1].name in matching_names or images[1].stem in matching_names
+
+        # Filter mode: Overlap With Selected Feature via 3D raycast points
+        rect_pts = np.array([[20.0, 20.0], [60.0, 60.0]])
+        minimap.update_selected_feature(points=rect_pts, link_id=None, label="roof")
+        assert minimap.selected_feature_3d is not None
+        assert minimap.selected_feature_utm is not None
+        assert len(minimap.selected_feature_3d) >= 1
+        assert len(minimap.selected_feature_utm) >= 1
+        matching_raycast = [vname for vname, _ in minimap.overlapping_views]
+        assert len(matching_raycast) >= 1
+
+        # Test paintEvent execution with selected feature rendered
+        from PySide6.QtGui import QImage
+
+        img_target = QImage(300, 250, QImage.Format.Format_ARGB32)
+        minimap.render(img_target)
+
+        # Clear selected feature
+        minimap.update_selected_feature(points=None, link_id=None)
+        assert minimap.selected_feature_3d is None
+        assert minimap.selected_feature_utm is None

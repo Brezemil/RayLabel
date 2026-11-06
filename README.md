@@ -223,20 +223,20 @@ When running `raylabel annotate`, RayLabel extends Labelme with a dedicated, int
   - *Has Propagated Labels*: Filters the mini-map to show and cycle through only candidate views that contain unaccepted propagated shapes awaiting review.
   - *Has Any Labels*: Displays only views with existing annotations.
   - *Has No Labels*: Displays only completely unannotated frames to assist in rapid data completion.
-  - *Overlap With Selected Feature*: Instantly filters candidate camera outlines to only those views that physically observe the specific bounding box or polygon currently selected on the canvas (via 3D raycast visibility and shared `link_id`), allowing you to scroll through and audit all candidate views for that specific feature.
+  - *Overlap With Selected Feature*: Instantly filters candidate camera outlines to only those views that physically observe the specific bounding box or polygon currently selected on the canvas (via 3D raycast visibility and shared `link_id`), displaying the feature's 3D ground footprint and a glowing target marker directly on the orthophoto mini-map. The feature filter persists smoothly as you switch between overlapping views, automatically re-selecting the linked shape on new views to let you inspect, audit, or adjust the feature from multiple camera angles.
 - **`Ctrl + MouseWheel`:** Smoothly zooms into or out of the orthophoto overview.
 - **`Ctrl + LeftDrag` or `Middle-Click Drag`:** Pans the mini-map viewport across the terrain.
-- **Plain `MouseWheel` (without Ctrl):** Cycles through candidate layers matching the active filter, highlighting each candidate view in yellow and displaying an on-screen HUD badge with the image name, filter mode, and overlap percentage.
+- **Plain `MouseWheel` (without Ctrl):** Cycles through candidate layers matching the active filter, highlighting each candidate view in yellow and displaying an on-screen HUD badge with the image name, active filter mode, selected feature label, and overlap percentage.
 - **Direct View Switching:** Left-clicking any overlapping camera border, center dot, or highlighted layer badge immediately loads and switches to that raw UAV image in Labelme.
 - **Explicit Orthophoto Path (`--ortho`):** RayLabel automatically discovers `odm_orthophoto/odm_orthophoto.tif` within `--odm-dir`. You can also pass `--ortho <path>` to specify a custom orthophoto GeoTIFF.
 
 #### In-GUI Label Propagation Controls & Verification Shortcuts
 
 RayLabel connects directly to Labelme canvas events and provides toolbar actions and menu items for fluid multi-view labeling:
-- **Dashed Outlines for Propagated Shapes:** All propagated shapes are rendered on the canvas with distinct dashed lines (`Qt.PenStyle.DashLine`), immediately distinguishing them from manual or verified annotations.
-- **Accept Propagated Shape (`A`):** Press `A` (or click **RayLabel -> Accept Propagated Shape**) to accept the selected propagated shape as verified, instantly transitioning its outline from dashed to solid and atomically saving the updated sidecar (`flags.propagated = False`, `flags.accepted = True`).
-- **Accept All on Active Image (`Shift+A`):** Press `Shift+A` to accept all propagated shapes on the currently displayed raw UAV image.
-- **Toggleable Auto-Accept on Edit:** By default, dragging or resizing a propagated shape tracks human modification (`flags.edited = True`) while preserving its dashed outline until explicitly accepted via `A` or `Shift+A`. Enabling **RayLabel -> Auto-Accept on Edit** automatically marks any modified shape as a verified, solid annotation upon edit.
+- **Dashed Outlines for Candidate & Propagated Shapes:** All unverified candidate shapes (3D propagated annotations, AI prelabels from `raylabel prelabel`, and active learning audit suggestions from `raylabel audit-labels`) render on the canvas with distinct dashed lines (`Qt.PenStyle.DashLine`), immediately distinguishing them from human-verified annotations.
+- **Accept Propagated / Candidate Shape (`A`):** Press `A` (or click **RayLabel -> Accept Propagated Shape**) to accept the selected candidate shape as verified, instantly transitioning its outline from dashed to solid and atomically saving the updated sidecar (`flags.propagated = False`, `flags.prelabeled = False`, `flags.accepted = True`).
+- **Accept All on Active Image (`Shift+A`):** Press `Shift+A` to accept all candidate and propagated shapes on the currently displayed raw UAV image.
+- **Toggleable Auto-Accept on Edit:** By default, dragging or resizing a candidate shape tracks human modification (`flags.edited = True`) while preserving its dashed outline until explicitly accepted via `A` or `Shift+A`. Enabling **RayLabel -> Auto-Accept on Edit** automatically marks any modified shape as a verified, solid annotation upon edit.
 - **Automatic & On-Demand Propagation (`P`):** Creating or editing a shape immediately propagates it to overlapping views when **Auto-Propagate Mode** is toggled on. You can also press `P` (or click **Propagate Now**) at any time to propagate labels on the active view.
 - **Delete Linked Propagated (`Shift+Delete`):** Deletes the selected shape and automatically removes all associated propagated copies across every sidecar file in the dataset using its unique `link_id`.
 - **Clear All Propagated Shapes:**
