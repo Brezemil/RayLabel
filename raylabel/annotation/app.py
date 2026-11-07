@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -13,8 +13,10 @@ import numpy as np
 from raylabel._typed.labelme_gui import (
     LabelmeMainWindow,
     QApplication,
+    apply_file_list_visibility,
     connect_canvas_signals,
     extract_polygon_shape,
+    find_neighbor_visible_image_path,
     get_active_image_path,
     get_canvas,
     get_canvas_shapes,
@@ -23,9 +25,11 @@ from raylabel._typed.labelme_gui import (
     notify_minimap_active_image,
     refresh_canvas_window,
     select_image_in_labelme,
+    setup_file_list_filter_widget,
     setup_raylabel_gui_widgets,
     show_status_message,
     update_canvas_shape_metadata,
+    update_file_filter_combo_labels,
 )
 from raylabel.annotation.raycaster import (
     PropagationConfig,
@@ -34,8 +38,12 @@ from raylabel.annotation.raycaster import (
     propagate_dataset,
 )
 from raylabel.annotation.sidecar import (
+    ImageStatus,
     PolygonShape,
+    Sidecar,
     TaskType,
+    classify_image_file_status,
+    classify_sidecar_status,
     clear_propagated_shapes,
     discover_sidecar_paths,
     load_or_create_sidecar,
@@ -133,6 +141,9 @@ class RayLabelMainWindow(LabelmeMainWindow):
         self.auto_accept_on_edit: bool = False
         self._is_loading_image: bool = False
         self._minimap_widget: Any = None
+        self._file_filter_combo: Any = None
+        self._file_filter_mode: str = "all"
+        self._image_status_cache: dict[str, ImageStatus] = {}
 
         super().__init__(
             config_file=config_file,
@@ -168,13 +179,147 @@ class RayLabelMainWindow(LabelmeMainWindow):
             on_accept_all=self.accept_all_propagated_shapes,
             on_toggle_auto_accept_on_edit=self.toggle_auto_accept_on_edit,
         )
+        self._file_filter_combo = setup_file_list_filter_widget(
+            window=self,
+            on_filter_changed=self._on_file_filter_changed,
+        )
+        self._build_image_status_cache()
+        self._apply_file_list_filter()
+
+    def _build_image_status_cache(self) -> None:
+        """Scan sidecars and cache status for all loaded images."""
+        self._image_status_cache.clear()
+        loaded_raw: Any = getattr(self, "_loaded_image_paths", None)
+        loaded: list[str] = []
+        if isinstance(loaded_raw, Sequence):
+            loaded = [str(x) for x in cast(Sequence[Any], loaded_raw)]
+        elif self.images_dir and self.images_dir.exists():
+            loaded = [p.name for p in self.images_dir.iterdir() if p.is_file()]
+
+        for p_str in loaded:
+            name = Path(p_str).name
+            status = classify_image_file_status(
+                name,
+                images_dir=self.images_dir,
+                annotations_dir=self.annotations_dir,
+            )
+            self._image_status_cache[name] = status
+            self._image_status_cache[p_str] = status
+
+    def _update_image_status(self, image_name: str, sidecar: Sidecar | None = None) -> None:
+        """Update cached status for a single image."""
+        name = Path(image_name).name
+        if sidecar is not None:
+            st = classify_sidecar_status(sidecar)
+        else:
+            st = classify_image_file_status(
+                name,
+                images_dir=self.images_dir,
+                annotations_dir=self.annotations_dir,
+            )
+        self._image_status_cache[name] = st
+        if self.images_dir:
+            self._image_status_cache[str(self.images_dir / name)] = st
+
+    def _update_file_filter_combo_counts(self) -> None:
+        """Update dropdown menu labels with current category counts."""
+        if self._file_filter_combo is None:
+            return
+
+        loaded_raw: Any = getattr(self, "_loaded_image_paths", None)
+        if isinstance(loaded_raw, Sequence):
+            names = [Path(str(x)).name for x in cast(Sequence[Any], loaded_raw)]
+        else:
+            names = list({Path(k).name for k in self._image_status_cache})
+
+        total = len(names)
+        unconf = sum(1 for n in names if self._image_status_cache.get(n) == "unconfirmed")
+        lab = sum(1 for n in names if self._image_status_cache.get(n) == "labelled")
+        unlab = sum(
+            1 for n in names if self._image_status_cache.get(n, "unlabelled") == "unlabelled"
+        )
+
+        titles = [
+            f"All Images ({total})",
+            f"Unconfirmed Propagated / AI ({unconf})",
+            f"Labelled ({lab})",
+            f"Unlabelled ({unlab})",
+        ]
+        update_file_filter_combo_labels(self._file_filter_combo, titles)
+
+    def _apply_file_list_filter(self, active_image_path: str | None = None) -> None:
+        """Filter items in file_list QListWidget based on active status filter."""
+        active_norm: str | None = None
+        if active_image_path:
+            active_norm = Path(active_image_path).name
+        else:
+            cur = get_active_image_path(self)
+            if cur:
+                active_norm = Path(cur).name
+
+        mode = getattr(self, "_file_filter_mode", "all")
+
+        def _is_visible(name: str) -> bool:
+            st = self._image_status_cache.get(name, "unlabelled")
+            if mode == "all":
+                return True
+            if mode == "unconfirmed":
+                return st == "unconfirmed"
+            if mode == "labelled":
+                return st == "labelled"
+            if mode == "unlabelled":
+                return st == "unlabelled"
+            return True
+
+        apply_file_list_visibility(self, _is_visible, active_image_name=active_norm)
+        self._update_file_filter_combo_counts()
+        sync_fn = getattr(self, "_sync_navigation_actions", None)
+        if callable(sync_fn):
+            sync_fn()
+
+    def _on_file_filter_changed(self, index: int, text: str) -> None:
+        """Handle dropdown selection change."""
+        modes = ["all", "unconfirmed", "labelled", "unlabelled"]
+        if 0 <= index < len(modes):
+            self._file_filter_mode = modes[index]
+        else:
+            self._file_filter_mode = "all"
+        self._apply_file_list_filter()
+
+    def _refresh_file_list(self) -> None:
+        """Intercept Labelme _refresh_file_list to re-apply RayLabel status filters."""
+        super_fn = getattr(super(), "_refresh_file_list", None)
+        if callable(super_fn):
+            super_fn()
+        if hasattr(self, "_image_status_cache"):
+            self._build_image_status_cache()
+            self._apply_file_list_filter()
+
+    def _get_neighbor_image_path(self, *, step: int) -> str | None:
+        """Return next or previous visible non-hidden image in the file list."""
+        match_fn: Any = getattr(self, "_matches_file_search", None)
+        search_filter: Callable[[str], bool] | None = (
+            (lambda p: bool(match_fn(p))) if callable(match_fn) else None
+        )
+        res = find_neighbor_visible_image_path(
+            self,
+            step=step,
+            matches_search_fn=search_filter,
+        )
+        if res is not None:
+            return res
+        super_fn = getattr(super(), "_get_neighbor_image_path", None)
+        if callable(super_fn):
+            ret: Any = super_fn(step=step)  # type: ignore[misc]
+            return cast(str | None, ret)
+        return None
 
     def _select_image_by_name(self, image_name: str) -> None:
         """Switch active image in Labelme to the chosen view."""
         select_image_in_labelme(self, image_name, self.images_dir)
 
     def _load_file(self, *args: Any, **kwargs: Any) -> bool:
-        """Intercept Labelme _load_file to notify mini-map."""
+        """Intercept Labelme _load_file to notify mini-map and refresh file list filters."""
         filename = kwargs.get("image_or_label_path")
         if not filename and args:
             filename = str(args[0])
@@ -191,10 +336,11 @@ class RayLabelMainWindow(LabelmeMainWindow):
         if fn_str:
             notify_minimap_active_image(self._minimap_widget, fn_str)
             self._reselect_linked_shape_if_present()
+            self._apply_file_list_filter(active_image_path=fn_str)
         return res
 
     def loadFile(self, *args: Any, **kwargs: Any) -> bool:  # noqa: N802
-        """Intercept Labelme loadFile to notify mini-map."""
+        """Intercept Labelme loadFile to notify mini-map and refresh file list filters."""
         filename = kwargs.get("image_or_label_path")
         if not filename and args:
             filename = str(args[0])
@@ -211,6 +357,7 @@ class RayLabelMainWindow(LabelmeMainWindow):
         if fn_str:
             notify_minimap_active_image(self._minimap_widget, fn_str)
             self._reselect_linked_shape_if_present()
+            self._apply_file_list_filter(active_image_path=fn_str)
         return res
 
     def _reselect_linked_shape_if_present(self) -> None:
@@ -367,6 +514,8 @@ class RayLabelMainWindow(LabelmeMainWindow):
             images_dir=self.images_dir,
             annotations_dir=self.annotations_dir,
         )
+        self._update_image_status(active_path.name, sidecar=sidecar_data)
+        self._update_file_filter_combo_counts()
 
     def _show_status(self, msg: str) -> None:
         show_status_message(self, msg)
@@ -474,6 +623,7 @@ class RayLabelMainWindow(LabelmeMainWindow):
                     images_dir=self.images_dir,
                     annotations_dir=self.annotations_dir,
                 )
+                self._update_image_status(target_name, sidecar=target_sc)
                 target_views_updated.add(target_name)
                 propagated_count += len(target_shapes)
 
@@ -508,6 +658,7 @@ class RayLabelMainWindow(LabelmeMainWindow):
 
         refresh_canvas_window(self)
         if target_views_updated:
+            self._apply_file_list_filter()
             self._show_status(
                 f"Propagated {propagated_count} shape(s) across {len(target_views_updated)} view(s)"
             )
@@ -547,6 +698,8 @@ class RayLabelMainWindow(LabelmeMainWindow):
             load_fn = getattr(self, "_load_file", None) or getattr(self, "loadFile", None)
             if callable(load_fn):
                 load_fn(active_p)
+        self._build_image_status_cache()
+        self._apply_file_list_filter()
         self._show_status(f"Deleted {total_deleted} linked shape(s) for link {link_id[:8]}")
 
     def clear_propagated_shapes_dataset(self, only_unedited: bool = False) -> None:
@@ -576,6 +729,8 @@ class RayLabelMainWindow(LabelmeMainWindow):
             if callable(load_fn):
                 load_fn(active_p)
 
+        self._build_image_status_cache()
+        self._apply_file_list_filter()
         mode_str = "unedited" if only_unedited else "all"
         self._show_status(
             f"Cleared {total_removed} {mode_str} propagated shape(s) across {views_modified} views"

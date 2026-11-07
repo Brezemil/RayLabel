@@ -589,3 +589,154 @@ def notify_minimap_active_image(minimap_widget: Any, filename: str) -> None:
     if minimap_widget is not None and hasattr(minimap_widget, "set_active_image") and filename:
         with contextlib.suppress(Exception):
             minimap_widget.set_active_image(Path(str(filename)).name)
+
+
+def get_file_list_widget(window: Any) -> Any:
+    """Extract the file list QListWidget from Labelme MainWindow."""
+    if hasattr(window, "_docks") and hasattr(window._docks, "file_list"):
+        return window._docks.file_list
+    if hasattr(window, "file_list"):
+        return window.file_list
+    if hasattr(window, "fileListWidget"):
+        return window.fileListWidget
+    return None
+
+
+def setup_file_list_filter_widget(
+    window: Any,
+    on_filter_changed: Callable[[int, str], None],
+) -> Any:
+    """Insert a QComboBox into the file list dock directly above the QListWidget."""
+    if not HAS_QT:
+        return None
+    try:
+        from PySide6 import QtWidgets  # type: ignore[import-untyped,import-not-found]
+
+        file_list = get_file_list_widget(window)
+        if file_list is None:
+            return None
+
+        container = file_list.parentWidget()
+        if container is None or container.layout() is None:
+            return None
+
+        layout = container.layout()
+        existing = container.findChild(QtWidgets.QComboBox, "raylabel_file_filter_combo")
+        if existing is not None:
+            return existing
+
+        combo = QtWidgets.QComboBox(container)
+        combo.setObjectName("raylabel_file_filter_combo")
+        combo.setToolTip("Filter image list by annotation / verification status")
+        combo.addItems(
+            [
+                "All Images",
+                "Unconfirmed Propagated / AI",
+                "Labelled",
+                "Unlabelled",
+            ]
+        )
+
+        def _on_filter_idx(idx: int) -> None:
+            on_filter_changed(idx, str(combo.itemText(idx)))
+
+        combo.currentIndexChanged.connect(_on_filter_idx)
+
+        insert_idx = layout.indexOf(file_list)
+        if insert_idx < 0:
+            insert_idx = 2
+        layout.insertWidget(insert_idx, combo)
+        return combo
+    except Exception:
+        return None
+
+
+def update_file_filter_combo_labels(combo: Any, titles: list[str]) -> None:
+    """Update dropdown menu labels with category counts while blocking signals."""
+    if combo is None or not HAS_QT:
+        return
+    try:
+        from PySide6.QtCore import QSignalBlocker  # type: ignore[import-untyped,import-not-found]
+
+        with QSignalBlocker(combo):
+            curr_idx = combo.currentIndex()
+            for idx, text in enumerate(titles):
+                if idx < combo.count():
+                    combo.setItemText(idx, text)
+                else:
+                    combo.addItem(text)
+            if 0 <= curr_idx < combo.count():
+                combo.setCurrentIndex(curr_idx)
+    except Exception:
+        pass
+
+
+def apply_file_list_visibility(
+    window: Any,
+    is_visible_fn: Callable[[str], bool],
+    active_image_name: str | None = None,
+) -> None:
+    """Update visibility of QListWidget items according to filter and active image."""
+    file_list = get_file_list_widget(window)
+    if file_list is None or not hasattr(file_list, "count"):
+        return
+
+    active_norm = Path(active_image_name).name if active_image_name else None
+
+    for i in range(file_list.count()):
+        item = file_list.item(i)
+        if item is None:
+            continue
+        try:
+            from PySide6.QtCore import Qt  # type: ignore[import-untyped,import-not-found]
+
+            raw_path = item.data(Qt.ItemDataRole.UserRole)
+        except Exception:
+            raw_path = None
+        if not raw_path and hasattr(item, "text"):
+            raw_path = item.text()
+        item_name = Path(str(raw_path or "")).name
+
+        should_show = (
+            True if (active_norm and item_name == active_norm) else is_visible_fn(item_name)
+        )
+        if hasattr(item, "setHidden"):
+            item.setHidden(not should_show)
+
+
+def find_neighbor_visible_image_path(
+    window: Any,
+    step: int,
+    matches_search_fn: Callable[[str], bool] | None = None,
+) -> str | None:
+    """Find the next or previous non-hidden item path in the file list."""
+    file_list = get_file_list_widget(window)
+    if file_list is None or not hasattr(file_list, "count"):
+        return None
+
+    count = file_list.count()
+    if count == 0:
+        return None
+
+    current_row = file_list.currentRow()
+    start_row = (0 if step > 0 else count - 1) if current_row < 0 else current_row + step
+
+    row_range = range(start_row, count) if step > 0 else range(start_row, -1, -1)
+
+    for row in row_range:
+        item = file_list.item(row)
+        if item is not None and hasattr(item, "isHidden") and not item.isHidden():
+            try:
+                from PySide6.QtCore import Qt  # type: ignore[import-untyped,import-not-found]
+
+                p_val = item.data(Qt.ItemDataRole.UserRole)
+            except Exception:
+                p_val = None
+            if not p_val and hasattr(item, "text"):
+                p_val = item.text()
+            p_str = str(p_val or "")
+            if matches_search_fn is not None and not matches_search_fn(p_str):
+                continue
+            return p_str
+
+    return None

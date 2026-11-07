@@ -622,3 +622,43 @@ def remove_linked_shapes(sidecar: Sidecar, link_id: str) -> int:
             kept.append(poly)
     sidecar.polygons = kept
     return removed
+
+
+ImageStatus = Literal["unconfirmed", "labelled", "unlabelled"]
+
+
+def classify_sidecar_status(sidecar: Sidecar | None) -> ImageStatus:
+    """Classify the annotation and review status of a sidecar document.
+
+    - "unlabelled": 0 shapes or sidecar is None.
+    - "unconfirmed": Contains at least one candidate shape awaiting review/acceptance
+      (e.g. unaccepted propagated, AI prelabeled, or audit candidate).
+    - "labelled": Contains at least one shape, and all shapes are verified/manual.
+    """
+    if sidecar is None or not sidecar.polygons:
+        return "unlabelled"
+    has_candidate = any(p.is_candidate for p in sidecar.polygons)
+    if has_candidate:
+        return "unconfirmed"
+    return "labelled"
+
+
+def classify_image_file_status(
+    image_name: str,
+    images_dir: Path | None = None,
+    annotations_dir: Path | None = None,
+) -> ImageStatus:
+    """Classify image annotation status by inspecting its corresponding sidecar on disk."""
+    img_dir = images_dir if images_dir is not None else Path(".")
+    sidecar_path = resolve_sidecar_path(
+        image_name,
+        images_dir=img_dir,
+        annotations_dir=annotations_dir,
+    )
+    if not sidecar_path.exists():
+        return "unlabelled"
+    try:
+        sidecar = load_sidecar(sidecar_path)
+        return classify_sidecar_status(sidecar)
+    except Exception:
+        return "unlabelled"

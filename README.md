@@ -244,6 +244,16 @@ RayLabel connects directly to Labelme canvas events and provides toolbar actions
   - *Clear Only Unedited Propagated Shapes*: Removes only unedited propagated shapes while preserving any shapes that you have manually adjusted (`flags.edited = True`) or accepted (`flags.accepted = True`).
 - **Decoupled Lightly SSL Architecture:** Self-supervised pretraining (`raylabel train-ssl`) and offline active learning audits (`raylabel prelabel`, `raylabel audit-labels`) are kept strictly decoupled as CLI commands rather than embedding heavy PyTorch CUDA training loops into the desktop Qt event loop. This architecture prevents GUI thread freezing, avoids CUDA/PySide6 memory bloat, and eliminates Windows DLL collisions while maintaining maximum annotator responsiveness.
 
+#### Image List Status Filter Dropdown (`All Images` / `Unconfirmed Propagated / AI` / `Labelled` / `Unlabelled`)
+
+RayLabel enhances Labelme's primary **Image List** dock (on the left panel) with a live status filter dropdown positioned directly beneath the search bar:
+- **`All Images ({total})`:** Displays all raw UAV perspective frames in the opened survey.
+- **`Unconfirmed Propagated / AI ({count})`:** Isolates only frames containing $\ge 1$ unconfirmed candidate annotation awaiting human review (`is_candidate == True`: 3D propagated shapes, AI prelabels from `raylabel prelabel`, or audit candidates from `raylabel audit-labels` without `flags.accepted == True`).
+- **`Labelled ({count})`:** Displays frames with $\ge 1$ verified annotation and zero unconfirmed candidate shapes.
+- **`Unlabelled ({count})`:** Displays completely empty frames (0 annotations in sidecar or missing sidecar), allowing you to focus on raw unannotated regions.
+- **Active Image Visibility Invariant:** While reviewing an image, accepting annotations via `A` or `Shift+A` decrements the unconfirmed count and increments the verified count in real time, but keeps the currently viewed image visible in the list until you navigate away to prevent jarring UI jumps.
+- **Filter-Aware Keyboard Navigation:** Previous/Next keyboard shortcuts (`a` and `d`) and toolbar arrows automatically respect the active filter, skipping hidden non-matching rows so you can rapidly cycle through unconfirmed or unlabelled frames.
+
 #### Labelme Sidecar Output: Polygon Segmentation (`img_001.json`)
 
 When `--task-type segmentation` is selected, RayLabel writes a multi-vertex polygon contour representing the draped 3D geometry:

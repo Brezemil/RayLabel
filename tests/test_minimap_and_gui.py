@@ -427,3 +427,210 @@ def test_raylabel_acceptance_and_filter_actions(tmp_path: Path) -> None:
         minimap.update_selected_feature(points=None, link_id=None)
         assert minimap.selected_feature_3d is None
         assert minimap.selected_feature_utm is None
+
+    # 4. Test RayLabelMainWindow file filter dropdown and mode switching
+    if window._file_filter_combo is not None:
+        assert window._file_filter_combo.count() == 4
+        window._on_file_filter_changed(1, "Unconfirmed Propagated / AI")
+        assert window._file_filter_mode == "unconfirmed"
+        window._on_file_filter_changed(2, "Labelled")
+        assert window._file_filter_mode == "labelled"
+        window._on_file_filter_changed(3, "Unlabelled")
+        assert window._file_filter_mode == "unlabelled"
+        window._on_file_filter_changed(0, "All Images")
+        assert window._file_filter_mode == "all"
+
+
+def test_classify_sidecar_and_file_status(tmp_path: Path) -> None:
+    """Test classification of sidecars and files into unlabelled, unconfirmed, and labelled."""
+    from raylabel.annotation.sidecar import (
+        PolygonShape,
+        classify_image_file_status,
+        classify_sidecar_status,
+        load_or_create_sidecar,
+        sync_save_sidecar,
+    )
+
+    # 1. Empty sidecar or None -> unlabelled
+    assert classify_sidecar_status(None) == "unlabelled"
+
+    img_p = tmp_path / "img1.jpg"
+    img_p.write_bytes(b"dummy")
+    sc1 = load_or_create_sidecar(tmp_path / "img1.json", img_p, 100, 100)
+    assert classify_sidecar_status(sc1) == "unlabelled"
+
+    # Non-existent file on disk -> unlabelled
+    assert classify_image_file_status("missing.jpg", images_dir=tmp_path) == "unlabelled"
+
+    # 2. Sidecar with verified manual shape -> labelled
+    manual_shape = PolygonShape(
+        label="building",
+        points=np.array([[10.0, 10.0], [20.0, 20.0], [10.0, 20.0]]),
+        flags={},
+    )
+    sc1.polygons.append(manual_shape)
+    assert classify_sidecar_status(sc1) == "labelled"
+    sync_save_sidecar(sc1, tmp_path / "img1.json", images_dir=tmp_path)
+    assert classify_image_file_status("img1.jpg", images_dir=tmp_path) == "labelled"
+
+    # 3. Sidecar with unconfirmed candidate shape -> unconfirmed
+    cand_prop = PolygonShape(
+        label="roof",
+        points=np.array([[30.0, 30.0], [40.0, 40.0], [30.0, 40.0]]),
+        flags={"propagated": True},
+    )
+    sc1.polygons.append(cand_prop)
+    assert classify_sidecar_status(sc1) == "unconfirmed"
+
+    # 4. Accepted candidate shape -> labelled
+    cand_prop.flags["accepted"] = True
+    assert classify_sidecar_status(sc1) == "labelled"
+
+    # 5. AI prelabeled candidate -> unconfirmed
+    ai_cand = PolygonShape(
+        label="car",
+        points=np.array([[50.0, 50.0], [60.0, 60.0], [50.0, 60.0]]),
+        flags={"prelabeled": True},
+    )
+    sc1.polygons.append(ai_cand)
+    assert classify_sidecar_status(sc1) == "unconfirmed"
+
+    # 6. Audit candidate -> unconfirmed
+    ai_cand.flags["accepted"] = True
+    audit_cand = PolygonShape(
+        label="tree",
+        points=np.array([[70.0, 70.0], [80.0, 80.0], [70.0, 80.0]]),
+        flags={"audit_fn_candidate": True},
+    )
+    sc1.polygons.append(audit_cand)
+    assert classify_sidecar_status(sc1) == "unconfirmed"
+
+
+def test_file_list_filter_gui_and_navigation(tmp_path: Path) -> None:
+    """Test QComboBox insertion, status filtering, count updates, and navigation skipping."""
+    if not HAS_QT:
+        pytest.skip("Qt not available in this test environment")
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import (
+        QApplication,
+        QLabel,
+        QLineEdit,
+        QListWidget,
+        QListWidgetItem,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    from raylabel._typed.labelme_gui import (
+        apply_file_list_visibility,
+        find_neighbor_visible_image_path,
+        setup_file_list_filter_widget,
+        update_file_filter_combo_labels,
+    )
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    # Mock MainWindow structure with _docks.file_list
+    class MockDocks:
+        def __init__(self, container: QWidget, file_list: QListWidget) -> None:
+            self.file_list = file_list
+            self.container = container
+
+    class MockWindow:
+        def __init__(self) -> None:
+            self.container = QWidget()
+            layout = QVBoxLayout(self.container)
+            self.file_search = QLineEdit()
+            self.file_search_error = QLabel()
+            self.file_list = QListWidget()
+            layout.addWidget(self.file_search)
+            layout.addWidget(self.file_search_error)
+            layout.addWidget(self.file_list)
+            self._docks = MockDocks(self.container, self.file_list)
+
+    window = MockWindow()
+    changed_events: list[tuple[int, str]] = []
+
+    def on_filter_changed(idx: int, text: str) -> None:
+        changed_events.append((idx, text))
+
+    combo = setup_file_list_filter_widget(window, on_filter_changed)
+    assert combo is not None
+    assert combo.count() == 4
+    layout = window.container.layout()
+    assert layout is not None
+    assert layout.indexOf(combo) == 2
+
+    # Add 4 image items
+    names = ["img_001.jpg", "img_002.jpg", "img_003.jpg", "img_004.jpg"]
+    for name in names:
+        it = QListWidgetItem(name)
+        it.setData(Qt.ItemDataRole.UserRole, str(tmp_path / name))
+        window.file_list.addItem(it)
+
+    # Setup status map:
+    # img_001 -> labelled
+    # img_002 -> unconfirmed
+    # img_003 -> unlabelled
+    # img_004 -> unconfirmed
+    statuses = {
+        "img_001.jpg": "labelled",
+        "img_002.jpg": "unconfirmed",
+        "img_003.jpg": "unlabelled",
+        "img_004.jpg": "unconfirmed",
+    }
+
+    # Test filtering: Unconfirmed mode
+    apply_file_list_visibility(
+        window,
+        is_visible_fn=lambda n: statuses.get(n) == "unconfirmed",
+        active_image_name=None,
+    )
+
+    it0 = window.file_list.item(0)
+    it1 = window.file_list.item(1)
+    it2 = window.file_list.item(2)
+    it3 = window.file_list.item(3)
+    assert it0 is not None and it0.isHidden() is True
+    assert it1 is not None and it1.isHidden() is False
+    assert it2 is not None and it2.isHidden() is True
+    assert it3 is not None and it3.isHidden() is False
+
+    # Test active image visibility invariant:
+    # If active image is img_001.jpg (labelled), it must remain visible in unconfirmed mode!
+    apply_file_list_visibility(
+        window,
+        is_visible_fn=lambda n: statuses.get(n) == "unconfirmed",
+        active_image_name="img_001.jpg",
+    )
+    assert it0.isHidden() is False  # Preserved!
+    assert it1.isHidden() is False
+    assert it2.isHidden() is True
+    assert it3.isHidden() is False
+
+    # Test next / prev navigation skipping hidden rows
+    # Active row is 1 (img_002)
+    window.file_list.setCurrentRow(1)
+    next_path = find_neighbor_visible_image_path(window, step=1)
+    assert next_path is not None
+    assert Path(next_path).name == "img_004.jpg"  # Skips hidden img_003!
+
+    prev_path = find_neighbor_visible_image_path(window, step=-1)
+    assert prev_path is not None
+    assert Path(prev_path).name == "img_001.jpg"  # Row 0 is visible
+
+    # Test combo label count update
+    titles = [
+        "All Images (4)",
+        "Unconfirmed Propagated / AI (2)",
+        "Labelled (1)",
+        "Unlabelled (1)",
+    ]
+    update_file_filter_combo_labels(combo, titles)
+    assert combo.itemText(0) == "All Images (4)"
+    assert combo.itemText(1) == "Unconfirmed Propagated / AI (2)"
+    assert combo.itemText(2) == "Labelled (1)"
+    assert combo.itemText(3) == "Unlabelled (1)"
