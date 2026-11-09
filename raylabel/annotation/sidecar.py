@@ -603,12 +603,23 @@ def clear_propagated_shapes(sidecar: Sidecar, only_unedited: bool = False) -> in
     return removed
 
 
-def remove_linked_shapes(sidecar: Sidecar, link_id: str) -> int:
-    """Remove any shape with matching link_id from the sidecar in-place.
+def remove_linked_shapes(
+    sidecar: Sidecar,
+    link_id: str | None,
+    *,
+    preserve_accepted_or_edited: bool = False,
+    group_id: int | None = None,
+) -> int:
+    """Remove shapes with matching link_id (or fallback group_id) from the sidecar in-place.
 
     Args:
         sidecar: Sidecar document to modify.
         link_id: The unique propagation link identifier to match.
+        preserve_accepted_or_edited: If True, only removes unaccepted, unedited
+            propagated shapes (preserving manual, accepted, or user-edited shapes).
+            If False, removes all matching shapes.
+        group_id: Optional fallback group_id to match propagated shapes if link_id
+            was not persisted on the source shape.
 
     Returns:
         Number of removed shapes.
@@ -616,8 +627,18 @@ def remove_linked_shapes(sidecar: Sidecar, link_id: str) -> int:
     kept: list[PolygonShape] = []
     removed = 0
     for poly in sidecar.polygons:
-        if poly.link_id == link_id:
-            removed += 1
+        matches = bool(
+            (link_id is not None and poly.link_id == link_id)
+            or (group_id is not None and poly.group_id == group_id and poly.propagated)
+        )
+
+        if matches:
+            if preserve_accepted_or_edited and (
+                not poly.propagated or poly.accepted or poly.edited
+            ):
+                kept.append(poly)
+            else:
+                removed += 1
         else:
             kept.append(poly)
     sidecar.polygons = kept

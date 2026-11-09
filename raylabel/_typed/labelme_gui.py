@@ -194,6 +194,11 @@ class LabelmeMainWindow(_RawMainWindow):  # type: ignore[misc]
             return bool(res)
         return self._load_file(*args, **kwargs)
 
+    def delete_selected_shapes(self) -> None:
+        fn = getattr(super(), "delete_selected_shapes", None)
+        if callable(fn):
+            fn()  # type: ignore[misc]
+
 
 def is_gui_available() -> bool:
     """Return True if Qt GUI and a display server are accessible."""
@@ -490,6 +495,43 @@ def get_selected_canvas_shape(window: Any) -> Any:
         if hasattr(canvas, "selected_shapes") and canvas.selected_shapes:
             return canvas.selected_shapes[0]
     return None
+
+
+def get_selected_canvas_shapes(window: Any) -> list[Any]:
+    """Extract all currently selected shapes on Canvas."""
+    canvas = get_canvas(window)
+    if canvas is not None:
+        if hasattr(canvas, "selected_shapes") and canvas.selected_shapes:
+            return list(canvas.selected_shapes)
+        if hasattr(canvas, "selectedShape") and canvas.selectedShape is not None:
+            return [canvas.selectedShape]
+    return []
+
+
+def remove_shapes_from_canvas(window: Any, shapes_to_remove: list[Any]) -> int:
+    """Remove specified shape objects from the active Canvas and Label List."""
+    if not shapes_to_remove:
+        return 0
+    remove_ids = {id(s) for s in shapes_to_remove}
+    canvas = get_canvas(window)
+    removed = 0
+    if canvas is not None and hasattr(canvas, "shapes"):
+        cur_shapes = list(getattr(canvas, "shapes", []) or [])
+        kept = [s for s in cur_shapes if id(s) not in remove_ids]
+        removed = len(cur_shapes) - len(kept)
+        canvas.shapes = kept
+        if hasattr(canvas, "selectedShape") and id(canvas.selectedShape) in remove_ids:
+            canvas.selectedShape = None
+        if hasattr(canvas, "selected_shapes") and isinstance(canvas.selected_shapes, list):
+            canvas.selected_shapes = [s for s in canvas.selected_shapes if id(s) not in remove_ids]
+
+    rem_labels_fn = getattr(window, "remove_labels", None)
+    if callable(rem_labels_fn):
+        with contextlib.suppress(Exception):
+            rem_labels_fn(shapes=shapes_to_remove)
+
+    refresh_canvas_window(window)
+    return removed
 
 
 def setup_raylabel_gui_widgets(

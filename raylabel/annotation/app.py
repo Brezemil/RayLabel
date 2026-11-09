@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -21,9 +22,11 @@ from raylabel._typed.labelme_gui import (
     get_canvas,
     get_canvas_shapes,
     get_selected_canvas_shape,
+    get_selected_canvas_shapes,
     is_gui_available,
     notify_minimap_active_image,
     refresh_canvas_window,
+    remove_shapes_from_canvas,
     select_image_in_labelme,
     setup_file_list_filter_widget,
     setup_raylabel_gui_widgets,
@@ -599,6 +602,15 @@ class RayLabelMainWindow(LabelmeMainWindow):
             images_dir=self.images_dir,
             annotations_dir=self.annotations_dir,
         )
+        save_writer = getattr(self, "_save_writer", None)
+        if save_writer is not None and hasattr(save_writer, "discard_pending"):
+            with contextlib.suppress(Exception):
+                save_writer.discard_pending()
+        wait_fn = getattr(self, "_wait_for_save", None)
+        if callable(wait_fn):
+            with contextlib.suppress(Exception):
+                wait_fn()
+
         canvas_shapes = get_canvas_shapes(self)
         poly_shapes: list[PolygonShape] = []
         for s in canvas_shapes:
@@ -619,8 +631,47 @@ class RayLabelMainWindow(LabelmeMainWindow):
             images_dir=self.images_dir,
             annotations_dir=self.annotations_dir,
         )
+        if hasattr(self, "_label_file_path"):
+            with contextlib.suppress(Exception):
+                self._label_file_path = str(sidecar_path)
+        mark_clean_fn = getattr(self, "mark_clean", None)
+        if callable(mark_clean_fn):
+            with contextlib.suppress(Exception):
+                mark_clean_fn()
         self._update_image_status(active_path.name, sidecar=sidecar_data)
         self._update_file_filter_combo_counts()
+
+    def _reload_active_image(self) -> None:
+        """Reload the currently active image in Labelme without unsaved-change prompts."""
+        active_p = get_active_image_path(self)
+        if not active_p:
+            return
+        save_writer = getattr(self, "_save_writer", None)
+        if save_writer is not None and hasattr(save_writer, "discard_pending"):
+            with contextlib.suppress(Exception):
+                save_writer.discard_pending()
+        mark_clean_fn = getattr(self, "mark_clean", None)
+        if callable(mark_clean_fn):
+            with contextlib.suppress(Exception):
+                mark_clean_fn()
+        load_fn = getattr(self, "_load_file", None) or getattr(self, "loadFile", None)
+        if callable(load_fn):
+            try:
+                load_fn(image_or_label_path=active_p)
+            except TypeError:
+                with contextlib.suppress(Exception):
+                    load_fn(active_p)
+
+    def _refresh_minimap_after_mutation(self, clear_selected: bool = False) -> None:
+        """Clear selected feature if requested and refresh the Orthophoto Mini-Map."""
+        if self._minimap_widget is None:
+            return
+        if clear_selected and hasattr(self._minimap_widget, "update_selected_feature"):
+            with contextlib.suppress(Exception):
+                self._minimap_widget.update_selected_feature(points=None, link_id=None)
+        if hasattr(self._minimap_widget, "refresh_filter"):
+            with contextlib.suppress(Exception):
+                self._minimap_widget.refresh_filter()
 
     def _show_status(self, msg: str) -> None:
         show_status_message(self, msg)
@@ -732,7 +783,7 @@ class RayLabelMainWindow(LabelmeMainWindow):
                 target_views_updated.add(target_name)
                 propagated_count += len(target_shapes)
 
-            # Persist updated link_id and group_id on source sidecar if on disk
+            # Persist updated link_id and group_id on source sidecar
             source_sc_p = resolve_sidecar_path(
                 active_path.name,
                 images_dir=self.images_dir,
@@ -761,11 +812,78 @@ class RayLabelMainWindow(LabelmeMainWindow):
                 except Exception:
                     logger.debug("Could not sync source sidecar %s", source_sc_p, exc_info=True)
 
+        if canvas_shapes:
+            self._save_active_canvas_to_sidecar()
+
         refresh_canvas_window(self)
+        self._refresh_minimap_after_mutation(clear_selected=False)
         if target_views_updated:
             self._apply_file_list_filter()
             self._show_status(
                 f"Propagated {propagated_count} shape(s) across {len(target_views_updated)} view(s)"
+            )
+
+    def delete_selected_shapes(self) -> None:
+        """Delete selected shape(s) on active canvas; if Auto-Prop is on, remove unaccepted linked copies."""
+        selected = get_selected_canvas_shapes(self)
+        deleted_polys: list[PolygonShape] = []
+        for s in selected:
+            p = extract_polygon_shape(s)
+            if p is not None:
+                deleted_polys.append(p)
+
+        with contextlib.suppress(Exception):
+            super().delete_selected_shapes()
+        remove_shapes_from_canvas(self, selected)
+        self._save_active_canvas_to_sidecar()
+
+        linked_removed = 0
+        views_modified = 0
+        if self.auto_propagate_enabled and deleted_polys:
+            active_path_str = get_active_image_path(self)
+            active_sc_p: Path | None = None
+            if active_path_str:
+                active_sc_p = resolve_sidecar_path(
+                    Path(active_path_str).name,
+                    images_dir=self.images_dir,
+                    annotations_dir=self.annotations_dir,
+                )
+            sidecar_paths = discover_sidecar_paths(self.images_dir, self.annotations_dir)
+            for sc_p in sidecar_paths:
+                if active_sc_p is not None and sc_p.resolve() == active_sc_p.resolve():
+                    continue
+                try:
+                    sc = load_sidecar(sc_p)
+                    sc_removed = 0
+                    for dp in deleted_polys:
+                        if dp.link_id is not None or dp.group_id is not None:
+                            sc_removed += remove_linked_shapes(
+                                sc,
+                                dp.link_id,
+                                preserve_accepted_or_edited=True,
+                                group_id=dp.group_id,
+                            )
+                    if sc_removed > 0:
+                        linked_removed += sc_removed
+                        views_modified += 1
+                        sync_save_sidecar(
+                            sc,
+                            sc_p,
+                            images_dir=self.images_dir,
+                            annotations_dir=self.annotations_dir,
+                        )
+                        self._update_image_status(sc_p.name, sidecar=sc)
+                except Exception:
+                    logger.debug(
+                        "Failed removing auto-propagated shape from %s", sc_p, exc_info=True
+                    )
+
+        self._refresh_minimap_after_mutation(clear_selected=True)
+        self._build_image_status_cache()
+        self._apply_file_list_filter()
+        if linked_removed > 0:
+            self._show_status(
+                f"Deleted shape and {linked_removed} unconfirmed propagated copy/copies across {views_modified} view(s)"
             )
 
     def delete_selected_linked_shapes(self) -> None:
@@ -776,17 +894,36 @@ class RayLabelMainWindow(LabelmeMainWindow):
             return
 
         poly = extract_polygon_shape(selected_shape)
-        if poly is None or poly.link_id is None:
+        if poly is None or (poly.link_id is None and poly.group_id is None):
             self._show_status("Selected shape has no raylabel link_id")
             return
 
         link_id = poly.link_id
+        group_id = poly.group_id
+
+        # Also remove matching shapes from the live active canvas
+        canvas_shapes = get_canvas_shapes(self)
+        matching_canvas_shapes: list[Any] = [selected_shape]
+        for s in canvas_shapes:
+            p = extract_polygon_shape(s)
+            if p is not None and (
+                (link_id is not None and p.link_id == link_id)
+                or (group_id is not None and p.group_id == group_id)
+            ):
+                matching_canvas_shapes.append(s)
+        remove_shapes_from_canvas(self, matching_canvas_shapes)
+
         sidecar_paths = discover_sidecar_paths(self.images_dir, self.annotations_dir)
         total_deleted = 0
         for sc_p in sidecar_paths:
             try:
                 sc = load_sidecar(sc_p)
-                removed = remove_linked_shapes(sc, link_id)
+                removed = remove_linked_shapes(
+                    sc,
+                    link_id,
+                    preserve_accepted_or_edited=False,
+                    group_id=group_id,
+                )
                 if removed > 0:
                     total_deleted += removed
                     sync_save_sidecar(
@@ -798,17 +935,27 @@ class RayLabelMainWindow(LabelmeMainWindow):
             except Exception:
                 logger.debug("Failed removing linked shape from %s", sc_p, exc_info=True)
 
-        active_p = get_active_image_path(self)
-        if active_p:
-            load_fn = getattr(self, "_load_file", None) or getattr(self, "loadFile", None)
-            if callable(load_fn):
-                load_fn(active_p)
+        self._reload_active_image()
+        self._refresh_minimap_after_mutation(clear_selected=True)
         self._build_image_status_cache()
         self._apply_file_list_filter()
-        self._show_status(f"Deleted {total_deleted} linked shape(s) for link {link_id[:8]}")
+        link_label = link_id[:8] if link_id else str(group_id)
+        self._show_status(f"Deleted {total_deleted} linked shape(s) for link {link_label}")
 
     def clear_propagated_shapes_dataset(self, only_unedited: bool = False) -> None:
         """Clear all propagated shapes (or only unedited ones) across the entire dataset."""
+        # Remove matching propagated shapes from live active canvas
+        canvas_shapes = get_canvas_shapes(self)
+        to_remove: list[Any] = []
+        for s in canvas_shapes:
+            p = extract_polygon_shape(s)
+            if p is not None and p.propagated:
+                if p.accepted or (only_unedited and p.edited):
+                    continue
+                to_remove.append(s)
+        if to_remove:
+            remove_shapes_from_canvas(self, to_remove)
+
         sidecar_paths = discover_sidecar_paths(self.images_dir, self.annotations_dir)
         total_removed = 0
         views_modified = 0
@@ -828,12 +975,8 @@ class RayLabelMainWindow(LabelmeMainWindow):
             except Exception:
                 logger.debug("Failed clearing propagated shapes from %s", sc_p, exc_info=True)
 
-        active_p = get_active_image_path(self)
-        if active_p:
-            load_fn = getattr(self, "_load_file", None) or getattr(self, "loadFile", None)
-            if callable(load_fn):
-                load_fn(active_p)
-
+        self._reload_active_image()
+        self._refresh_minimap_after_mutation(clear_selected=True)
         self._build_image_status_cache()
         self._apply_file_list_filter()
         mode_str = "unedited" if only_unedited else "all"

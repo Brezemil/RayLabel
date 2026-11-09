@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from raylabel._typed.labelme_gui import HAS_QT
+from raylabel._typed.labelme_gui import HAS_QT, get_canvas
 from raylabel._typed.minimap_widget import OrthophotoMiniMapWidget
 from raylabel._typed.raster import write_image
 from raylabel.annotation.app import AnnotateConfig, RayLabelMainWindow, launch_annotator
@@ -838,3 +838,163 @@ def test_gui_rectify_dropdown_and_action(tmp_path: Path) -> None:
         assert sc_p.exists()
         sc = load_sidecar(sc_p)
         assert len(sc.polygons) >= 1
+
+
+def test_delete_selected_shapes_auto_prop_and_minimap_refresh(tmp_path: Path) -> None:
+    """Verify Delete cleans up unconfirmed propagated copies across overlapping views when Auto-Prop is on, preserves accepted/edited copies, and refreshes the mini-map."""
+    if not HAS_QT:
+        pytest.skip("Qt not available in this test environment")
+
+    from PySide6.QtWidgets import QApplication
+
+    from raylabel.annotation.sidecar import LabelmeSidecar
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    survey_dir = tmp_path / "survey"
+    res = generate_synthetic_drone_dataset(survey_dir, num_images=3, image_size=128)
+
+    engine = RaycastingEngine.from_files(
+        mesh_path=res["mesh"],
+        colmap_dir=res["sparse"],
+    )
+
+    images_dir = res["images"]
+    ann_dir = res["annotations"]
+    images = sorted(images_dir.glob("*.jpg"))
+    img0, img1, img2 = images[0], images[1], images[2]
+
+    window = RayLabelMainWindow(
+        engine=engine,
+        images_dir=images_dir,
+        annotations_dir=ann_dir,
+        ortho_path=None,
+        task_type="bbox",
+    )
+    window.show()
+    window.auto_propagate_enabled = True
+
+    link_id = "link_del_test_001"
+    pts_bbox = np.array([[20.0, 20.0], [60.0, 60.0]], dtype=np.float64)
+
+    # Seed img0 (source), img1 (unconfirmed propagated), and img2 (accepted propagated)
+    sc0 = LabelmeSidecar(
+        image_path=img0.name,
+        image_width=128,
+        image_height=128,
+        polygons=[
+            PolygonShape(
+                label="car",
+                points=pts_bbox,
+                group_id=10,
+                shape_type="rectangle",
+                flags={},
+                link_id=link_id,
+            )
+        ],
+    )
+    sc1 = LabelmeSidecar(
+        image_path=img1.name,
+        image_width=128,
+        image_height=128,
+        polygons=[
+            PolygonShape(
+                label="car",
+                points=pts_bbox,
+                group_id=10,
+                shape_type="rectangle",
+                flags={"propagated": True},
+                source_image=img0.name,
+                link_id=link_id,
+            )
+        ],
+    )
+    sc2 = LabelmeSidecar(
+        image_path=img2.name,
+        image_width=128,
+        image_height=128,
+        polygons=[
+            PolygonShape(
+                label="car",
+                points=pts_bbox,
+                group_id=10,
+                shape_type="rectangle",
+                flags={"propagated": True, "accepted": True},
+                source_image=img0.name,
+                link_id=link_id,
+            )
+        ],
+    )
+    sc0_p = resolve_sidecar_path(img0.name, images_dir=images_dir, annotations_dir=ann_dir)
+    sc1_p = resolve_sidecar_path(img1.name, images_dir=images_dir, annotations_dir=ann_dir)
+    sc2_p = resolve_sidecar_path(img2.name, images_dir=images_dir, annotations_dir=ann_dir)
+    sync_save_sidecar(sc0, sc0_p, images_dir=images_dir, annotations_dir=ann_dir)
+    sync_save_sidecar(sc1, sc1_p, images_dir=images_dir, annotations_dir=ann_dir)
+    sync_save_sidecar(sc2, sc2_p, images_dir=images_dir, annotations_dir=ann_dir)
+
+    class MockCanvasShape:
+        def __init__(self) -> None:
+            self.label = "car"
+            self.shape_type = "rectangle"
+            self.points = [[20.0, 20.0], [60.0, 60.0]]
+            self.group_id = 10
+            self.flags = {}
+            self.locked = False
+            self.other_data = {"raylabel": {"link_id": link_id}}
+
+    mock_shape = MockCanvasShape()
+    canvas = get_canvas(window)
+    assert canvas is not None
+    canvas.shapes = [mock_shape]
+    canvas.selected_shapes = [mock_shape]
+    canvas.selectedShapes = [mock_shape]
+    canvas.selectedShape = mock_shape
+    window._image_path = str(img0)
+
+    # Set mini-map selected feature before deletion
+    assert window._minimap_widget is not None
+    window._minimap_widget.update_selected_feature([[20.0, 20.0], [60.0, 60.0]], link_id=link_id)
+    assert window._minimap_widget.selected_feature_link_id == link_id
+
+    # 1. Press normal Delete with Auto-Prop enabled
+    window.delete_selected_shapes()
+
+    # Active canvas and img0 sidecar should be empty
+    assert len(canvas.shapes) == 0
+    sc0_after = load_sidecar(
+        resolve_sidecar_path(img0.name, images_dir=images_dir, annotations_dir=ann_dir)
+    )
+    assert len(sc0_after.polygons) == 0
+
+    # img1 (unconfirmed propagated) should have the linked copy removed
+    sc1_after = load_sidecar(
+        resolve_sidecar_path(img1.name, images_dir=images_dir, annotations_dir=ann_dir)
+    )
+    assert len(sc1_after.polygons) == 0
+
+    # img2 (accepted propagated) should be preserved!
+    sc2_after = load_sidecar(
+        resolve_sidecar_path(img2.name, images_dir=images_dir, annotations_dir=ann_dir)
+    )
+    assert len(sc2_after.polygons) == 1
+    assert sc2_after.polygons[0].accepted is True
+
+    # Mini-map selected feature should be cleared
+    assert window._minimap_widget.selected_feature_link_id is None
+
+    # 2. Now test Shift+Delete (delete_selected_linked_shapes) removes even accepted shapes
+    mock_accepted = MockCanvasShape()
+    mock_accepted.flags = {"propagated": True, "accepted": True}
+    canvas.shapes = [mock_accepted]
+    canvas.selected_shapes = [mock_accepted]
+    canvas.selectedShapes = [mock_accepted]
+    canvas.selectedShape = mock_accepted
+    window._image_path = str(img2)
+
+    window.delete_selected_linked_shapes()
+    sc2_final = load_sidecar(
+        resolve_sidecar_path(img2.name, images_dir=images_dir, annotations_dir=ann_dir)
+    )
+    assert len(sc2_final.polygons) == 0
