@@ -504,3 +504,97 @@ def test_oblique_bbox_patch_matching_and_rectify_shape_on_target(tmp_path: Path)
     assert abs(dy - (-8.0)) <= 1.0
     rect_c = np.mean(rect_poly.ring_points(), axis=0)
     assert np.allclose(rect_c, t_c, atol=1.0)
+
+
+class MockNoisyObliqueScene:
+    """Scene where alternating perimeter rays hit oscillating depths and partial occluders."""
+
+    @property
+    def diagonal(self) -> float:
+        return 50.0
+
+    def cast_rays(self, origins: Points3D, directions: Points3D) -> Float64Array:
+        n = len(origins)
+        t = np.full(n, np.inf, dtype=np.float64)
+        dz = directions[:, 2]
+        valid = np.abs(dz) > 1e-6
+
+        # Reverse rays from target camera at [8, 0, 8]: occlude every 5th ray to break cyclic_runs
+        if n > 0 and float(origins[0, 0]) > 4.0:
+            t[:] = np.inf
+            for i in range(n):
+                if i % 5 == 0:
+                    t[i] = 0.5  # Occlude this point to split cyclic_runs into multiple pieces
+            return t
+
+        # Forward rays from source camera: alternate depths between Z=0.0 and Z=3.5
+        # to induce severe self-intersections (3+ triangular lobes) when projected obliquely
+        for i in range(n):
+            if not valid[i]:
+                continue
+            z_plane = 3.5 if (i % 3 == 0) else (1.5 if (i % 3 == 1) else 0.0)
+            t_cand = float((z_plane - origins[i, 2]) / dz[i])
+            if t_cand > 0.0:
+                t[i] = t_cand
+        return t
+
+
+def test_off_nadir_bbox_and_polygon_never_split_into_triangles() -> None:
+    """Verify off-nadir bounding boxes and polygons never split into 3 triangles and preserve source shape_type."""
+    scene = MockNoisyObliqueScene()
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+
+    r1, t1 = look_at(
+        center=np.array([0.0, 0.0, 10.0]),
+        target=np.array([0.0, 0.0, 0.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v1 = View(name="cam_src.jpg", R=r1, t=t1, intrinsics=intr)
+
+    r2, t2 = look_at(
+        center=np.array([8.0, 0.0, 8.0]),
+        target=np.array([0.0, 0.0, 1.5]),
+        up=np.array([0.0, 0.0, 1.0]),
+    )
+    v2 = View(name="cam_oblique.jpg", R=r2, t=t2, intrinsics=intr)
+    views = {"cam_src.jpg": v1, "cam_oblique.jpg": v2}
+
+    # Even with default task_type="segmentation", a rectangle must stay 1 single rectangle!
+    engine = RaycastingEngine(
+        scene=scene,
+        views=views,
+        config=PropagationConfig(
+            task_type="segmentation",
+            densify_step_px=5.0,
+            min_visible_ratio=0.05,
+        ),
+    )
+
+    bbox_shape = PolygonShape(
+        label="car",
+        points=np.array([[30.0, 30.0], [70.0, 70.0]], dtype=np.float64),
+        shape_type="rectangle",
+    )
+    res_bbox = engine.propagate_polygon("cam_src.jpg", bbox_shape)
+    assert "cam_oblique.jpg" in res_bbox
+    assert len(res_bbox["cam_oblique.jpg"]) == 1
+    out_bbox = res_bbox["cam_oblique.jpg"][0]
+    assert out_bbox.shape_type == "rectangle"
+    assert out_bbox.points.shape == (2, 2)
+
+    # And a polygon must stay 1 single consolidated polygon (never 3 triangles), even if task_type="bbox"
+    engine.config.task_type = "bbox"
+    poly_shape = PolygonShape(
+        label="roof",
+        points=np.array(
+            [[30.0, 30.0], [70.0, 30.0], [75.0, 50.0], [70.0, 70.0], [30.0, 70.0]],
+            dtype=np.float64,
+        ),
+        shape_type="polygon",
+    )
+    res_poly = engine.propagate_polygon("cam_src.jpg", poly_shape)
+    assert "cam_oblique.jpg" in res_poly
+    assert len(res_poly["cam_oblique.jpg"]) == 1
+    out_poly = res_poly["cam_oblique.jpg"][0]
+    assert out_poly.shape_type == "polygon"
+    assert len(out_poly.points) >= 3

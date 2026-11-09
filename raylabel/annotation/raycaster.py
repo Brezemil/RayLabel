@@ -13,7 +13,7 @@ from PIL import Image
 
 from raylabel._typed.odm import ProjectFrame, load_reconstruction, resolve_odm_paths
 from raylabel._typed.raster import read_geotransform
-from raylabel._typed.shapes import clip_ring, ring_area, simplify_ring, union_area
+from raylabel._typed.shapes import consolidate_clipped_ring, ring_area, simplify_ring
 from raylabel.annotation.sidecar import (
     PolygonShape,
     ShapeType,
@@ -33,7 +33,7 @@ from raylabel.annotation.sidecar import (
     sync_save_sidecar,
 )
 from raylabel.camera import View
-from raylabel.geometry import cyclic_runs, densify_ring, take_cyclic
+from raylabel.geometry import densify_ring
 from raylabel.types import (
     BoolMask,
     Float64Array,
@@ -601,7 +601,7 @@ class RaycastingEngine:
             shifted = target_points + np.array([best_du_round, best_dv_round], dtype=np.float64)
             shifted[:, 0] = np.clip(shifted[:, 0], 0.0, float(target_width))
             shifted[:, 1] = np.clip(shifted[:, 1], 0.0, float(target_height))
-            if self.config.task_type == "bbox" and len(target_points) == 2:
+            if len(target_points) == 2:
                 shifted = ring_to_bbox_points(shifted)
             return shifted, (best_du_round, best_dv_round)
 
@@ -620,6 +620,7 @@ class RaycastingEngine:
         gid = polygon.group_id
         link_id = polygon.link_id
         results: dict[str, list[PolygonShape]] = {}
+        is_bbox = bool(polygon.shape_type == "rectangle" or len(polygon.points) == 2)
 
         extra_tol = 0.0
         if (
@@ -650,75 +651,51 @@ class RaycastingEngine:
 
             uv_vis = uv_all[visible]
             bbox = (0.0, 0.0, float(target_view.width), float(target_view.height))
-            runs = cyclic_runs(visible)
-
-            clipped_rings: list[Points2D] = []
-            if bool(visible.all()):
-                clipped_rings = clip_ring(uv_vis, bbox, min_area=1.0)
-            elif len(runs) == 1:
-                ring_cand = take_cyclic(uv_all, runs[0])
-                clipped_rings = clip_ring(ring_cand, bbox, min_area=1.0)
-            else:
-                runs_ge3 = [r for r in runs if (r[1] - r[0]) >= 3]
-                if runs_ge3:
-                    for run in runs_ge3:
-                        ring_cand = take_cyclic(uv_all, run)
-                        parts = clip_ring(ring_cand, bbox, min_area=1.0)
-                        clipped_rings.extend(parts)
-                else:
-                    if len(uv_vis) >= 3:
-                        clipped_rings = clip_ring(uv_vis, bbox, min_area=1.0)
-
-            if not clipped_rings:
+            consolidated_ring, vis_area = consolidate_clipped_ring(uv_vis, bbox, min_area=1.0)
+            if consolidated_ring is None:
                 continue
 
-            vis_area = union_area(clipped_rings)
             if (vis_area / ref_area) < self.config.min_visible_ratio:
                 continue
 
-            target_polys: list[PolygonShape] = []
-            for r in clipped_rings:
-                simplified = simplify_ring(r, self.config.simplify_tol_px)
+            new_flags = dict(polygon.flags)
+            new_flags["propagated"] = True
+            if is_bbox:
+                pts_out = ring_to_bbox_points(consolidated_ring)
+                st_out: ShapeType = "rectangle"
+            else:
+                simplified = simplify_ring(consolidated_ring, self.config.simplify_tol_px)
                 if len(simplified) < 3:
                     continue
-                new_flags = dict(polygon.flags)
-                new_flags["propagated"] = True
-                if self.config.task_type == "bbox":
-                    pts_out = ring_to_bbox_points(simplified)
-                    st_out: ShapeType = "rectangle"
-                else:
-                    pts_out = simplified
-                    st_out = "polygon"
+                pts_out = simplified
+                st_out = "polygon"
 
-                if (
-                    self.config.rectify_mode == "depth+patch"
-                    and self.config.images_dir is not None
-                    and source_ring_uv is not None
-                ):
-                    pts_out, _ = self._refine_points_with_patch_matching(
-                        source_image_name=source_image,
-                        source_ring_uv=source_ring_uv,
-                        target_image_name=target_name,
-                        target_points=pts_out,
-                        target_width=target_view.width,
-                        target_height=target_view.height,
-                    )
-
-                target_polys.append(
-                    PolygonShape(
-                        label=polygon.label,
-                        points=pts_out,
-                        group_id=gid,
-                        description=polygon.description,
-                        flags=new_flags,
-                        link_id=link_id,
-                        source_image=source_image,
-                        shape_type=st_out,
-                    )
+            if (
+                self.config.rectify_mode == "depth+patch"
+                and self.config.images_dir is not None
+                and source_ring_uv is not None
+            ):
+                pts_out, _ = self._refine_points_with_patch_matching(
+                    source_image_name=source_image,
+                    source_ring_uv=source_ring_uv,
+                    target_image_name=target_name,
+                    target_points=pts_out,
+                    target_width=target_view.width,
+                    target_height=target_view.height,
                 )
 
-            if target_polys:
-                results[target_name] = target_polys
+            results[target_name] = [
+                PolygonShape(
+                    label=polygon.label,
+                    points=pts_out,
+                    group_id=gid,
+                    description=polygon.description,
+                    flags=new_flags,
+                    link_id=link_id,
+                    source_image=source_image,
+                    shape_type=st_out,
+                )
+            ]
 
         return results
 
@@ -812,7 +789,10 @@ class RaycastingEngine:
                     pts_3d = points_3d[hit]
                     uv_proj, in_front = target_view.project(pts_3d)
                     if int(np.count_nonzero(in_front)) >= 3:
-                        if self.config.task_type == "bbox":
+                        is_bbox = bool(
+                            target_poly.shape_type == "rectangle" or len(target_poly.points) == 2
+                        )
+                        if is_bbox:
                             new_pts = ring_to_bbox_points(uv_proj[in_front])
                             st_out: ShapeType = "rectangle"
                         else:

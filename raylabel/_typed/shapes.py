@@ -86,6 +86,67 @@ def clip_ring(ring: Points2D, bbox: BBox, min_area: float = 0.0) -> list[Points2
     return [_exterior(p) for p in _polygon_parts(clipped) if float(p.area) > min_area]
 
 
+def consolidate_clipped_ring(
+    ring: Points2D,
+    bbox: BBox,
+    min_area: float = 0.0,
+) -> tuple[Points2D | None, float]:
+    """Clip ``ring`` to ``bbox`` and consolidate self-intersecting lobes into one polygon.
+
+    When an off-nadir perimeter is projected into another view, depth jumps across the
+    mesh can cause the 2D ring to self-intersect (``shapely.make_valid`` decomposes it
+    into multiple triangular lobes). This function:
+    1. Drops tiny self-intersection artifacts (``< 5%`` of total clipped area).
+    2. If only one major lobe remains, returns its exterior ring.
+    3. If multiple major lobes remain, merges them into a single clean polygon via
+       union or outer convex hull clipped to ``bbox``.
+
+    Returns:
+        ``(consolidated_exterior_ring, visible_area)`` or ``(None, 0.0)`` if empty.
+    """
+    pts = as_points2d(ring)
+    if len(pts) < 3:
+        return None, 0.0
+    frame_box: Any = box(*bbox)
+    geom: Any = Polygon(pts)
+    if not geom.is_valid:
+        geom = shapely.make_valid(geom)
+    clipped: Any = geom.intersection(frame_box)
+    parts = [p for p in _polygon_parts(clipped) if float(p.area) > min_area]
+    if not parts:
+        hull_clipped: Any = Polygon(pts).convex_hull.intersection(frame_box)
+        parts = [p for p in _polygon_parts(hull_clipped) if float(p.area) > min_area]
+        if not parts:
+            return None, 0.0
+
+    vis_area = float(shapely.union_all(parts).area)
+    if vis_area <= min_area:
+        return None, 0.0
+
+    if len(parts) == 1:
+        return _exterior(parts[0]), vis_area
+
+    major = [p for p in parts if float(p.area) >= 0.05 * vis_area]
+    if not major:
+        major = [max(parts, key=lambda p: float(p.area))]
+
+    if len(major) == 1:
+        return _exterior(major[0]), vis_area
+
+    unioned: Any = shapely.union_all(major)
+    if unioned.geom_type == "Polygon":
+        return _exterior(unioned), vis_area
+
+    hull_poly: Any = unioned.convex_hull.intersection(frame_box)
+    hull_parts = _polygon_parts(hull_poly)
+    if hull_parts:
+        largest = max(hull_parts, key=lambda p: float(p.area))
+        return _exterior(largest), vis_area
+
+    largest = max(major, key=lambda p: float(p.area))
+    return _exterior(largest), vis_area
+
+
 def simplify_ring(ring: Points2D, tolerance: float) -> Points2D:
     """Douglas-Peucker simplification that preserves topology."""
     pts = as_points2d(ring)
