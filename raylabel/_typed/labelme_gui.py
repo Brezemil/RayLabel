@@ -415,6 +415,31 @@ def update_canvas_shape_metadata(shape: Any, link_id: str, group_id: int) -> Non
         cast(dict[str, Any], meta)["link_id"] = link_id
 
 
+def update_canvas_shape_points(shape: Any, points: Any) -> None:
+    """Update shape.points in-place on a Labelme Shape or mock test shape.
+
+    Supports PySide6 QPointF coordinates if existing shape.points elements
+    have .x() and .y() methods, or [float(x), float(y)] lists for mock test shapes.
+    """
+    pts_raw = getattr(shape, "points", None)
+    has_qpoint = False
+    if isinstance(pts_raw, (list, tuple)) and len(pts_raw) > 0:
+        first = pts_raw[0]
+        if hasattr(first, "x") and hasattr(first, "y") and callable(first.x):
+            has_qpoint = True
+
+    if has_qpoint:
+        try:
+            from PySide6.QtCore import QPointF  # type: ignore[import-untyped,import-not-found]
+
+            shape.points = [QPointF(float(p[0]), float(p[1])) for p in points]
+            return
+        except Exception:
+            pass
+
+    shape.points = [[float(p[0]), float(p[1])] for p in points]
+
+
 def refresh_canvas_window(window: Any) -> None:
     """Request repaint on Canvas widget."""
     canvas = get_canvas(window)
@@ -482,6 +507,9 @@ def setup_raylabel_gui_widgets(
     on_accept_selected: Callable[[], None] | None = None,
     on_accept_all: Callable[[], None] | None = None,
     on_toggle_auto_accept_on_edit: Callable[[bool], None] | None = None,
+    on_rectify_selected: Callable[[], None] | None = None,
+    on_change_rectify_mode: Callable[[str], None] | None = None,
+    initial_rectify_mode: str = "none",
 ) -> Any:
     """Initialize Mini-Map dock widget, RayLabel menu, toolbar, and shortcuts."""
     if not HAS_QT:
@@ -603,6 +631,36 @@ def setup_raylabel_gui_widgets(
         if on_accept_all is not None:
             act_accept_all_shapes.triggered.connect(on_accept_all)
 
+        act_rectify_sel = QtGui.QAction("Rectify Selected Propagated Shape", window)
+        act_rectify_sel.setShortcut(QtGui.QKeySequence(Qt.Key.Key_R))
+        act_rectify_sel.setIconText("Rectify (R)")
+        act_rectify_sel.setToolTip(
+            "Rectify/snap selected propagated shape in oblique/sideways view using depth-core & visual patch alignment (R)"
+        )
+        if on_rectify_selected is not None:
+            act_rectify_sel.triggered.connect(on_rectify_selected)
+
+        rectify_combo = QtWidgets.QComboBox()
+        rectify_combo.setObjectName("combo_raylabel_rectify_mode")
+        rectify_combo.setToolTip(
+            "Oblique/sideways view rectification mode: Off (none), Depth-Core (foreground plane), or Depth+Visual (depth-core + image patch ZNCC snap)"
+        )
+        rectify_combo.addItem("Rectify: Off", "none")
+        rectify_combo.addItem("Rectify: Depth-Core", "depth")
+        rectify_combo.addItem("Rectify: Depth+Visual", "depth+patch")
+
+        mode_idx_map = {"none": 0, "depth": 1, "depth+patch": 2}
+        rectify_combo.setCurrentIndex(mode_idx_map.get(initial_rectify_mode, 0))
+
+        def _on_rectify_idx(idx: int) -> None:
+            modes = ("none", "depth", "depth+patch")
+            if 0 <= idx < len(modes):
+                mode_str = modes[idx]
+                if on_change_rectify_mode is not None:
+                    on_change_rectify_mode(mode_str)
+
+        rectify_combo.currentIndexChanged.connect(_on_rectify_idx)
+
         act_del = QtGui.QAction("Delete Linked Propagated Shapes", window)
         act_del.setShortcut(QtGui.QKeySequence("Shift+Delete"))
         act_del.setIconText("Delete Linked (Shift+Del)")
@@ -628,6 +686,32 @@ def setup_raylabel_gui_widgets(
                 ray_menu.addAction(act_prop)
                 ray_menu.addAction(act_accept_sel)
                 ray_menu.addAction(act_accept_all_shapes)
+                ray_menu.addAction(act_rectify_sel)
+
+                rect_menu = ray_menu.addMenu("Rectification Mode")
+                act_m_none = QtGui.QAction("Off (none)", window)
+                act_m_none.setCheckable(True)
+                act_m_depth = QtGui.QAction("Depth-Core (foreground plane)", window)
+                act_m_depth.setCheckable(True)
+                act_m_patch = QtGui.QAction("Depth+Visual (depth-core + ZNCC)", window)
+                act_m_patch.setCheckable(True)
+
+                rect_group = QtGui.QActionGroup(window)
+                rect_group.setExclusive(True)
+                for act_item, m_key in (
+                    (act_m_none, "none"),
+                    (act_m_depth, "depth"),
+                    (act_m_patch, "depth+patch"),
+                ):
+                    rect_group.addAction(act_item)
+                    rect_menu.addAction(act_item)
+                    if initial_rectify_mode == m_key:
+                        act_item.setChecked(True)
+
+                act_m_none.triggered.connect(lambda: rectify_combo.setCurrentIndex(0))
+                act_m_depth.triggered.connect(lambda: rectify_combo.setCurrentIndex(1))
+                act_m_patch.triggered.connect(lambda: rectify_combo.setCurrentIndex(2))
+
                 ray_menu.addAction(act_del)
                 ray_menu.addSeparator()
                 ray_menu.addAction(act_clr_uned)
@@ -646,6 +730,8 @@ def setup_raylabel_gui_widgets(
             toolbar.addAction(act_prop)
             toolbar.addAction(act_accept_sel)
             toolbar.addAction(act_accept_all_shapes)
+            toolbar.addAction(act_rectify_sel)
+            toolbar.addWidget(rectify_combo)
             toolbar.addSeparator()
 
             del_btn = QtWidgets.QToolButton(toolbar)

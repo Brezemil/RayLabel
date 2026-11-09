@@ -18,7 +18,12 @@ from raylabel._typed.labelme_gui import is_gui_available
 from raylabel._typed.o3d import MeshScene
 from raylabel._typed.odm import load_reconstruction, resolve_odm_paths
 from raylabel.annotation.app import AnnotateConfig, launch_annotator
-from raylabel.annotation.raycaster import PropagationConfig, RaycastingEngine, propagate_dataset
+from raylabel.annotation.raycaster import (
+    PropagationConfig,
+    RaycastingEngine,
+    RectifyMode,
+    propagate_dataset,
+)
 from raylabel.annotation.sidecar import TaskType
 from raylabel.cli._common import app, console
 from raylabel.slicing.slicer import SliceConfig, list_images, slice_dataset
@@ -104,6 +109,14 @@ def annotate(
             help="Path to georeferenced orthophoto GeoTIFF (odm_orthophoto.tif).",
         ),
     ] = None,
+    rectify_mode: Annotated[
+        RectifyMode,
+        typer.Option(
+            "--rectify-mode",
+            "-r",
+            help="Oblique/sideways view rectification mode: 'none' (Off), 'depth' (foreground depth-core tangent plane), or 'depth+patch' (depth-core + local visual template snap).",
+        ),
+    ] = "none",
 ) -> None:
     """Launch Labelme GUI with real-time 3D raycast polygon propagation."""
     if odm_dir is not None:
@@ -146,6 +159,7 @@ def annotate(
         split=split,
         odm_dir=odm_dir,
         ortho_path=ortho,
+        rectify_mode=rectify_mode,
     )
     exit_code = launch_annotator(config)
     if exit_code != 0:
@@ -246,6 +260,14 @@ def propagate(
             help="Target split ('train', 'val', or 'test') to label/propagate.",
         ),
     ] = None,
+    rectify_mode: Annotated[
+        RectifyMode,
+        typer.Option(
+            "--rectify-mode",
+            "-r",
+            help="Oblique/sideways view rectification mode: 'none' (Off), 'depth' (foreground depth-core tangent plane), or 'depth+patch' (depth-core + local visual template snap).",
+        ),
+    ] = "none",
 ) -> None:
     """Propagate 2D polygon annotations across camera views using 3D raycasting."""
     if odm_dir is not None:
@@ -281,6 +303,8 @@ def propagate(
         task_type=task_type,
         split_file=split_file,
         split=split,
+        rectify_mode=rectify_mode,
+        images_dir=images_dir,
     )
     engine = RaycastingEngine(scene=scene, views=rec.views, config=config)
     summary = propagate_dataset(
@@ -288,6 +312,7 @@ def propagate(
         images_dir=images_dir,
         annotations_dir=annotations_dir,
         ortho_path=ortho_path,
+        rectify_mode=rectify_mode,
     )
 
     table = Table(title="Polygon Propagation Summary")

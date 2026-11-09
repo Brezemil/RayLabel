@@ -29,11 +29,13 @@ from raylabel._typed.labelme_gui import (
     setup_raylabel_gui_widgets,
     show_status_message,
     update_canvas_shape_metadata,
+    update_canvas_shape_points,
     update_file_filter_combo_labels,
 )
 from raylabel.annotation.raycaster import (
     PropagationConfig,
     RaycastingEngine,
+    RectifyMode,
     SplitName,
     propagate_dataset,
 )
@@ -74,6 +76,7 @@ class AnnotateConfig:
     odm_dir: Path | None = None
     reconstruction_path: Path | None = None
     ortho_path: Path | None = None
+    rectify_mode: RectifyMode = "none"
 
     def __post_init__(self) -> None:
         if self.odm_dir is not None:
@@ -137,6 +140,7 @@ class RayLabelMainWindow(LabelmeMainWindow):
         self.annotations_dir = annotations_dir
         self.ortho_path = ortho_path
         self.task_type = task_type
+        self.engine.config.images_dir = images_dir
         self.auto_propagate_enabled: bool = False
         self.auto_accept_on_edit: bool = False
         self._is_loading_image: bool = False
@@ -163,6 +167,11 @@ class RayLabelMainWindow(LabelmeMainWindow):
 
     def _setup_raylabel_ui(self) -> None:
         """Initialize RayLabel interactive widgets, menus, and keyboard shortcuts."""
+        init_mode = (
+            str(getattr(self.engine.config, "rectify_mode", "none"))
+            if hasattr(self.engine, "config")
+            else "none"
+        )
         self._minimap_widget = setup_raylabel_gui_widgets(
             window=self,
             engine=self.engine,
@@ -178,6 +187,9 @@ class RayLabelMainWindow(LabelmeMainWindow):
             on_accept_selected=self.accept_selected_shape,
             on_accept_all=self.accept_all_propagated_shapes,
             on_toggle_auto_accept_on_edit=self.toggle_auto_accept_on_edit,
+            on_rectify_selected=self.rectify_selected_shape,
+            on_change_rectify_mode=self.set_rectify_mode,
+            initial_rectify_mode=init_mode,
         )
         self._file_filter_combo = setup_file_list_filter_widget(
             window=self,
@@ -454,6 +466,94 @@ class RayLabelMainWindow(LabelmeMainWindow):
                 self._minimap_widget.refresh_filter()
         else:
             self._show_status("RayLabel: No unaccepted candidate shapes on current image")
+
+    def set_rectify_mode(self, mode: str) -> None:
+        """Update rectification mode for oblique/sideways bounding box propagation."""
+        mode_typed: RectifyMode = "none"
+        if mode in ("none", "depth", "depth+patch"):
+            mode_typed = mode
+        self.engine.config.rectify_mode = mode_typed
+        self._show_status(f"Oblique rectification mode set to: {mode_typed}")
+
+    def rectify_selected_shape(self) -> None:
+        """Rectify / snap selected propagated shape on active view (shortcut 'R')."""
+        selected_shape = get_selected_canvas_shape(self)
+        if selected_shape is None:
+            self._show_status("No shape selected to rectify (select a shape and press R)")
+            return
+
+        poly = extract_polygon_shape(selected_shape)
+        if poly is None:
+            return
+
+        active_path_str = get_active_image_path(self)
+        if not active_path_str:
+            return
+        target_name = self._resolve_view_name(Path(active_path_str))
+        if target_name is None:
+            return
+
+        source_name: str | None = poly.source_image
+        source_poly: PolygonShape | None = None
+
+        if source_name is not None:
+            source_sc_p = resolve_sidecar_path(
+                source_name,
+                images_dir=self.images_dir,
+                annotations_dir=self.annotations_dir,
+            )
+            if source_sc_p.is_file():
+                try:
+                    source_sc = load_sidecar(source_sc_p)
+                    for p in source_sc.polygons:
+                        if (poly.link_id and p.link_id == poly.link_id) or (
+                            not p.propagated and p.label == poly.label
+                        ):
+                            source_poly = p
+                            break
+                except Exception:
+                    pass
+        elif poly.link_id is not None:
+            for sc_p in discover_sidecar_paths(self.images_dir, self.annotations_dir):
+                try:
+                    sc = load_sidecar(sc_p)
+                    for p in sc.polygons:
+                        if p.link_id == poly.link_id and (not p.propagated or source_poly is None):
+                            source_poly = p
+                            v_key = resolve_view_key(self.engine.views, Path(sc.image_path))
+                            if v_key is not None:
+                                source_name = v_key
+                            if not p.propagated:
+                                break
+                except Exception:
+                    continue
+                if source_poly is not None and not source_poly.propagated:
+                    break
+
+        if source_name is not None:
+            resolved_source = resolve_view_key(self.engine.views, Path(source_name))
+            if resolved_source is not None:
+                source_name = resolved_source
+
+        rectified_poly, (dx, dy) = self.engine.rectify_shape_on_target(
+            target_name=target_name,
+            target_poly=poly,
+            source_name=source_name,
+            source_poly=source_poly,
+            images_dir=self.images_dir,
+        )
+
+        update_canvas_shape_points(selected_shape, rectified_poly.points)
+        if hasattr(selected_shape, "flags") and isinstance(
+            getattr(selected_shape, "flags", None), dict
+        ):
+            cast(dict[str, Any], selected_shape.flags)["edited"] = True
+
+        self._save_active_canvas_to_sidecar()
+        refresh_canvas_window(self)
+        self._show_status(
+            f"Rectified shape '{poly.label}' on {target_name} (shift dx={dx:+.1f}px, dy={dy:+.1f}px)"
+        )
 
     def _on_selection_changed(self, *args: Any) -> None:
         if getattr(self, "_is_loading_image", False):
@@ -749,6 +849,7 @@ def launch_app(
     headless: bool = False,
     ortho_path: Path | None = None,
     task_type: TaskType = "segmentation",
+    rectify_mode: RectifyMode = "none",
 ) -> int:
     """Launch the RayLabel annotation GUI, or run batch propagation if headless.
 
@@ -759,10 +860,14 @@ def launch_app(
         headless: If True, bypass GUI and run offline batch dataset propagation.
         ortho_path: Optional path to georeferenced orthophoto for mini-map view.
         task_type: Annotation task type ('segmentation' or 'bbox').
+        rectify_mode: Oblique/sideways rectification mode ('none', 'depth', 'depth+patch').
 
     Returns:
         0 on success.
     """
+    engine.config.rectify_mode = rectify_mode
+    engine.config.images_dir = images_dir
+
     if headless or not is_gui_available():
         summary = propagate_dataset(
             engine=engine,
@@ -770,6 +875,7 @@ def launch_app(
             annotations_dir=annotations_dir,
             ortho_path=ortho_path,
             task_type=task_type,
+            rectify_mode=engine.config.rectify_mode,
         )
         logger.info("Propagated dataset in headless mode: %s", summary)
         return 0
@@ -809,7 +915,10 @@ def launch_annotator(config: AnnotateConfig) -> int:
         task_type=config.task_type,
         split_file=config.split_file,
         split=config.split,
+        rectify_mode=config.rectify_mode,
+        images_dir=config.images_dir,
     )
+
     engine = RaycastingEngine.from_files(
         mesh_path=config.mesh_path,
         colmap_dir=config.colmap_dir,
@@ -822,4 +931,5 @@ def launch_annotator(config: AnnotateConfig) -> int:
         headless=config.headless,
         ortho_path=config.ortho_path,
         task_type=config.task_type,
+        rectify_mode=config.rectify_mode,
     )

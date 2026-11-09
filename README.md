@@ -139,12 +139,13 @@ pixi run raylabel annotate --odm-dir data/odm_survey --task-type segmentation
 | `--split-file` | | `Path` | `None` | Path to `spatial_split.json` to skip buffer-excluded images and prevent cross-split propagation. |
 | `--split` | | `str` | `None` | Target split (`'train'`, `'val'`, or `'test'`) to label and propagate. |
 | `--ortho` | | `Path` | `None` | Path to georeferenced orthophoto GeoTIFF (`odm_orthophoto.tif`) for mini-map backdrop. |
+| `--rectify-mode` | `-r` | `str` | `none` | Oblique/sideways view rectification mode: `'none'` (Off), `'depth'` (foreground depth-core tangent plane), or `'depth+patch'` (depth-core + local visual template snap). |
 
 #### `raylabel propagate`
 Execute headless batch 3D raycast annotation propagation across perspective camera views and orthophoto rasters using Embree raycasting, edge densification, and reverse line-of-sight occlusion culling.
 
 ```bash
-pixi run raylabel propagate --odm-dir data/odm_survey --densify-step 10.0 --min-visible-ratio 0.30 -t segmentation
+pixi run raylabel propagate --odm-dir data/odm_survey --densify-step 10.0 --min-visible-ratio 0.30 -t segmentation --rectify-mode depth+patch
 ```
 
 | Flag | Short | Type | Default | Description |
@@ -161,6 +162,7 @@ pixi run raylabel propagate --odm-dir data/odm_survey --densify-step 10.0 --min-
 | `--task-type` | `-t` | `str` | `segmentation` | Annotation & model task type: `'segmentation'` (polygons) or `'bbox'` (bounding boxes). |
 | `--split-file` | | `Path` | `None` | Path to `spatial_split.json` to skip buffer-excluded images and prevent cross-split propagation. |
 | `--split` | | `str` | `None` | Target split (`'train'`, `'val'`, or `'test'`) to propagate. |
+| `--rectify-mode` | `-r` | `str` | `none` | Oblique/sideways view rectification mode: `'none'` (Off), `'depth'` (foreground depth-core tangent plane), or `'depth+patch'` (depth-core + local visual template snap). |
 
 #### `raylabel slice`
 Slice raw UAV aerial survey perspective images into multi-scale tile pyramids (via SAHI) with windowed GDAL reads, Shapely polygon clipping, and automatic COCO/Labelme format generation. Training and slicing operate strictly on raw UAV perspective frames; orthophotos and DSMs are prohibited.
@@ -414,6 +416,7 @@ When running `raylabel annotate`, the following keyboard shortcuts and mouse ges
 | :--- | :--- | :--- |
 | `V` | Canvas (Shape Selected) | **Accept (V):** Accepts the selected candidate shape (propagated, AI prelabel, or FN audit candidate) as verified solid annotation (`flags.accepted = True`, dashed outline turns solid). Preserves `A` and `D` for conflict-free image navigation. |
 | `Shift+V` | Canvas / Image | **Accept All (Shift+V):** Accepts all candidate and propagated shapes on the current raw UAV perspective image as verified solid annotations in one keystroke. |
+| `R` | Canvas (Shape Selected) | **Rectify Selected (R):** Snaps and rectifies the selected propagated shape on oblique or sideways camera views using depth-core foreground plane clamping and local ZNCC template gradient alignment. |
 | `P` | Canvas / Image | **Propagate (P):** Propagates all polygon/bbox shapes from the current active view across all overlapping raw UAV views using 3D raycasting and line-of-sight occlusion culling. |
 | `Shift+Delete` | Canvas (Shape Selected) | **Delete Linked Shapes:** Deletes the selected shape on the active view AND removes all associated propagated copies across every sidecar file in the entire survey using its unique `link_id`. |
 | `A` / `D` | Image List / Window | **Previous / Next Image:** Navigates to previous (`A`) or next (`D`) image in the survey. Respects the active image list status filter (skipping hidden rows). |
@@ -423,6 +426,7 @@ When running `raylabel annotate`, the following keyboard shortcuts and mouse ges
 | `Left Click` on Border / Dot | Orthophoto Mini-Map | **Direct View Switching:** Left-clicking any overlapping camera frustum border, center dot, or HUD badge immediately switches the Labelme canvas to that raw UAV image. |
 | `Auto-Prop` (Toggle) | Toolbar / Menu | **Auto-Propagate Mode:** When checked, creating or modifying a shape immediately propagates it to overlapping views automatically. |
 | `Auto-Accept` (Toggle) | Toolbar / Menu | **Auto-Accept on Edit:** When checked, manually resizing or moving a dashed candidate shape automatically converts it into a verified solid annotation (`flags.accepted = True`). |
+| `Rectify: Off / Depth-Core / Depth+Visual ▾` | Toolbar Dropdown | **Oblique Rectification Mode:** Selects active rectification method for oblique/sideways bounding box offsets: `Off` (standard raycasting), `Depth-Core` (foreground depth plane clamping), or `Depth+Visual` (depth-core + visual patch ZNCC snap). |
 | `Delete / Clear ▾` | Toolbar Dropdown Button | **Cleanup Menu:** Dropdown providing `Delete Linked Shapes (Shift+Delete)`, `Clear Unedited Propagated`, and `Clear All Propagated`. |
 | `View -> Orthophoto & Overlapping Views` | Menu Bar (`View`) | **Toggle Dock Visibility:** Shows or hides the Orthophoto Mini-Map dock widget and preserves layout state across restarts. |
 
@@ -599,7 +603,12 @@ When running `raylabel annotate`, RayLabel extends Labelme with a dedicated, int
 #### In-GUI Label Propagation Controls & Verification Shortcuts
 
 RayLabel connects directly to Labelme canvas events and provides a dedicated secondary toolbar row and menu items for fluid multi-view labeling:
-- **Dedicated RayLabel Toolbar Row:** Placed on its own toolbar line (`addToolBarBreak`) to prevent ellipsis overflow (`...`) on laptop screens, featuring compact shorthand buttons: `Auto-Prop`, `Auto-Accept`, `Propagate (P)`, `Accept (V)`, `Accept All (Shift+V)`, and a unified `Delete / Clear ▾` dropdown menu button.
+- **Dedicated RayLabel Toolbar Row:** Placed on its own toolbar line (`addToolBarBreak`) to prevent ellipsis overflow (`...`) on laptop screens, featuring compact shorthand buttons: `Auto-Prop`, `Auto-Accept`, `Propagate (P)`, `Accept (V)`, `Accept All (Shift+V)`, `Rectify (R)`, an Oblique Rectification Mode dropdown (`Rectify: Off / Depth-Core / Depth+Visual`), and a unified `Delete / Clear ▾` dropdown menu button.
+- **Oblique / Sideways Bounding-Box Rectification (`R` & Mode Dropdown):** In aerial surveys with steep terrain relief or oblique / sideways perspective views, raycast bounding boxes may shift off target due to parallax between the roof ridge and ground plane. RayLabel provides interactive and automated rectification:
+  - *Depth-Core Mode (`depth`)*: Computes dense interior rays across the object footprint to establish a foreground relief tangent plane, clamping bounding-box edges against the object's physical surface and eliminating relief-induced projection skew.
+  - *Depth+Visual Mode (`depth+patch`)*: Combines foreground plane clamping with localized multi-scale Zero-mean Normalized Cross-Correlation (ZNCC) patch alignment and Sobel edge-gradient snapping against the source camera view.
+  - *Interactive Rectification (`R`)*: Select any candidate box or polygon on the canvas and press `R` (or click **Rectify (R)** in the toolbar or menu) to immediately snap the annotation to the object's physical relief on the current view.
+  - *Dynamic Mode Switching*: Switch modes on the fly via the `Rectify: Off / Depth-Core / Depth+Visual ▾` dropdown on the toolbar (or **RayLabel -> Rectification Mode** in the menu), or pass `--rectify-mode {none, depth, depth+patch}` (`-r`) when launching `raylabel annotate` or `raylabel propagate`.
 - **Dashed Outlines for Candidate & Propagated Shapes:** All unverified candidate shapes (3D propagated annotations, AI prelabels from `raylabel prelabel`, and active learning audit suggestions from `raylabel audit-labels`) render on the canvas with distinct dashed lines (`Qt.PenStyle.DashLine`), immediately distinguishing them from human-verified annotations.
 - **Accept Propagated / Candidate Shape (`V`):** Press `V` (or click **RayLabel -> Accept (V)** in the menu or toolbar) to accept the selected candidate shape as verified, instantly transitioning its outline from dashed to solid and atomically saving the updated sidecar (`flags.propagated = False`, `flags.prelabeled = False`, `flags.accepted = True`). Binding verification to `V` leaves `A` and `D` completely conflict-free for Labelme's previous / next image navigation.
 - **Accept All on Active Image (`Shift+V`):** Press `Shift+V` (or click **RayLabel -> Accept All (Shift+V)**) to accept all candidate and propagated shapes on the currently displayed raw UAV image.

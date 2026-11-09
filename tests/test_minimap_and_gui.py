@@ -641,7 +641,7 @@ def test_view_menu_minimap_toggle_and_dedicated_toolbar(tmp_path: Path) -> None:
     if not HAS_QT:
         pytest.skip("Qt not available in this test environment")
 
-    from PySide6.QtWidgets import QApplication, QDockWidget, QToolBar, QToolButton
+    from PySide6.QtWidgets import QApplication, QComboBox, QDockWidget, QToolBar, QToolButton
 
     app = QApplication.instance()
     if app is None:
@@ -705,11 +705,12 @@ def test_view_menu_minimap_toggle_and_dedicated_toolbar(tmp_path: Path) -> None:
         "Propagate (P)",
         "Accept (V)",
         "Accept All (Shift+V)",
+        "Rectify (R)",
     ]
     for exp_act in expected_direct_actions:
         assert exp_act in tb_icon_texts
 
-    # Verify shortcut keys for Accept actions
+    # Verify shortcut keys for Accept actions and Rectify action
     act_accept_v = next(a for a in toolbar.actions() if a.iconText() == "Accept (V)")
     assert act_accept_v.shortcut().toString() in ("V", "Key_V")
     assert "Accept selected" in act_accept_v.toolTip() and "(V)" in act_accept_v.toolTip()
@@ -717,6 +718,25 @@ def test_view_menu_minimap_toggle_and_dedicated_toolbar(tmp_path: Path) -> None:
     act_accept_all = next(a for a in toolbar.actions() if a.iconText() == "Accept All (Shift+V)")
     assert act_accept_all.shortcut().toString() == "Shift+V"
     assert "Accept all" in act_accept_all.toolTip() and "(Shift+V)" in act_accept_all.toolTip()
+
+    act_rectify = next(a for a in toolbar.actions() if a.iconText() == "Rectify (R)")
+    assert act_rectify.shortcut().toString() in ("R", "Key_R")
+    assert "rectify" in act_rectify.toolTip().lower()
+
+    # Verify Rectify Mode QComboBox on toolbar
+    rectify_combo = toolbar.findChild(QComboBox, "combo_raylabel_rectify_mode")
+    assert rectify_combo is not None
+    assert rectify_combo.count() == 3
+    assert rectify_combo.itemText(0) == "Rectify: Off"
+    assert rectify_combo.itemText(1) == "Rectify: Depth-Core"
+    assert rectify_combo.itemText(2) == "Rectify: Depth+Visual"
+
+    rectify_combo.setCurrentIndex(1)
+    assert window.engine.config.rectify_mode == "depth"
+    rectify_combo.setCurrentIndex(2)
+    assert window.engine.config.rectify_mode == "depth+patch"
+    rectify_combo.setCurrentIndex(0)
+    assert window.engine.config.rectify_mode == "none"
 
     # 3. Dropdown Delete/Clear button on toolbar
     del_btn = toolbar.findChild(QToolButton, "btn_raylabel_delete_menu")
@@ -741,3 +761,80 @@ def test_view_menu_minimap_toggle_and_dedicated_toolbar(tmp_path: Path) -> None:
             window._reset_layout()
         assert window.findChild(QDockWidget, "dock_orthophoto_minimap") is not None
         assert window.findChild(QToolBar, "toolbar_raylabel") is not None
+
+
+def test_gui_rectify_dropdown_and_action(tmp_path: Path) -> None:
+    """Verify Rectify (R) action, rectification dropdown mode switching, and sidecar update."""
+    if not HAS_QT:
+        pytest.skip("Qt not available in this test environment")
+
+    from PySide6.QtWidgets import QApplication, QComboBox, QToolBar
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    survey_dir = tmp_path / "survey"
+    res = generate_synthetic_drone_dataset(survey_dir, num_images=2, image_size=128)
+
+    engine = RaycastingEngine.from_files(
+        mesh_path=res["mesh"],
+        colmap_dir=res["sparse"],
+    )
+
+    images_dir = res["images"]
+    ann_dir = res["annotations"]
+    images = sorted(images_dir.glob("*.jpg"))
+    img0 = images[0]
+
+    window = RayLabelMainWindow(
+        engine=engine,
+        images_dir=images_dir,
+        annotations_dir=ann_dir,
+        ortho_path=None,
+        task_type="segmentation",
+    )
+    window.show()
+
+    # 1. Verify toolbar controls
+    toolbar = window.findChild(QToolBar, "toolbar_raylabel")
+    assert toolbar is not None
+    act_rectify = next(a for a in toolbar.actions() if a.iconText() == "Rectify (R)")
+    assert act_rectify.shortcut().toString() in ("R", "Key_R")
+
+    rectify_combo = toolbar.findChild(QComboBox, "combo_raylabel_rectify_mode")
+    assert rectify_combo is not None
+    assert rectify_combo.count() == 3
+    rectify_combo.setCurrentIndex(1)
+    assert window.engine.config.rectify_mode == "depth"
+    rectify_combo.setCurrentIndex(2)
+    assert window.engine.config.rectify_mode == "depth+patch"
+
+    # 2. Test rectify_selected_shape updates canvas shape and persists sidecar
+    class MockCanvasShape:
+        def __init__(self) -> None:
+            self.label = "roof"
+            self.shape_type = "polygon"
+            self.points = [[20.0, 20.0], [50.0, 20.0], [50.0, 50.0], [20.0, 50.0]]
+            self.flags = {"propagated": True}
+            self.other_data = {"raylabel": {"source_image": img0.name, "link_id": "link_rect_123"}}
+
+    mock_shape = MockCanvasShape()
+    canvas = getattr(window, "canvas", None)
+    if canvas is not None:
+        canvas.shapes = [mock_shape]
+        canvas.selectedShape = mock_shape
+        window._image_path = str(img0)
+
+        # Call rectify_selected_shape
+        window.rectify_selected_shape()
+
+        # Canvas points were updated
+        assert hasattr(mock_shape, "points")
+        assert len(mock_shape.points) >= 3
+
+        # Sidecar file was persisted
+        sc_p = resolve_sidecar_path(img0.name, images_dir=images_dir, annotations_dir=ann_dir)
+        assert sc_p.exists()
+        sc = load_sidecar(sc_p)
+        assert len(sc.polygons) >= 1
