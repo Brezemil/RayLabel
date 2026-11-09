@@ -26,8 +26,15 @@ Use this skill when modifying or extending RayLabel's photogrammetry, annotation
 - Keep Open3D raycasting in ODM's local offset frame and apply `engine.project_frame` (`to_utm_xyz`, `to_utm_vec3`, `to_utm_bounds_xy`) in `float64` when exporting map-space footprints, GeoJSONs, and orthophoto backdrops.
 - Place CLI commands in their respective domain module under `raylabel/cli/` (`photogrammetry.py`, `annotation.py`, `training.py`, `evaluation.py`) using the shared `app` and `console` from `raylabel/cli/_common.py`.
 - Re-export any new command function in `raylabel/cli/__init__.py` (`__all__`) to maintain backward compatibility.
+- Whenever adding or modifying CLI commands or flags, update both the Quick Reference tables at the top of `README.md` and the `[tasks]` table in `pixi.toml`.
 
-## 5. Pre-Commit Validation
+## 5. Labelme GUI Dock, Toolbar & Shortcut Invariants (`raylabel/_typed/labelme_gui.py`)
+- Register any custom `QDockWidget` (`toggleViewAction()`) in Labelme's `&View` menu (`window._menus.view`) and re-capture `window._default_state = window.saveState()` after adding docks/toolbars so `View -> Reset Layout` preserves them.
+- Keep RayLabel toolbar actions on a dedicated secondary toolbar row (`window.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)`) with compact `iconText` labels and group destructive operations under the `Delete / Clear ▾` `QToolButton` (`InstantPopup`) to prevent `...` toolbar overflow.
+- Never bind single-key shortcuts `A` or `D` to custom actions (Labelme reserves `A`/`D` for Previous/Next Image); use `V` and `Shift+V` for candidate shape verification.
+- Ensure all auto-verification paths (including `audit-labels --auto-correct`) set `flags["accepted"] = True` and preserve `p.accepted` shapes during `prelabel`.
+
+## 6. Pre-Commit Validation
 1. Verify zero `# type: ignore` comments exist outside `raylabel/_typed/`.
 2. Run `pixi run lint-check` (Ruff lint & format).
 3. Run `pixi run typecheck` (Pyright strict mode).
