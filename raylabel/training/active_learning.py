@@ -53,7 +53,7 @@ from raylabel.annotation.sidecar import (
     load_or_create_sidecar,
     load_sidecar,
     sidecar_path,
-    write_sidecar,
+    sync_save_sidecar,
 )
 from raylabel.slicing.slicer import DERIVED_RASTER_STEMS, is_derived_geo_raster
 from raylabel.tiers import DinoSize, GpuTier, resolve_profile
@@ -761,7 +761,8 @@ def prelabel_raw_images(config: PrelabelConfig) -> PrelabelSummary:
         sc = load_or_create_sidecar(effective_read_p, img_p, width=w, height=h)
 
         has_manual = any(
-            not p.propagated and not p.flags.get("prelabeled", False) for p in sc.polygons
+            p.accepted or (not p.propagated and not p.flags.get("prelabeled", False))
+            for p in sc.polygons
         )
         if config.only_unlabeled and has_manual:
             sidecars[img_p.name] = (sc_p, sc)
@@ -778,9 +779,9 @@ def prelabel_raw_images(config: PrelabelConfig) -> PrelabelSummary:
         )
 
         if pred_shapes:
-            sc.polygons = [p for p in sc.polygons if not p.flags.get("prelabeled", False)] + (
-                pred_shapes
-            )
+            sc.polygons = [
+                p for p in sc.polygons if p.accepted or not p.flags.get("prelabeled", False)
+            ] + pred_shapes
             prelabeled_count += 1
             predicted_polygons_count += len(pred_shapes)
 
@@ -840,16 +841,12 @@ def prelabel_raw_images(config: PrelabelConfig) -> PrelabelSummary:
                             raycast_count += 1
 
     for sc_p, sc in sidecars.values():
-        write_sidecar(sc_p, sc)
-        if config.annotations_dir is None and (config.images_dir.parent / "annotations").is_dir():
-            alt_p = config.images_dir.parent / "annotations" / sc_p.name
-            write_sidecar(alt_p, sc)
-        elif (
-            config.annotations_dir is not None
-            and (config.images_dir / sc_p.name).exists()
-            and (config.images_dir / sc_p.name).resolve() != sc_p.resolve()
-        ):
-            write_sidecar(config.images_dir / sc_p.name, sc)
+        sync_save_sidecar(
+            sidecar=sc,
+            primary_path=sc_p,
+            images_dir=config.images_dir,
+            annotations_dir=config.annotations_dir,
+        )
 
     return PrelabelSummary(
         processed_images=processed_count,
@@ -1176,7 +1173,7 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
                     corrected_shapes += 1
                     continue
                 if p.flags.get("audit_fn_candidate", False) or p.flags.get("prelabeled", False):
-                    p.flags = {"verified": True}
+                    p.flags = {"verified": True, "accepted": True}
                     if "audit_reason" in p.extra:
                         del p.extra["audit_reason"]
                     corrected_shapes += 1
@@ -1185,16 +1182,12 @@ def audit_dataset_labels(config: AuditConfig) -> AuditSummary:
                     surviving.append(p)
             sc.polygons = surviving
 
-        write_sidecar(sc_p, sc)
-        if config.annotations_dir is None and (config.images_dir.parent / "annotations").is_dir():
-            alt_p = config.images_dir.parent / "annotations" / sc_p.name
-            write_sidecar(alt_p, sc)
-        elif (
-            config.annotations_dir is not None
-            and (config.images_dir / sc_p.name).exists()
-            and (config.images_dir / sc_p.name).resolve() != sc_p.resolve()
-        ):
-            write_sidecar(config.images_dir / sc_p.name, sc)
+        sync_save_sidecar(
+            sidecar=sc,
+            primary_path=sc_p,
+            images_dir=config.images_dir,
+            annotations_dir=config.annotations_dir,
+        )
         per_image_report[img_p.name] = {
             "fp_candidates": len(img_fp_list),
             "fn_candidates": len(img_fn_list),

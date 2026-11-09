@@ -82,6 +82,25 @@ class PolygonShape:
     def edited(self) -> bool:
         return bool(self.flags.get("edited", False))
 
+    @property
+    def accepted(self) -> bool:
+        return bool(self.flags.get("accepted", False))
+
+    @property
+    def prelabeled(self) -> bool:
+        return bool(self.flags.get("prelabeled", False))
+
+    @property
+    def is_candidate(self) -> bool:
+        return (
+            bool(
+                self.propagated
+                or self.flags.get("prelabeled", False)
+                or self.flags.get("audit_fn_candidate", False)
+            )
+            and not self.accepted
+        )
+
     def ring_points(self) -> Points2D:
         if self.shape_type == "rectangle" or len(self.points) == 2:
             return bbox_to_ring_points(self.points)
@@ -285,7 +304,7 @@ def group_id_for_link(link_id: str) -> int:
 def merge_propagated(sidecar: Sidecar, link_id: str, shapes: list[PolygonShape]) -> int:
     """Replace previously propagated shapes of ``link_id`` with ``shapes``.
 
-    Manual (non-propagated) shapes are never touched, even if they share the link id.
+    Manual, edited, or user-accepted shapes are never touched, even if they share the link id.
 
     Returns:
         Number of shapes removed.
@@ -293,7 +312,7 @@ def merge_propagated(sidecar: Sidecar, link_id: str, shapes: list[PolygonShape])
     keep: list[PolygonShape] = []
     removed = 0
     for p in sidecar.polygons:
-        if p.propagated and p.link_id == link_id:
+        if p.propagated and not p.accepted and not p.edited and p.link_id == link_id:
             removed += 1
         else:
             keep.append(p)
@@ -565,7 +584,7 @@ def clear_propagated_shapes(sidecar: Sidecar, only_unedited: bool = False) -> in
         sidecar: Sidecar document to modify.
         only_unedited: If True, only removes propagated shapes that have not been
             manually edited (flags['edited'] is False or missing). If False,
-            removes all propagated shapes.
+            removes all propagated shapes that have not been explicitly accepted.
 
     Returns:
         Number of removed shapes.
@@ -574,7 +593,7 @@ def clear_propagated_shapes(sidecar: Sidecar, only_unedited: bool = False) -> in
     removed = 0
     for poly in sidecar.polygons:
         if poly.propagated:
-            if only_unedited and poly.edited:
+            if poly.accepted or (only_unedited and poly.edited):
                 kept.append(poly)
             else:
                 removed += 1
@@ -584,12 +603,23 @@ def clear_propagated_shapes(sidecar: Sidecar, only_unedited: bool = False) -> in
     return removed
 
 
-def remove_linked_shapes(sidecar: Sidecar, link_id: str) -> int:
-    """Remove any shape with matching link_id from the sidecar in-place.
+def remove_linked_shapes(
+    sidecar: Sidecar,
+    link_id: str | None,
+    *,
+    preserve_accepted_or_edited: bool = False,
+    group_id: int | None = None,
+) -> int:
+    """Remove shapes with matching link_id (or fallback group_id) from the sidecar in-place.
 
     Args:
         sidecar: Sidecar document to modify.
         link_id: The unique propagation link identifier to match.
+        preserve_accepted_or_edited: If True, only removes unaccepted, unedited
+            propagated shapes (preserving manual, accepted, or user-edited shapes).
+            If False, removes all matching shapes.
+        group_id: Optional fallback group_id to match propagated shapes if link_id
+            was not persisted on the source shape.
 
     Returns:
         Number of removed shapes.
@@ -597,9 +627,59 @@ def remove_linked_shapes(sidecar: Sidecar, link_id: str) -> int:
     kept: list[PolygonShape] = []
     removed = 0
     for poly in sidecar.polygons:
-        if poly.link_id == link_id:
-            removed += 1
+        matches = bool(
+            (link_id is not None and poly.link_id == link_id)
+            or (group_id is not None and poly.group_id == group_id and poly.propagated)
+        )
+
+        if matches:
+            if preserve_accepted_or_edited and (
+                not poly.propagated or poly.accepted or poly.edited
+            ):
+                kept.append(poly)
+            else:
+                removed += 1
         else:
             kept.append(poly)
     sidecar.polygons = kept
     return removed
+
+
+ImageStatus = Literal["unconfirmed", "labelled", "unlabelled"]
+
+
+def classify_sidecar_status(sidecar: Sidecar | None) -> ImageStatus:
+    """Classify the annotation and review status of a sidecar document.
+
+    - "unlabelled": 0 shapes or sidecar is None.
+    - "unconfirmed": Contains at least one candidate shape awaiting review/acceptance
+      (e.g. unaccepted propagated, AI prelabeled, or audit candidate).
+    - "labelled": Contains at least one shape, and all shapes are verified/manual.
+    """
+    if sidecar is None or not sidecar.polygons:
+        return "unlabelled"
+    has_candidate = any(p.is_candidate for p in sidecar.polygons)
+    if has_candidate:
+        return "unconfirmed"
+    return "labelled"
+
+
+def classify_image_file_status(
+    image_name: str,
+    images_dir: Path | None = None,
+    annotations_dir: Path | None = None,
+) -> ImageStatus:
+    """Classify image annotation status by inspecting its corresponding sidecar on disk."""
+    img_dir = images_dir if images_dir is not None else Path(".")
+    sidecar_path = resolve_sidecar_path(
+        image_name,
+        images_dir=img_dir,
+        annotations_dir=annotations_dir,
+    )
+    if not sidecar_path.exists():
+        return "unlabelled"
+    try:
+        sidecar = load_sidecar(sidecar_path)
+        return classify_sidecar_status(sidecar)
+    except Exception:
+        return "unlabelled"

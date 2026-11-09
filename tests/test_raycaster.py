@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from raylabel._typed.raster import GeoGrid, GeoTiffWriter, read_geotransform
 from raylabel.annotation.app import launch_app
@@ -335,3 +336,265 @@ def test_raycast_propagation_bbox_mode(tmp_path: Path) -> None:
     p2 = sc2.polygons[0]
     assert p2.shape_type == "rectangle"
     assert p2.points.shape == (2, 2)
+
+
+class MockForegroundElevatedScene:
+    """Mock scene with ground plane at Z = 0.0 and raised mound at Z = 3.0."""
+
+    def __init__(self, diagonal: float = 50.0) -> None:
+        self._diagonal = diagonal
+
+    @property
+    def diagonal(self) -> float:
+        return self._diagonal
+
+    def cast_rays(self, origins: Points3D, directions: Points3D) -> Float64Array:
+        t = np.full(len(origins), np.inf, dtype=np.float64)
+        dz = directions[:, 2]
+        valid = np.abs(dz) > 1e-6
+
+        # Check mound top at Z = 3.0: X in [-1.0, 1.0], Y in [-1.0, 1.0]
+        t_mound = (3.0 - origins[valid, 2]) / dz[valid]
+        mound_ok = t_mound > 0.0
+        idx_valid = np.flatnonzero(valid)
+        for i_sub, ok in enumerate(mound_ok):
+            if ok:
+                i = idx_valid[i_sub]
+                t_val = float(t_mound[i_sub])
+                x_hit = origins[i, 0] + t_val * directions[i, 0]
+                y_hit = origins[i, 1] + t_val * directions[i, 1]
+                if -1.0 <= x_hit <= 1.0 and -1.0 <= y_hit <= 1.0:
+                    t[i] = t_val
+
+        # Remaining rays hit ground plane at Z = 0.0
+        rem = np.isinf(t) & valid
+        if np.any(rem):
+            t_ground = (0.0 - origins[rem, 2]) / dz[rem]
+            ground_ok = t_ground > 0.0
+            idx_rem = np.flatnonzero(rem)[ground_ok]
+            t[idx_rem] = t_ground[ground_ok]
+
+        return t
+
+
+def test_oblique_bbox_depth_core_rectification() -> None:
+    scene = MockForegroundElevatedScene()
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+
+    # Top-down view at (0, 0, 10) looking down at (0, 0, 0)
+    r1, t1 = look_at(
+        center=np.array([0.0, 0.0, 10.0]),
+        target=np.array([0.0, 0.0, 0.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v1 = View(name="cam_nadir.jpg", R=r1, t=t1, intrinsics=intr)
+
+    # Oblique view at (8, 0, 8) looking at the raised object center (0, 0, 3)
+    r2, t2 = look_at(
+        center=np.array([8.0, 0.0, 8.0]),
+        target=np.array([0.0, 0.0, 3.0]),
+        up=np.array([0.0, 0.0, 1.0]),
+    )
+    v2 = View(name="cam_oblique.jpg", R=r2, t=t2, intrinsics=intr)
+
+    views = {"cam_nadir.jpg": v1, "cam_oblique.jpg": v2}
+
+    # Bounding box in cam_nadir from [30, 30] to [70, 70]
+    # The raised box is [-1, 1] x [-1, 1] at Z=3.0 which spans [35.7, 64.3] in cam_nadir.
+    # The 4 corners graze past the raised object onto Z=0.0 on the ground.
+    bbox_nadir = np.array([[30.0, 30.0], [70.0, 70.0]], dtype=np.float64)
+    poly = PolygonShape(label="mound", points=bbox_nadir, shape_type="rectangle")
+
+    # 1. Propagate with rectify_mode="none"
+    config_none = PropagationConfig(
+        task_type="bbox",
+        densify_step_px=10.0,
+        rectify_mode="none",
+        min_visible_ratio=0.1,
+    )
+    engine_none = RaycastingEngine(scene=scene, views=views, config=config_none)
+    res_none = engine_none.propagate_polygon("cam_nadir.jpg", poly)
+    assert "cam_oblique.jpg" in res_none
+    poly_none = res_none["cam_oblique.jpg"][0]
+    c_none = np.mean(poly_none.ring_points(), axis=0)
+
+    # In cam_oblique, due to hitting ground at Z=0.0, rectify_mode="none" suffers massive parallax (v > 70).
+    assert c_none[1] > 65.0
+
+    # 2. Propagate with rectify_mode="depth"
+    config_depth = PropagationConfig(
+        task_type="bbox",
+        densify_step_px=10.0,
+        rectify_mode="depth",
+        min_visible_ratio=0.1,
+    )
+    engine_depth = RaycastingEngine(scene=scene, views=views, config=config_depth)
+    res_depth = engine_depth.propagate_polygon("cam_nadir.jpg", poly)
+    assert "cam_oblique.jpg" in res_depth
+    poly_depth = res_depth["cam_oblique.jpg"][0]
+    c_depth = np.mean(poly_depth.ring_points(), axis=0)
+
+    # Clamping corner rays to foreground object depth eliminates sideways parallax offset!
+    # Centroid is now centered right around [50, 50] (within 3 pixels).
+    assert abs(c_depth[0] - 50.0) < 3.0
+    assert abs(c_depth[1] - 50.0) < 3.0
+    assert abs(c_depth[1] - c_none[1]) > 15.0
+
+
+def test_oblique_bbox_patch_matching_and_rectify_shape_on_target(tmp_path: Path) -> None:
+    scene = MockPlanarScene(diagonal=20.0, plane_z=5.0)
+    views = _create_test_views()  # view1.jpg and view2.jpg
+
+    # Distinctive textured pattern
+    pat = np.full((24, 24), 80, dtype=np.uint8)
+    pat[2:22, 2:22] = 200
+    pat[10:14, :] = 250
+    pat[:, 10:14] = 250
+
+    img1 = np.full((100, 100), 40, dtype=np.uint8)
+    img2 = np.full((100, 100), 40, dtype=np.uint8)
+
+    # Template in view1 at [38:62, 38:62]
+    img1[38:62, 38:62] = pat
+
+    # Compute raw geometric projection in view2
+    poly1 = PolygonShape(
+        label="crate",
+        points=np.array([[38.0, 38.0], [62.0, 62.0]], dtype=np.float64),
+        shape_type="rectangle",
+    )
+    config_geom = PropagationConfig(task_type="bbox", densify_step_px=10.0, rectify_mode="none")
+    eng_geom = RaycastingEngine(scene=scene, views=views, config=config_geom)
+    res_geom = eng_geom.propagate_polygon("view1.jpg", poly1)
+    raw_poly2 = res_geom["view2.jpg"][0]
+    c_geom = np.mean(raw_poly2.ring_points(), axis=0)
+
+    # In view2, shift visual target by (12, -8) pixels relative to geometric projection
+    t_c = c_geom + np.array([12.0, -8.0], dtype=np.float64)
+    tx0 = round(float(t_c[0]) - 12.0)
+    ty0 = round(float(t_c[1]) - 12.0)
+    img2[ty0 : ty0 + 24, tx0 : tx0 + 24] = pat
+
+    Image.fromarray(img1).save(tmp_path / "view1.jpg")
+    Image.fromarray(img2).save(tmp_path / "view2.jpg")
+
+    # 1. Propagate with rectify_mode="depth+patch"
+    config_patch = PropagationConfig(
+        task_type="bbox",
+        rectify_mode="depth+patch",
+        images_dir=tmp_path,
+        rectify_search_radius_px=32,
+        rectify_min_corr=0.25,
+    )
+    eng_patch = RaycastingEngine(scene=scene, views=views, config=config_patch)
+    res_patch = eng_patch.propagate_polygon("view1.jpg", poly1)
+    assert "view2.jpg" in res_patch
+    c_patch = np.mean(res_patch["view2.jpg"][0].ring_points(), axis=0)
+    assert np.allclose(c_patch, t_c, atol=1.0)
+
+    # 2. Test rectify_shape_on_target on-demand correction
+    rect_poly, (dx, dy) = eng_patch.rectify_shape_on_target(
+        target_name="view2.jpg",
+        target_poly=raw_poly2,
+        source_name="view1.jpg",
+        source_poly=poly1,
+        images_dir=tmp_path,
+    )
+    assert abs(dx - 12.0) <= 1.0
+    assert abs(dy - (-8.0)) <= 1.0
+    rect_c = np.mean(rect_poly.ring_points(), axis=0)
+    assert np.allclose(rect_c, t_c, atol=1.0)
+
+
+class MockNoisyObliqueScene:
+    """Scene where alternating perimeter rays hit oscillating depths and partial occluders."""
+
+    @property
+    def diagonal(self) -> float:
+        return 50.0
+
+    def cast_rays(self, origins: Points3D, directions: Points3D) -> Float64Array:
+        n = len(origins)
+        t = np.full(n, np.inf, dtype=np.float64)
+        dz = directions[:, 2]
+        valid = np.abs(dz) > 1e-6
+
+        # Reverse rays from target camera at [8, 0, 8]: occlude every 5th ray to break cyclic_runs
+        if n > 0 and float(origins[0, 0]) > 4.0:
+            t[:] = np.inf
+            for i in range(n):
+                if i % 5 == 0:
+                    t[i] = 0.5  # Occlude this point to split cyclic_runs into multiple pieces
+            return t
+
+        # Forward rays from source camera: alternate depths between Z=0.0 and Z=3.5
+        # to induce severe self-intersections (3+ triangular lobes) when projected obliquely
+        for i in range(n):
+            if not valid[i]:
+                continue
+            z_plane = 3.5 if (i % 3 == 0) else (1.5 if (i % 3 == 1) else 0.0)
+            t_cand = float((z_plane - origins[i, 2]) / dz[i])
+            if t_cand > 0.0:
+                t[i] = t_cand
+        return t
+
+
+def test_off_nadir_bbox_and_polygon_never_split_into_triangles() -> None:
+    """Verify off-nadir bounding boxes and polygons never split into 3 triangles and preserve source shape_type."""
+    scene = MockNoisyObliqueScene()
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+
+    r1, t1 = look_at(
+        center=np.array([0.0, 0.0, 10.0]),
+        target=np.array([0.0, 0.0, 0.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v1 = View(name="cam_src.jpg", R=r1, t=t1, intrinsics=intr)
+
+    r2, t2 = look_at(
+        center=np.array([8.0, 0.0, 8.0]),
+        target=np.array([0.0, 0.0, 1.5]),
+        up=np.array([0.0, 0.0, 1.0]),
+    )
+    v2 = View(name="cam_oblique.jpg", R=r2, t=t2, intrinsics=intr)
+    views = {"cam_src.jpg": v1, "cam_oblique.jpg": v2}
+
+    # Even with default task_type="segmentation", a rectangle must stay 1 single rectangle!
+    engine = RaycastingEngine(
+        scene=scene,
+        views=views,
+        config=PropagationConfig(
+            task_type="segmentation",
+            densify_step_px=5.0,
+            min_visible_ratio=0.05,
+        ),
+    )
+
+    bbox_shape = PolygonShape(
+        label="car",
+        points=np.array([[30.0, 30.0], [70.0, 70.0]], dtype=np.float64),
+        shape_type="rectangle",
+    )
+    res_bbox = engine.propagate_polygon("cam_src.jpg", bbox_shape)
+    assert "cam_oblique.jpg" in res_bbox
+    assert len(res_bbox["cam_oblique.jpg"]) == 1
+    out_bbox = res_bbox["cam_oblique.jpg"][0]
+    assert out_bbox.shape_type == "rectangle"
+    assert out_bbox.points.shape == (2, 2)
+
+    # And a polygon must stay 1 single consolidated polygon (never 3 triangles), even if task_type="bbox"
+    engine.config.task_type = "bbox"
+    poly_shape = PolygonShape(
+        label="roof",
+        points=np.array(
+            [[30.0, 30.0], [70.0, 30.0], [75.0, 50.0], [70.0, 70.0], [30.0, 70.0]],
+            dtype=np.float64,
+        ),
+        shape_type="polygon",
+    )
+    res_poly = engine.propagate_polygon("cam_src.jpg", poly_shape)
+    assert "cam_oblique.jpg" in res_poly
+    assert len(res_poly["cam_oblique.jpg"]) == 1
+    out_poly = res_poly["cam_oblique.jpg"][0]
+    assert out_poly.shape_type == "polygon"
+    assert len(out_poly.points) >= 3

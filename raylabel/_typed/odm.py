@@ -286,7 +286,13 @@ def load_project_frame(path: Path, ortho_path: Path | None = None) -> ProjectFra
                 if m:
                     zone = int(m.group(1))
                     hemi = m.group(2).upper()
-                    epsg = (32600 if hemi == "N" else 32700) + zone
+                    upper1 = line1.upper()
+                    if "ETRS89" in upper1 or "ETRF" in upper1:
+                        epsg = 25800 + zone
+                    elif "NAD83" in upper1:
+                        epsg = 26900 + zone
+                    else:
+                        epsg = (32600 if hemi == "N" else 32700) + zone
                 elif line1.upper().startswith("EPSG:"):
                     with contextlib.suppress(ValueError):
                         epsg = int(line1.split(":")[1].strip())
