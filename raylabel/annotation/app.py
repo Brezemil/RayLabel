@@ -396,11 +396,11 @@ class RayLabelMainWindow(LabelmeMainWindow):
         self._show_status(msg)
 
     def accept_selected_shape(self) -> None:
-        """Accept currently selected propagated shape as verified (shortcut 'A')."""
+        """Accept currently selected propagated shape as verified (shortcut 'V')."""
         shape = get_selected_canvas_shape(self)
         if shape is None:
             self._show_status(
-                "RayLabel: No shape selected to accept (select a shape or press Shift+A)"
+                "RayLabel: No shape selected to accept (select a shape or press Shift+V)"
             )
             return
 
@@ -424,7 +424,7 @@ class RayLabelMainWindow(LabelmeMainWindow):
             self._minimap_widget.refresh_filter()
 
     def accept_all_propagated_shapes(self) -> None:
-        """Accept all propagated shapes on the current image as verified (shortcut 'Shift+A')."""
+        """Accept all propagated shapes on the current image as verified (shortcut 'Shift+V')."""
         shapes = get_canvas_shapes(self)
         count = 0
         for s in shapes:
@@ -506,7 +506,12 @@ class RayLabelMainWindow(LabelmeMainWindow):
             if p is not None:
                 poly_shapes.append(p)
 
-        sidecar_data = load_or_create_sidecar(sidecar_path, active_path, 0, 0)
+        width, height = 0, 0
+        view_name = self._resolve_view_name(active_path)
+        if view_name is not None and view_name in self.engine.views:
+            v = self.engine.views[view_name]
+            width, height = v.intrinsics.width, v.intrinsics.height
+        sidecar_data = load_or_create_sidecar(sidecar_path, active_path, width, height)
         sidecar_data.polygons = poly_shapes
         sync_save_sidecar(
             sidecar=sidecar_data,
@@ -763,6 +768,8 @@ def launch_app(
             engine=engine,
             images_dir=images_dir,
             annotations_dir=annotations_dir,
+            ortho_path=ortho_path,
+            task_type=task_type,
         )
         logger.info("Propagated dataset in headless mode: %s", summary)
         return 0

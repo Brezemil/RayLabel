@@ -94,15 +94,22 @@ else:
 
 
 if _HAS_QT:
+    import faulthandler as _fh
+
+    _fh_was_enabled = _fh.is_enabled()
+    if _fh_was_enabled:
+        _fh.disable()
     try:
+        os.environ.setdefault("QT_API", "pyside6")
         try:
             from labelme._app import MainWindow as _RawMainWindow  # type: ignore[import-untyped,import-not-found]
         except ImportError:
             from labelme.app import MainWindow as _RawMainWindow  # type: ignore[import-untyped,import-not-found]
     except Exception:  # pragma: no cover
+        from PySide6.QtWidgets import QMainWindow  # type: ignore[import-untyped,import-not-found]
 
-        class _RawMainWindow:  # type: ignore[no-redef]
-            """Fallback stub when Labelme cannot be loaded."""
+        class _RawMainWindow(QMainWindow):  # type: ignore[no-redef]
+            """Fallback QMainWindow when Labelme cannot be loaded."""
 
             def __init__(
                 self,
@@ -112,16 +119,21 @@ if _HAS_QT:
                 file_or_dir: str | None = None,
                 output_dir: str | None = None,
             ) -> None:
-                pass
+                super().__init__()
+                self.menuBar().addMenu("&View")
+                self._default_state = self.saveState()
 
-            def show(self) -> None:
-                pass
+            def _reset_layout(self) -> None:
+                self.restoreState(self._default_state)
 
             def _load_file(self, *args: Any, **kwargs: Any) -> bool:
                 return False
 
             def loadFile(self, *args: Any, **kwargs: Any) -> bool:  # noqa: N802
                 return False
+    finally:
+        if _fh_was_enabled:
+            _fh.enable()
 else:
 
     class _RawMainWindow:  # type: ignore[no-redef]
@@ -499,15 +511,68 @@ def setup_raylabel_gui_widgets(
 
         minimap_widget.image_selected.connect(on_select_view)
 
+        # 1b. Orthophoto Mini-Map Toggle in Labelme's &View Menu
+        toggle_act = minimap_dock.toggleViewAction()
+        toggle_act.setText("Orthophoto && Overlapping Views")
+        toggle_act.setToolTip("Show or hide the Orthophoto & Overlapping Views mini-map pane")
+
+        view_menu = getattr(getattr(window, "_menus", None), "view", None)
+        if view_menu is None and hasattr(window, "menuBar") and callable(window.menuBar):
+            menu_bar = window.menuBar()
+            if menu_bar is not None:
+                if hasattr(menu_bar, "actions"):
+                    for m_act in menu_bar.actions():
+                        menu = m_act.menu()
+                        if (
+                            menu is not None
+                            and menu.title().replace("&", "").strip().lower() == "view"
+                        ):
+                            view_menu = menu
+                            break
+                if view_menu is None and hasattr(menu_bar, "findChildren"):
+                    for menu in menu_bar.findChildren(QtWidgets.QMenu):
+                        if menu.title().replace("&", "").strip().lower() == "view":
+                            view_menu = menu
+                            break
+
+        if view_menu is not None:
+            inserted = False
+            file_dock = getattr(getattr(window, "_docks", None), "file_dock", None) or getattr(
+                window, "file_dock", None
+            )
+            file_act = (
+                file_dock.toggleViewAction()
+                if (file_dock is not None and hasattr(file_dock, "toggleViewAction"))
+                else None
+            )
+            menu_actions = view_menu.actions() if hasattr(view_menu, "actions") else []
+            if file_act is not None and file_act in menu_actions:
+                idx = menu_actions.index(file_act)
+                if idx + 1 < len(menu_actions):
+                    view_menu.insertAction(menu_actions[idx + 1], toggle_act)
+                else:
+                    view_menu.addAction(toggle_act)
+                inserted = True
+            else:
+                for act in menu_actions:
+                    if hasattr(act, "isSeparator") and act.isSeparator():
+                        view_menu.insertAction(act, toggle_act)
+                        inserted = True
+                        break
+            if not inserted:
+                view_menu.addAction(toggle_act)
+
         # 2. Actions
         act_auto_prop = QtGui.QAction("Auto-Propagate Mode", window)
         act_auto_prop.setCheckable(True)
         act_auto_prop.setChecked(False)
+        act_auto_prop.setIconText("Auto-Prop")
         act_auto_prop.toggled.connect(on_toggle_auto_propagate)
 
         act_auto_accept = QtGui.QAction("Auto-Accept on Edit", window)
         act_auto_accept.setCheckable(True)
         act_auto_accept.setChecked(False)
+        act_auto_accept.setIconText("Auto-Accept")
         act_auto_accept.setToolTip(
             "Automatically accept propagated shapes when manually resized or moved"
         )
@@ -516,27 +581,31 @@ def setup_raylabel_gui_widgets(
 
         act_prop = QtGui.QAction("Propagate Labels to Other Views", window)
         act_prop.setShortcut(QtGui.QKeySequence(Qt.Key.Key_P))
+        act_prop.setIconText("Propagate (P)")
         act_prop.setToolTip("Propagate current labels across overlapping camera views (P)")
         act_prop.triggered.connect(on_propagate)
 
         act_accept_sel = QtGui.QAction("Accept Propagated Shape (Verified)", window)
-        act_accept_sel.setShortcut(QtGui.QKeySequence(Qt.Key.Key_A))
+        act_accept_sel.setShortcut(QtGui.QKeySequence(Qt.Key.Key_V))
+        act_accept_sel.setIconText("Accept (V)")
         act_accept_sel.setToolTip(
-            "Accept selected propagated shape as verified solid annotation (A)"
+            "Accept selected propagated/candidate shape as verified solid annotation (V)"
         )
         if on_accept_selected is not None:
             act_accept_sel.triggered.connect(on_accept_selected)
 
         act_accept_all_shapes = QtGui.QAction("Accept All Propagated Shapes on Image", window)
-        act_accept_all_shapes.setShortcut(QtGui.QKeySequence("Shift+A"))
+        act_accept_all_shapes.setShortcut(QtGui.QKeySequence("Shift+V"))
+        act_accept_all_shapes.setIconText("Accept All (Shift+V)")
         act_accept_all_shapes.setToolTip(
-            "Accept all propagated shapes on current image as verified (Shift+A)"
+            "Accept all propagated/candidate shapes on current image as verified (Shift+V)"
         )
         if on_accept_all is not None:
             act_accept_all_shapes.triggered.connect(on_accept_all)
 
         act_del = QtGui.QAction("Delete Linked Propagated Shapes", window)
         act_del.setShortcut(QtGui.QKeySequence("Shift+Delete"))
+        act_del.setIconText("Delete Linked (Shift+Del)")
         act_del.setToolTip(
             "Delete selected shape and all linked copies across other views (Shift+Delete)"
         )
@@ -565,19 +634,47 @@ def setup_raylabel_gui_widgets(
                 ray_menu.addAction(act_clr_all)
 
         # 4. Toolbar
+        if hasattr(window, "addToolBarBreak"):
+            window.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
+
         if hasattr(window, "addToolBar"):
             toolbar = window.addToolBar("RayLabel")
             toolbar.setObjectName("toolbar_raylabel")
             toolbar.addAction(act_auto_prop)
+            toolbar.addAction(act_auto_accept)
+            toolbar.addSeparator()
             toolbar.addAction(act_prop)
             toolbar.addAction(act_accept_sel)
             toolbar.addAction(act_accept_all_shapes)
-            toolbar.addAction(act_del)
+            toolbar.addSeparator()
+
+            del_btn = QtWidgets.QToolButton(toolbar)
+            del_btn.setObjectName("btn_raylabel_delete_menu")
+            del_btn.setText("Delete / Clear ▾")
+            del_btn.setToolTip("Delete linked shapes or clear propagated shapes across all views")
+            del_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+
+            del_menu = QtWidgets.QMenu(del_btn)
+            del_menu.setObjectName("menu_raylabel_delete")
+            del_menu.addAction(act_del)
+            del_menu.addSeparator()
+            del_menu.addAction(act_clr_uned)
+            del_menu.addAction(act_clr_all)
+            del_btn.setMenu(del_menu)
+
+            toolbar.addWidget(del_btn)
 
         # Initialize mini-map with active image if already loaded
         active_p = get_active_image_path(window)
         if active_p and hasattr(minimap_widget, "set_active_image"):
             minimap_widget.set_active_image(Path(active_p).name)
+
+        if (
+            hasattr(window, "saveState")
+            and callable(window.saveState)
+            and hasattr(window, "_default_state")
+        ):
+            window._default_state = window.saveState()
 
         return minimap_widget
     except Exception:

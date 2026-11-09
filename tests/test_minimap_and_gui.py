@@ -274,7 +274,7 @@ def test_dashed_rendering_context_for_propagated_shapes() -> None:
 
 
 def test_raylabel_acceptance_and_filter_actions(tmp_path: Path) -> None:
-    """Test 'A' accept selected, 'Shift+A' accept all, auto-accept toggle, and minimap view filter modes."""
+    """Test 'V' accept selected, 'Shift+V' accept all, auto-accept toggle, and minimap view filter modes."""
     if not HAS_QT:
         pytest.skip("Qt not available in this test environment")
 
@@ -331,18 +331,18 @@ def test_raylabel_acceptance_and_filter_actions(tmp_path: Path) -> None:
         canvas.shapes = [s1, s2, s3, s4]
         canvas.selectedShape = s1
 
-        # Test accept selected shape ('A')
+        # Test accept selected shape ('V')
         window.accept_selected_shape()
         assert not s1.flags.get("propagated")
         assert s1.flags.get("accepted")
 
-        # Test accept prelabeled shape ('A')
+        # Test accept prelabeled shape ('V')
         canvas.selectedShape = s4
         window.accept_selected_shape()
         assert not s4.flags.get("prelabeled")
         assert s4.flags.get("accepted")
 
-        # Test accept all candidate shapes ('Shift+A')
+        # Test accept all candidate shapes ('Shift+V')
         window.accept_all_propagated_shapes()
         assert not s2.flags.get("propagated")
         assert s2.flags.get("accepted")
@@ -634,3 +634,110 @@ def test_file_list_filter_gui_and_navigation(tmp_path: Path) -> None:
     assert combo.itemText(1) == "Unconfirmed Propagated / AI (2)"
     assert combo.itemText(2) == "Labelled (1)"
     assert combo.itemText(3) == "Unlabelled (1)"
+
+
+def test_view_menu_minimap_toggle_and_dedicated_toolbar(tmp_path: Path) -> None:
+    """Verify minimap toggle in View menu, dedicated toolbar row, and Delete/Clear dropdown."""
+    if not HAS_QT:
+        pytest.skip("Qt not available in this test environment")
+
+    from PySide6.QtWidgets import QApplication, QDockWidget, QToolBar, QToolButton
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    survey_dir = tmp_path / "survey"
+    res = generate_synthetic_drone_dataset(survey_dir, num_images=2, image_size=64)
+
+    engine = RaycastingEngine.from_files(
+        mesh_path=res["mesh"],
+        colmap_dir=res["sparse"],
+    )
+
+    images_dir = res["images"]
+    ann_dir = res["annotations"]
+
+    window = RayLabelMainWindow(
+        engine=engine,
+        images_dir=images_dir,
+        annotations_dir=ann_dir,
+        ortho_path=None,
+        task_type="segmentation",
+    )
+    window.show()
+
+    # 1. Mini-map dock and View menu toggle action
+    dock = window.findChild(QDockWidget, "dock_orthophoto_minimap")
+    assert dock is not None
+    toggle_act = dock.toggleViewAction()
+    assert "Orthophoto" in toggle_act.text()
+    assert toggle_act.toolTip() == "Show or hide the Orthophoto & Overlapping Views mini-map pane"
+
+    # View menu registration
+    view_menu = getattr(getattr(window, "_menus", None), "view", None)
+    if view_menu is None and hasattr(window, "menuBar") and callable(window.menuBar):
+        menu_bar = window.menuBar()
+        if menu_bar is not None and hasattr(menu_bar, "actions"):
+            for m_act in menu_bar.actions():
+                menu = m_act.menu()
+                if menu is not None and menu.title().replace("&", "").strip().lower() == "view":
+                    view_menu = menu
+                    break
+    assert view_menu is not None
+    assert toggle_act in view_menu.actions()
+
+    # Toggling toggle_act hides/shows dock_orthophoto_minimap
+    assert dock.isVisible()
+    toggle_act.trigger()
+    assert not dock.isVisible()
+    toggle_act.trigger()
+    assert dock.isVisible()
+
+    # 2. Dedicated toolbar and shorthand iconText labels
+    toolbar = window.findChild(QToolBar, "toolbar_raylabel")
+    assert toolbar is not None
+
+    tb_icon_texts = [a.iconText() for a in toolbar.actions() if a.iconText()]
+    expected_direct_actions = [
+        "Auto-Prop",
+        "Auto-Accept",
+        "Propagate (P)",
+        "Accept (V)",
+        "Accept All (Shift+V)",
+    ]
+    for exp_act in expected_direct_actions:
+        assert exp_act in tb_icon_texts
+
+    # Verify shortcut keys for Accept actions
+    act_accept_v = next(a for a in toolbar.actions() if a.iconText() == "Accept (V)")
+    assert act_accept_v.shortcut().toString() in ("V", "Key_V")
+    assert "Accept selected" in act_accept_v.toolTip() and "(V)" in act_accept_v.toolTip()
+
+    act_accept_all = next(a for a in toolbar.actions() if a.iconText() == "Accept All (Shift+V)")
+    assert act_accept_all.shortcut().toString() == "Shift+V"
+    assert "Accept all" in act_accept_all.toolTip() and "(Shift+V)" in act_accept_all.toolTip()
+
+    # 3. Dropdown Delete/Clear button on toolbar
+    del_btn = toolbar.findChild(QToolButton, "btn_raylabel_delete_menu")
+    assert del_btn is not None
+    assert del_btn.text() == "Delete / Clear ▾"
+    assert del_btn.toolTip() == "Delete linked shapes or clear propagated shapes across all views"
+    assert del_btn.popupMode() == QToolButton.ToolButtonPopupMode.InstantPopup
+
+    del_menu = del_btn.menu()
+    assert del_menu is not None
+    assert del_menu.objectName() == "menu_raylabel_delete"
+
+    del_menu_texts = [a.text() for a in del_menu.actions() if not a.isSeparator()]
+    assert "Delete Linked Propagated Shapes" in del_menu_texts
+    assert "Clear Unedited Propagated Shapes (All Views)" in del_menu_texts
+    assert "Clear All Propagated Shapes (All Views)" in del_menu_texts
+
+    # 4. View -> Reset Layout preserves dock and toolbar
+    if hasattr(window, "_default_state"):
+        assert not window._default_state.isEmpty()
+        if hasattr(window, "_reset_layout"):
+            window._reset_layout()
+        assert window.findChild(QDockWidget, "dock_orthophoto_minimap") is not None
+        assert window.findChild(QToolBar, "toolbar_raylabel") is not None

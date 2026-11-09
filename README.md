@@ -63,6 +63,371 @@ flowchart TD
 
 ---
 
+## Quick Reference: All CLI Commands & Flags
+
+RayLabel provides 15 specialized CLI commands spanning photogrammetric data preparation, real-time 3D raycast annotation, multi-scale offline tile slicing, leakage-free spatial splitting, foundation model distillation, active-learning label auditing, and 3D DBSCAN consensus evaluation. Both `raylabel <command>` and `python -m raylabel <command>` (or `pixi run raylabel <command>`) are fully supported.
+
+### Command Summary Index
+
+| Command | Category | Purpose | Primary One-Liner Example |
+| :--- | :--- | :--- | :--- |
+| `gpu-info` | Hardware & Setup | Inspect GPU hardware, detected VRAM, and resolved memory tier execution profiles. | `pixi run raylabel gpu-info` |
+| `fetch-sample` | Hardware & Setup | Download real-world ODM aerial survey or procedurally generate synthetic drone surveys. | `pixi run raylabel fetch-sample -o data/odm_survey --mode synthetic` |
+| `annotate` | Annotation & Propagation | Launch interactive Labelme GUI with real-time 3D raycast polygon propagation & mini-map. | `pixi run raylabel annotate --odm-dir data/odm_survey` |
+| `propagate` | Annotation & Propagation | Run headless batch 3D raycast annotation propagation across perspective views and orthophoto. | `pixi run raylabel propagate --odm-dir data/odm_survey -t segmentation` |
+| `slice` | Annotation & Propagation | Multi-scale SAHI grid tiling on raw UAV frames with Shapely polygon clipping into COCO/Labelme. | `pixi run raylabel slice -i data/odm_survey/images -o data/slices -s 512 -s 1024` |
+| `spatial-split` | Splitting & Evaluation | Leakage-free 3D raycast spatial split with safety buffer, object clustering, GeoJSON & dot map. | `pixi run raylabel spatial-split --odm-dir data/odm_survey -o data/spatial_split.json` |
+| `eval-3d` | Splitting & Evaluation | 2D baseline vs. 3D DBSCAN consensus grid search across eps, conf, and IoU for minpts in {1, 2, 3}. | `pixi run raylabel eval-3d --odm-dir data/odm_survey --model checkpoints/model.pt` |
+| `export-map` | Splitting & Evaluation | Export map-space consensus prediction PNG overlays and QGIS GeoJSONs (predictions vs. GT or only). | `pixi run raylabel export-map --odm-dir data/odm_survey --model checkpoints/model.pt` |
+| `download-weights` | Training & Active Learning | Download official Meta DINOv3 foundation checkpoints (satellite, large, convnext, vits16) via HF. | `pixi run raylabel download-weights -v sat493m -v convnext-tiny` |
+| `train-ssl` | Training & Active Learning | Train self-supervised representation or distill frozen DINOv3 features into lightweight backbones. | `pixi run raylabel train-ssl -d data/slices -o checkpoints/ssl --method distill` |
+| `train-model` | Training & Active Learning | Train supervised segmentation or bounding-box models on sliced raw UAV tile pyramids. | `pixi run raylabel train-model -d data/slices -o checkpoints/model_v1 -t segmentation` |
+| `prelabel` | Training & Active Learning | Sliding-window inference and 3D raycast multi-view consensus pre-labeling on raw UAV views. | `pixi run raylabel prelabel --odm-dir data/odm_survey -m checkpoints/model_v1/model.pt` |
+| `audit-labels` | Training & Active Learning | Audit raw UAV annotations to flag False Positives (FP) and False Negatives (FN) with auto-fix. | `pixi run raylabel audit-labels --odm-dir data/odm_survey -m checkpoints/model.pt --auto-correct` |
+| `embed` | Training & Active Learning | Extract L2-normalized feature embeddings from aerial tile collections into `embeddings.pt`. | `pixi run raylabel embed -d data/slices -o checkpoints/ssl --backbone dinov3` |
+| `similar` | Training & Active Learning | Query nearest-neighbor aerial tiles ranked by cosine similarity against query images. | `pixi run raylabel similar -e checkpoints/ssl/embeddings.pt -q query.png -k 5` |
+
+---
+
+### 1. Photogrammetry & Hardware Setup
+
+#### `raylabel gpu-info`
+Inspect installed GPU hardware, available CUDA VRAM, and active memory tier execution profile (`cpu`, `lt2`, `lt4`, `lt8`, `lt12`, `lt16`).
+
+```bash
+pixi run raylabel gpu-info
+```
+
+*This command takes no arguments or flags.*
+
+#### `raylabel fetch-sample`
+Fetch an aerial survey sample dataset from OpenDroneMap (ODM) or generate a deterministic synthetic UAV survey with textured mesh relief, calibrated OpenSfM camera poses, true orthophoto, and georeferencing metadata.
+
+```bash
+pixi run raylabel fetch-sample --output-dir data/odm_survey --num-images 12 --image-size 512 --mode synthetic
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--output-dir` | `-o` | `Path` | `data/sample` | Workspace directory for downloaded or generated sample data. |
+| `--num-images` | `-n` | `int` | `8` | Number of aerial survey images to generate. |
+| `--image-size` | `-s` | `int` | `512` | Image width and height in pixels. |
+| `--synthetic` / `--odm` | | `bool` | `True` (`--synthetic`) | Generate synthetic drone survey (`--synthetic`) or download ODM sample dataset (`--odm`). |
+| `--mode` | `-m` | `str` | `None` | Sample mode: `'download'` (ODM real-world survey) or `'synthetic'` (procedural scene). |
+| `--max-images` | | `int` | `None` | Maximum number of survey images to fetch or generate (alias for `--num-images`). |
+
+---
+
+### 2. Interactive Annotation, Propagation & Slicing
+
+#### `raylabel annotate`
+Launch the interactive Labelme GUI with real-time 3D raycast polygon and bounding box propagation, interactive Orthophoto Mini-Map dock widget, 5-mode view filters, and verification shortcuts.
+
+```bash
+pixi run raylabel annotate --odm-dir data/odm_survey --task-type segmentation
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--odm-dir` | `-d` | `Path` | `None` | Path to ODM project directory (auto-resolves `images/`, `odm_meshing/odm_mesh.ply`, `opensfm/reconstruction.json`, `odm_georeferencing/coords.txt`, and `odm_orthophoto/odm_orthophoto.tif`). |
+| `--images-dir` | `-i` | `Path` | `None` | Directory of full-resolution raw UAV perspective aerial survey images. |
+| `--mesh` | `-m` | `Path` | `None` | Path to 3D surface mesh (`odm_mesh.ply` or `mesh.ply`). |
+| `--reconstruction` / `--colmap-dir` | `-c` | `Path` | `None` | Path to OpenSfM `reconstruction.json` or ODM directory. |
+| `--annotations-dir` | `-a` | `Path` | `None` | Directory for Labelme JSON sidecars (defaults to `images_dir`). |
+| `--headless` / `--gui` | | `bool` | `False` (`--gui`) | Run headless batch propagation (`--headless`) or launch interactive Labelme GUI (`--gui`). |
+| `--task-type` | `-t` | `str` | `segmentation` | Annotation & model task type: `'segmentation'` (polygons) or `'bbox'` (bounding boxes). |
+| `--split-file` | | `Path` | `None` | Path to `spatial_split.json` to skip buffer-excluded images and prevent cross-split propagation. |
+| `--split` | | `str` | `None` | Target split (`'train'`, `'val'`, or `'test'`) to label and propagate. |
+| `--ortho` | | `Path` | `None` | Path to georeferenced orthophoto GeoTIFF (`odm_orthophoto.tif`) for mini-map backdrop. |
+
+#### `raylabel propagate`
+Execute headless batch 3D raycast annotation propagation across perspective camera views and orthophoto rasters using Embree raycasting, edge densification, and reverse line-of-sight occlusion culling.
+
+```bash
+pixi run raylabel propagate --odm-dir data/odm_survey --densify-step 10.0 --min-visible-ratio 0.30 -t segmentation
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--odm-dir` | `-d` | `Path` | `None` | Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho). |
+| `--images-dir` | `-i` | `Path` | `None` | Directory of full-resolution raw UAV aerial survey images. |
+| `--mesh` | `-m` | `Path` | `None` | Path to 3D surface mesh (`odm_mesh.ply` or `mesh.ply`). |
+| `--reconstruction` / `--colmap-dir` | `-c` | `Path` | `None` | Path to OpenSfM `reconstruction.json` or ODM directory. |
+| `--annotations-dir` | `-a` | `Path` | `None` | Directory for Labelme JSON sidecars (defaults to `images_dir`). |
+| `--ortho` | | `Path` | `None` | Optional georeferenced `orthophoto.tif` whose sidecar labels will be raycast onto 3D mesh and propagated into overlapping UAV views. |
+| `--densify-step` | | `float` | `10.0` | Maximum polygon edge sampling spacing in pixels across 3D terrain relief. |
+| `--simplify-tol` | | `float` | `1.0` | Douglas-Peucker simplification tolerance in pixels for propagated polygon contours. |
+| `--min-visible-ratio` | | `float` | `0.30` | Minimum unoccluded visible area ratio required to retain a propagated shape. |
+| `--task-type` | `-t` | `str` | `segmentation` | Annotation & model task type: `'segmentation'` (polygons) or `'bbox'` (bounding boxes). |
+| `--split-file` | | `Path` | `None` | Path to `spatial_split.json` to skip buffer-excluded images and prevent cross-split propagation. |
+| `--split` | | `str` | `None` | Target split (`'train'`, `'val'`, or `'test'`) to propagate. |
+
+#### `raylabel slice`
+Slice raw UAV aerial survey perspective images into multi-scale tile pyramids (via SAHI) with windowed GDAL reads, Shapely polygon clipping, and automatic COCO/Labelme format generation. Training and slicing operate strictly on raw UAV perspective frames; orthophotos and DSMs are prohibited.
+
+```bash
+pixi run raylabel slice -i data/odm_survey/images -o data/slices -s 512 -s 1024 --overlap 0.20 -t segmentation
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--images-dir` | `-i` | `Path` | **Required** | Directory containing full-resolution raw UAV aerial survey images (orthophotos and DSMs are excluded). |
+| `--annotations-dir` | `-a` | `Path` | `None` | Directory of Labelme JSON sidecars (defaults to `images_dir`). |
+| `--output-dir` | `-o` | `Path` | `data/slices` | Destination directory for multi-scale tile pyramids and COCO JSON manifests. |
+| `--slice-sizes` | `-s` | `list[int]` | `[512, 1024]` | Tile sizes in pixels (e.g. `-s 512 -s 1024`). |
+| `--overlap` | | `float` | `0.2` | Fractional tile overlap ratio (0.0 to 0.5). |
+| `--jpeg-quality` | | `int` | `None` | Optional JPEG quality (1-100) for tiles; defaults to lossless PNG. |
+| `--task-type` | `-t` | `str` | `segmentation` | Annotation & model task type: `'segmentation'` (polygons) or `'bbox'` (bounding boxes). |
+| `--split-file` | | `Path` | `None` | Optional path to `spatial_split.json` to partition dataset without spatial leakage. |
+| `--split` | | `str` | `None` | Dataset partition to process (`'train'`, `'val'`, or `'test'`). |
+
+---
+
+### 3. Spatial Splitting, 3D Evaluation & Map Export
+
+#### `raylabel spatial-split`
+Partition aerial surveys into leakage-free train, validation, and test splits by raycasting viewports onto the 3D surface mesh, projecting ground centroids along the dominant horizontal principal axis, clustering annotations into unique 3D objects, and enforcing a strict 3D Euclidean safety buffer.
+
+```bash
+pixi run raylabel spatial-split --odm-dir data/odm_survey -o data/spatial_split.json --buffer-m 2.0 --object-cluster-eps-m 1.5
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--odm-dir` | `-d` | `Path` | `None` | Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho). |
+| `--images-dir` | `-i` | `Path` | `None` | Directory containing full-resolution raw UAV aerial survey images. |
+| `--mesh` | `-m` | `Path` | `None` | Path to 3D surface mesh (`odm_mesh.ply` or `mesh.ply`). |
+| `--reconstruction` / `--colmap-dir` | `-c` | `Path` | `None` | Path to OpenSfM `reconstruction.json` or ODM directory. |
+| `--annotations-dir` | `-a` | `Path` | `None` | Directory for Labelme JSON sidecars (defaults to `images_dir`). |
+| `--output` | `-o` | `Path` | `data/spatial_split.json` | Destination path for `spatial_split.json` manifest. |
+| `--train-ratio` | | `float` | `0.70` | Target proportion of survey views allocated to train split. |
+| `--val-ratio` | | `float` | `0.15` | Target proportion of survey views allocated to val split. |
+| `--test-ratio` | | `float` | `0.15` | Target proportion of survey views allocated to test split. |
+| `--buffer-m` | | `float` | `2.0` | 3D safety buffer in meters between splits to prevent data leakage. |
+| `--object-cluster-eps-m` | | `float` | `1.5` | Clustering distance in meters for grouping 2D annotations into unique 3D objects. |
+| `--ortho` | | `Path` | `None` | Optional orthophoto GeoTIFF backdrop for spatial split visual map and CRS extraction. |
+| `--map-output` | | `Path` | `None` | Output PNG path for the spatial split dot map (default: `<stem>_map.png`). |
+| `--geojson-output` | | `Path` | `None` | Output QGIS GeoJSON path (default: `<stem>_qgis.geojson`). |
+
+#### `raylabel eval-3d`
+Evaluate 2D raw perspective detections against 3D raycast multi-view consensus clusters across the F1-Confidence curve. Runs a full hyperparameter grid search over eps, confidence, and IoU across DBSCAN minpts in {1, 2, 3}, generating publication plots, heatmaps, and summary reports.
+
+```bash
+pixi run raylabel eval-3d --odm-dir data/odm_survey --model checkpoints/model_v1/model.pt --output-dir eval_3d --num-conf-steps 19
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--odm-dir` | `-d` | `Path` | `None` | Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho). |
+| `--images-dir` / `--images` | `-i` | `Path` | `None` | Directory containing full-resolution raw UAV aerial survey images. |
+| `--mesh` | `-m` | `Path` | `None` | Path to 3D surface mesh (`odm_mesh.ply` or `mesh.ply`). |
+| `--reconstruction` / `--colmap-dir` / `--sparse` | `-c` | `Path` | `None` | Path to OpenSfM `reconstruction.json` or ODM directory. |
+| `--model` / `--checkpoint` | | `Path` | `None` | Trained `model.pt` checkpoint for sliding-window confidence evaluation. |
+| `--annotations-dir` / `--annotations` | `-a` | `Path` | `None` | Directory for Ground Truth Labelme JSON sidecars (defaults to `images_dir`). |
+| `--predictions-dir` | `-p` | `Path` | `None` | Directory containing candidate prediction JSON sidecars (if precomputed). |
+| `--output-dir` | `-o` | `Path` | `eval_3d` | Dedicated 3D model performance evaluation output folder. |
+| `--split-file` | | `Path` | `None` | Optional `spatial_split.json` for leakage-free train/val parameter fitting. |
+| `--eps` | | `list[float]` | `0.5 1.0 1.5 2.0 3.0 5.0` | DBSCAN 3D radius grid in meters. |
+| `--iou` | | `list[float]` | `0.25 0.50 0.75` | IoU threshold grid for 2D candidate matching. |
+| `--num-conf-steps` | | `int` | `19` | Number of confidence steps on the F1-Confidence curve. |
+| `--slice-size` | | `int` | `512` | Tile resolution for sliding-window model inference. |
+| `--overlap` | | `float` | `0.2` | Sliding-window overlap ratio. |
+| `--task-type` | `-t` | `str` | `segmentation` | Annotation & model task type: `'segmentation'` (polygons) or `'bbox'` (bounding boxes). |
+| `--gpu-tier` | | `str` | `None` | Override GPU tier profile (`cpu`, `lt2`, `lt4`, `lt8`, `lt12`, `lt16`). |
+| `--ortho` | | `Path` | `None` | Optional orthophoto GeoTIFF backdrop for map-space prediction vs. GT overlays. |
+| `--georef` | | `Path` | `None` | Optional `georef.json` metadata. |
+
+#### `raylabel export-map`
+Export publication-grade PNG map overlays and standard QGIS GeoJSON layers directly from 3D multi-view consensus in either Ground Truth comparison mode (`predictions_vs_gt`) or predictions-only mode (`predictions_only`) for unlabelled production flights.
+
+```bash
+pixi run raylabel export-map --odm-dir data/odm_survey --model checkpoints/model_v1/model.pt --predictions-only
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--odm-dir` | `-d` | `Path` | `None` | Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho). |
+| `--images-dir` / `--images` | `-i` | `Path` | `None` | Directory containing full-resolution raw UAV aerial survey images. |
+| `--mesh` | `-m` | `Path` | `None` | Path to 3D surface mesh (`odm_mesh.ply` or `mesh.ply`). |
+| `--reconstruction` / `--colmap-dir` / `--sparse` | `-c` | `Path` | `None` | Path to OpenSfM `reconstruction.json` or ODM directory. |
+| `--output-dir` | `-o` | `Path` | `eval_3d/map` | Output directory for generated prediction maps and GeoJSON overlays. |
+| `--model` / `--checkpoint` | | `Path` | `None` | Trained `model.pt` checkpoint for sliding-window inference. |
+| `--predictions-dir` | `-p` | `Path` | `None` | Optional directory containing candidate prediction JSON sidecars. |
+| `--annotations-dir` / `--annotations` | `-a` | `Path` | `None` | Directory for Ground Truth Labelme JSON sidecars (defaults to `images_dir`). |
+| `--ortho` | | `Path` | `None` | Optional orthophoto GeoTIFF backdrop. |
+| `--georef` | | `Path` | `None` | Optional `georef.json` metadata. |
+| `--split-file` | | `Path` | `None` | Optional path to `spatial_split.json` to filter views. |
+| `--split` | | `str` | `None` | Dataset partition to process (`'train'`, `'val'`, or `'test'`). |
+| `--min-samples` | | `int` | `2` | DBSCAN `min_samples` (minpts) for multi-view 3D consensus clustering. |
+| `--eps` | | `float` | `1.5` | DBSCAN 3D clustering radius in meters. |
+| `--confidence-threshold` / `--conf-thresh` | | `float` | `0.45` | Confidence threshold for candidate detections. |
+| `--iou-threshold` / `--iou-thresh` | | `float` | `0.25` | IoU match threshold for map-space consensus vs. Ground Truth. |
+| `--predictions-only` | | `bool` | `False` | Generate only the predictions map without Ground Truth comparison (for unlabelled flights). |
+| `--slice-size` | | `int` | `512` | Tile resolution for sliding-window model inference. |
+| `--overlap` | | `float` | `0.2` | Sliding-window overlap ratio. |
+| `--task-type` | `-t` | `str` | `segmentation` | Annotation & model task type: `'segmentation'` (polygons) or `'bbox'` (bounding boxes). |
+| `--gpu-tier` | | `str` | `None` | Override GPU tier profile (`cpu`, `lt2`, `lt4`, `lt8`, `lt12`, `lt16`). |
+
+---
+
+### 4. DINOv3 SSL, Supervised Training & Active Learning
+
+#### `raylabel download-weights`
+Download official Meta DINOv3 foundation backbones from Hugging Face (`sat493m`, `lvd1689m`, `convnext-tiny`, `vits16`, or `all`) using `HF_TOKEN` from environment or `.env`.
+
+```bash
+pixi run raylabel download-weights --variant sat493m --variant convnext-tiny --output-dir checkpoints/dinov3
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--variant` | `-v` | `list[str]` | `None` | DINOv3 variant(s) or alias(es) to download (`vits16`, `convnext-tiny`, `vitl16-lvd1689m`, `vitl16-sat493m`, or `'all'`). |
+| `--output-dir` | `-o` | `Path` | `checkpoints/dinov3` | Root directory for downloaded DINOv3 checkpoints. |
+| `--env-file` | | `Path` | `.env` | Path to `.env` file containing `HF_TOKEN`. |
+
+#### `raylabel train-ssl`
+Train self-supervised representations or distill heavy Meta DINOv3 foundation backbones into compact edge student architectures using GPU tier profiling.
+
+```bash
+pixi run raylabel train-ssl --data-dir data/slices --output-dir checkpoints/ssl --method distill --epochs 10 --lr 1e-4
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--data-dir` | `-d` | `Path` | **Required** | Directory containing sliced raw drone tiles. |
+| `--output-dir` | `-o` | `Path` | `checkpoints/ssl` | Directory to save model checkpoints and embeddings. |
+| `--method` | `-m` | `str` | `None` | SSL method (`'dino'`, `'simclr'`, `'dinov2'`, `'distill'`, `'embed'`). Auto-selected from GPU tier if omitted. |
+| `--backbone` | `-b` | `str` | `dinov3` | Backbone architecture name (`vits16`, `convnext-tiny`, `vitb16`, `vitl16-lvd1689m`, `vitl16-sat493m`, `yolo-n`, `resnet18`). |
+| `--gpu-tier` | | `str` | `None` | Override GPU tier profile (`cpu`, `lt2`, `lt4`, `lt8`, `lt12`, `lt16`). |
+| `--epochs` | `-e` | `int` | `10` | Number of training epochs. |
+| `--batch-size` | | `int` | `None` | Batch size (overrides tier profile default). |
+| `--lr` | | `float` | `1e-4` | Learning rate for AdamW optimizer. |
+| `--image-size` | | `int` | `None` | Input image resolution in pixels. |
+| `--max-samples` | | `int` | `None` | Limit number of tiles used for training or embedding extraction. |
+
+#### `raylabel train-model`
+Train supervised segmentation or bounding-box models on sliced raw UAV tile pyramids with polygon sidecars and optional spatial partition confinement.
+
+```bash
+pixi run raylabel train-model --slices-dir data/slices --output-dir checkpoints/model_v1 --epochs 8 --lr 1e-3 -t segmentation
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--slices-dir` | `-d` | `Path` | **Required** | Directory containing sliced raw UAV tile pyramids. |
+| `--output-dir` | `-o` | `Path` | `checkpoints/model_v1` | Directory to save trained supervised model checkpoint. |
+| `--ssl-checkpoint` | | `Path` | `None` | Optional path to pre-trained SSL backbone checkpoint (`backbone.pt`). |
+| `--gpu-tier` | | `str` | `None` | Override GPU tier profile (`cpu`, `lt2`, `lt4`, `lt8`, `lt12`, `lt16`). |
+| `--epochs` | `-e` | `int` | `8` | Number of supervised training epochs. |
+| `--batch-size` | | `int` | `None` | Batch size (overrides tier default if specified). |
+| `--lr` | | `float` | `1e-3` | Learning rate for AdamW optimizer. |
+| `--image-size` | | `int` | `224` | Tile training resolution in pixels. |
+| `--task-type` | `-t` | `str` | `segmentation` | Annotation & model task type: `'segmentation'` (polygons) or `'bbox'` (bounding boxes). |
+| `--split-file` | | `Path` | `None` | Optional path to `spatial_split.json` to partition dataset without spatial leakage. |
+| `--split` | | `str` | `None` | Dataset partition to process (`'train'`, `'val'`, or `'test'`). |
+
+#### `raylabel prelabel`
+Pre-label unlabeled raw UAV perspective images using trained model sliding-window inference and optional 3D raycast multi-view consensus. Emits dashed candidate shapes for fluid review.
+
+```bash
+pixi run raylabel prelabel --odm-dir data/odm_survey -m checkpoints/model_v1/model.pt --confidence-threshold 0.50 --min-area-px 25.0
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--model` | `-m` | `Path` | **Required** | Path to trained supervised segmentation model checkpoint (`model.pt`). |
+| `--odm-dir` | `-d` | `Path` | `None` | Path to ODM project directory (auto-resolves images, mesh, reconstruction, and annotations). |
+| `--images-dir` | `-i` | `Path` | `None` | Directory containing full-resolution raw UAV aerial survey images. |
+| `--annotations-dir` | `-a` | `Path` | `None` | Directory for Labelme JSON sidecars (defaults to `images_dir`). |
+| `--mesh` | | `Path` | `None` | Optional path to 3D surface mesh (`odm_mesh.ply`) for 3D raycast multi-view consensus. |
+| `--reconstruction` / `--colmap-dir` | `-c` | `Path` | `None` | Optional path to OpenSfM `reconstruction.json` or COLMAP sparse model directory. |
+| `--confidence-threshold` | | `float` | `0.50` | Minimum prediction confidence threshold for polygon contour extraction. |
+| `--min-area-px` | | `float` | `25.0` | Minimum contour area in pixels to keep. |
+| `--only-unlabeled` / `--all-images` | | `bool` | `True` (`--only-unlabeled`) | Only generate predictions for images lacking manual annotations (`--only-unlabeled`), or process all images (`--all-images`). |
+| `--task-type` | `-t` | `str` | `segmentation` | Annotation & model task type: `'segmentation'` (polygons) or `'bbox'` (bounding boxes). |
+| `--split-file` | | `Path` | `None` | Optional path to `spatial_split.json` to partition dataset without spatial leakage. |
+| `--split` | | `str` | `None` | Dataset partition to process (`'train'`, `'val'`, or `'test'`). |
+
+#### `raylabel audit-labels`
+Audit raw UAV annotations against model predictions and 3D raycast consensus to flag False Positives (FP) and False Negatives (FN). With `--auto-correct`, removes FP candidates and accepts verified shapes.
+
+```bash
+pixi run raylabel audit-labels --odm-dir data/odm_survey -m checkpoints/model_v1/model.pt --fp-threshold 0.35 --fn-threshold 0.60 --auto-correct
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--model` | `-m` | `Path` | **Required** | Path to trained segmentation model checkpoint (`model.pt`). |
+| `--odm-dir` | `-d` | `Path` | `None` | Path to ODM project directory (auto-resolves images, mesh, reconstruction, and annotations). |
+| `--images-dir` | `-i` | `Path` | `None` | Directory containing raw UAV aerial survey images. |
+| `--annotations-dir` | `-a` | `Path` | `None` | Directory for Labelme JSON sidecars (defaults to `images_dir`). |
+| `--mesh` | | `Path` | `None` | Optional path to 3D surface mesh (`odm_mesh.ply`) for 3D consensus verification. |
+| `--reconstruction` / `--colmap-dir` | `-c` | `Path` | `None` | Optional path to OpenSfM `reconstruction.json` or COLMAP sparse model directory. |
+| `--fp-threshold` | | `float` | `0.35` | Model probability threshold below which an annotation without 3D consensus is flagged as FP. |
+| `--fn-threshold` | | `float` | `0.60` | Model confidence threshold above which an unlabeled region is flagged as FN. |
+| `--iou-threshold` | | `float` | `0.20` | IoU overlap threshold for matching annotations against model predictions or 3D consensus. |
+| `--auto-correct` / `--flag-only` | | `bool` | `False` (`--flag-only`) | Automatically remove FP candidate shapes and accept FN / prelabeled shapes as verified (`--auto-correct`), or flag only (`--flag-only`). |
+| `--report-path` | | `Path` | `None` | Custom path to save `audit_report.json` (defaults to `images_dir/audit_report.json`). |
+| `--task-type` | `-t` | `str` | `segmentation` | Annotation & model task type: `'segmentation'` (polygons) or `'bbox'` (bounding boxes). |
+| `--split-file` | | `Path` | `None` | Optional path to `spatial_split.json` to partition dataset without spatial leakage. |
+| `--split` | | `str` | `None` | Dataset partition to process (`'train'`, `'val'`, or `'test'`). |
+
+#### `raylabel embed`
+Extract L2-normalized feature embeddings from aerial tile collections and serialize them into `embeddings.pt` for downstream search and similarity queries.
+
+```bash
+pixi run raylabel embed --data-dir data/slices --output-dir checkpoints/ssl --backbone dinov3
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--data-dir` | `-d` | `Path` | **Required** | Directory containing sliced drone tiles. |
+| `--output-dir` | `-o` | `Path` | `checkpoints/ssl` | Directory to save precomputed `embeddings.pt`. |
+| `--backbone` | `-b` | `str` | `dinov3` | Backbone architecture name (`vits16`, `convnext-tiny`, `vitb16`, `vitl16-lvd1689m`, `vitl16-sat493m`, `yolo-n`, `resnet18`). |
+| `--gpu-tier` | | `str` | `None` | Override GPU tier profile (`cpu`, `lt2`, `lt4`, `lt8`, `lt12`, `lt16`). |
+| `--batch-size` | | `int` | `None` | Batch size for feature extraction. |
+| `--image-size` | | `int` | `None` | Input image resolution. |
+| `--max-samples` | | `int` | `None` | Limit number of tiles to embed. |
+
+#### `raylabel similar`
+Query the top-k nearest neighbor aerial tiles ranked by cosine similarity against a query image using precomputed embeddings.
+
+```bash
+pixi run raylabel similar --embeddings checkpoints/ssl/embeddings.pt --query data/slices/tile_001.png --top-k 5
+```
+
+| Flag | Short | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--embeddings` | `-e` | `Path` | **Required** | Path to precomputed `embeddings.pt` file. |
+| `--query` | `-q` | `Path` | **Required** | Path to query tile image. |
+| `--top-k` | `-k` | `int` | `5` | Number of nearest neighbor tiles to return. |
+| `--backbone` | `-b` | `str` | `None` | Backbone architecture name for feature extraction if embedding dynamically. |
+| `--gpu-tier` | | `str` | `None` | Override GPU tier profile (`cpu`, `lt2`, `lt4`, `lt8`, `lt12`, `lt16`). |
+
+---
+
+### Interactive GUI Keyboard & Mouse Shortcuts
+
+When running `raylabel annotate`, the following keyboard shortcuts and mouse gestures are active across the canvas, toolbar, and Orthophoto Mini-Map dock widget:
+
+| Shortcut / Gesture | Context / Scope | Action & Operational Behavior |
+| :--- | :--- | :--- |
+| `V` | Canvas (Shape Selected) | **Accept (V):** Accepts the selected candidate shape (propagated, AI prelabel, or FN audit candidate) as verified solid annotation (`flags.accepted = True`, dashed outline turns solid). Preserves `A` and `D` for conflict-free image navigation. |
+| `Shift+V` | Canvas / Image | **Accept All (Shift+V):** Accepts all candidate and propagated shapes on the current raw UAV perspective image as verified solid annotations in one keystroke. |
+| `P` | Canvas / Image | **Propagate (P):** Propagates all polygon/bbox shapes from the current active view across all overlapping raw UAV views using 3D raycasting and line-of-sight occlusion culling. |
+| `Shift+Delete` | Canvas (Shape Selected) | **Delete Linked Shapes:** Deletes the selected shape on the active view AND removes all associated propagated copies across every sidecar file in the entire survey using its unique `link_id`. |
+| `A` / `D` | Image List / Window | **Previous / Next Image:** Navigates to previous (`A`) or next (`D`) image in the survey. Respects the active image list status filter (skipping hidden rows). |
+| `Ctrl + MouseWheel` | Orthophoto Mini-Map | **Zoom Mini-Map:** Smoothly zooms in or out of the georeferenced orthophoto overview centered at the cursor position. |
+| `Ctrl + LeftDrag` / `MiddleDrag` | Orthophoto Mini-Map | **Pan Mini-Map:** Pans the orthophoto mini-map viewport across the aerial survey terrain. |
+| `MouseWheel` (Plain) | Orthophoto Mini-Map | **Cycle Candidate Views:** Cycles through candidate overlapping camera views matching the active filter (`All Views`, `Has Propagated Labels`, `Has Any Labels`, `Has No Labels`, `Overlap With Selected Feature`). Displays an on-screen HUD badge with image name and overlap percentage. |
+| `Left Click` on Border / Dot | Orthophoto Mini-Map | **Direct View Switching:** Left-clicking any overlapping camera frustum border, center dot, or HUD badge immediately switches the Labelme canvas to that raw UAV image. |
+| `Auto-Prop` (Toggle) | Toolbar / Menu | **Auto-Propagate Mode:** When checked, creating or modifying a shape immediately propagates it to overlapping views automatically. |
+| `Auto-Accept` (Toggle) | Toolbar / Menu | **Auto-Accept on Edit:** When checked, manually resizing or moving a dashed candidate shape automatically converts it into a verified solid annotation (`flags.accepted = True`). |
+| `Delete / Clear ▾` | Toolbar Dropdown Button | **Cleanup Menu:** Dropdown providing `Delete Linked Shapes (Shift+Delete)`, `Clear Unedited Propagated`, and `Clear All Propagated`. |
+| `View -> Orthophoto & Overlapping Views` | Menu Bar (`View`) | **Toggle Dock Visibility:** Shows or hides the Orthophoto Mini-Map dock widget and preserves layout state across restarts. |
+
+---
+
 ## 8-Step Quick Guide: Real-World ODM Aerial Dataset Walkthrough
 
 The following step-by-step walkthrough exercises the complete ODM project loading, 3D raycasting, leakage-free spatial splitting, offline slicing, model distillation, pre-labeling, active-learning audit, 3D DBSCAN consensus evaluation, and map export lifecycle on an OpenDroneMap (ODM) aerial survey.
@@ -228,31 +593,33 @@ When running `raylabel annotate`, RayLabel extends Labelme with a dedicated, int
 - **`Ctrl + LeftDrag` or `Middle-Click Drag`:** Pans the mini-map viewport across the terrain.
 - **Plain `MouseWheel` (without Ctrl):** Cycles through candidate layers matching the active filter, highlighting each candidate view in yellow and displaying an on-screen HUD badge with the image name, active filter mode, selected feature label, and overlap percentage.
 - **Direct View Switching:** Left-clicking any overlapping camera border, center dot, or highlighted layer badge immediately loads and switches to that raw UAV image in Labelme.
+- **View Menu Dock Toggle:** The dock pane can be toggled visible or hidden at any time via **View -> Orthophoto & Overlapping Views** in Labelme's main menu, and its geometry and visibility state are preserved during **View -> Reset Layout**.
 - **Explicit Orthophoto Path (`--ortho`):** RayLabel automatically discovers `odm_orthophoto/odm_orthophoto.tif` within `--odm-dir`. You can also pass `--ortho <path>` to specify a custom orthophoto GeoTIFF.
 
 #### In-GUI Label Propagation Controls & Verification Shortcuts
 
-RayLabel connects directly to Labelme canvas events and provides toolbar actions and menu items for fluid multi-view labeling:
+RayLabel connects directly to Labelme canvas events and provides a dedicated secondary toolbar row and menu items for fluid multi-view labeling:
+- **Dedicated RayLabel Toolbar Row:** Placed on its own toolbar line (`addToolBarBreak`) to prevent ellipsis overflow (`...`) on laptop screens, featuring compact shorthand buttons: `Auto-Prop`, `Auto-Accept`, `Propagate (P)`, `Accept (V)`, `Accept All (Shift+V)`, and a unified `Delete / Clear ▾` dropdown menu button.
 - **Dashed Outlines for Candidate & Propagated Shapes:** All unverified candidate shapes (3D propagated annotations, AI prelabels from `raylabel prelabel`, and active learning audit suggestions from `raylabel audit-labels`) render on the canvas with distinct dashed lines (`Qt.PenStyle.DashLine`), immediately distinguishing them from human-verified annotations.
-- **Accept Propagated / Candidate Shape (`A`):** Press `A` (or click **RayLabel -> Accept Propagated Shape**) to accept the selected candidate shape as verified, instantly transitioning its outline from dashed to solid and atomically saving the updated sidecar (`flags.propagated = False`, `flags.prelabeled = False`, `flags.accepted = True`).
-- **Accept All on Active Image (`Shift+A`):** Press `Shift+A` to accept all candidate and propagated shapes on the currently displayed raw UAV image.
-- **Toggleable Auto-Accept on Edit:** By default, dragging or resizing a candidate shape tracks human modification (`flags.edited = True`) while preserving its dashed outline until explicitly accepted via `A` or `Shift+A`. Enabling **RayLabel -> Auto-Accept on Edit** automatically marks any modified shape as a verified, solid annotation upon edit.
-- **Automatic & On-Demand Propagation (`P`):** Creating or editing a shape immediately propagates it to overlapping views when **Auto-Propagate Mode** is toggled on. You can also press `P` (or click **Propagate Now**) at any time to propagate labels on the active view.
-- **Delete Linked Propagated (`Shift+Delete`):** Deletes the selected shape and automatically removes all associated propagated copies across every sidecar file in the dataset using its unique `link_id`.
-- **Clear All Propagated Shapes:**
-  - *Clear All Propagated Shapes*: Removes all unaccepted propagated annotations across the entire dataset (user-accepted shapes are preserved).
-  - *Clear Only Unedited Propagated Shapes*: Removes only unedited propagated shapes while preserving any shapes that you have manually adjusted (`flags.edited = True`) or accepted (`flags.accepted = True`).
+- **Accept Propagated / Candidate Shape (`V`):** Press `V` (or click **RayLabel -> Accept (V)** in the menu or toolbar) to accept the selected candidate shape as verified, instantly transitioning its outline from dashed to solid and atomically saving the updated sidecar (`flags.propagated = False`, `flags.prelabeled = False`, `flags.accepted = True`). Binding verification to `V` leaves `A` and `D` completely conflict-free for Labelme's previous / next image navigation.
+- **Accept All on Active Image (`Shift+V`):** Press `Shift+V` (or click **RayLabel -> Accept All (Shift+V)**) to accept all candidate and propagated shapes on the currently displayed raw UAV image.
+- **Toggleable Auto-Accept on Edit:** By default, dragging or resizing a candidate shape tracks human modification (`flags.edited = True`) while preserving its dashed outline until explicitly accepted via `V` or `Shift+V`. Enabling **RayLabel -> Auto-Accept on Edit** (or toggling `Auto-Accept` on the toolbar) automatically marks any modified shape as a verified, solid annotation upon edit.
+- **Automatic & On-Demand Propagation (`P`):** Creating or editing a shape immediately propagates it to overlapping views when **Auto-Propagate Mode** is toggled on. You can also press `P` (or click **Propagate (P)**) at any time to propagate labels on the active view.
+- **Unified `Delete / Clear ▾` Dropdown Menu:** Consolidates destructive and dataset-wide cleanup actions into a clean popup menu:
+  - *Delete Linked Shapes (`Shift+Delete`)*: Deletes the selected shape and automatically removes all associated propagated copies across every sidecar file in the dataset using its unique `link_id`.
+  - *Clear Unedited Propagated*: Removes only unedited propagated shapes while preserving any shapes that you have manually adjusted (`flags.edited = True`) or accepted (`flags.accepted = True`).
+  - *Clear All Propagated*: Removes all unaccepted propagated annotations across the entire dataset (user-accepted shapes are preserved).
 - **Decoupled Lightly SSL Architecture:** Self-supervised pretraining (`raylabel train-ssl`) and offline active learning audits (`raylabel prelabel`, `raylabel audit-labels`) are kept strictly decoupled as CLI commands rather than embedding heavy PyTorch CUDA training loops into the desktop Qt event loop. This architecture prevents GUI thread freezing, avoids CUDA/PySide6 memory bloat, and eliminates Windows DLL collisions while maintaining maximum annotator responsiveness.
 
 #### Image List Status Filter Dropdown (`All Images` / `Unconfirmed Propagated / AI` / `Labelled` / `Unlabelled`)
 
 RayLabel enhances Labelme's primary **Image List** dock (on the left panel) with a live status filter dropdown positioned directly beneath the search bar:
 - **`All Images ({total})`:** Displays all raw UAV perspective frames in the opened survey.
-- **`Unconfirmed Propagated / AI ({count})`:** Isolates only frames containing $\ge 1$ unconfirmed candidate annotation awaiting human review (`is_candidate == True`: 3D propagated shapes, AI prelabels from `raylabel prelabel`, or audit candidates from `raylabel audit-labels` without `flags.accepted == True`).
-- **`Labelled ({count})`:** Displays frames with $\ge 1$ verified annotation and zero unconfirmed candidate shapes.
+- **`Unconfirmed Propagated / AI ({count})`:** Isolates only frames containing 1 or more unconfirmed candidate annotations awaiting human review (`is_candidate == True`: 3D propagated shapes, AI prelabels from `raylabel prelabel`, or audit candidates from `raylabel audit-labels` without `flags.accepted == True`).
+- **`Labelled ({count})`:** Displays frames with 1 or more verified annotations and zero unconfirmed candidate shapes.
 - **`Unlabelled ({count})`:** Displays completely empty frames (0 annotations in sidecar or missing sidecar), allowing you to focus on raw unannotated regions.
-- **Active Image Visibility Invariant:** While reviewing an image, accepting annotations via `A` or `Shift+A` decrements the unconfirmed count and increments the verified count in real time, but keeps the currently viewed image visible in the list until you navigate away to prevent jarring UI jumps.
-- **Filter-Aware Keyboard Navigation:** Previous/Next keyboard shortcuts (`a` and `d`) and toolbar arrows automatically respect the active filter, skipping hidden non-matching rows so you can rapidly cycle through unconfirmed or unlabelled frames.
+- **Active Image Visibility Invariant:** While reviewing an image, accepting annotations via `V` or `Shift+V` decrements the unconfirmed count and increments the verified count in real time, but keeps the currently viewed image visible in the list until you navigate away to prevent jarring UI jumps.
+- **Filter-Aware Keyboard Navigation:** Previous/Next keyboard shortcuts (`A` and `D`) and toolbar arrows automatically respect the active filter, skipping hidden non-matching rows so you can rapidly cycle through unconfirmed or unlabelled frames.
 
 #### Labelme Sidecar Output: Polygon Segmentation (`img_001.json`)
 
@@ -1090,7 +1457,7 @@ pixi run raylabel audit-labels --task-type bbox --odm-dir data/odm_survey --mode
 
 ## CLI Command Reference
 
-Both `raylabel <command>` and `python -m raylabel <command>` are supported.
+Both `raylabel <command>` and `python -m raylabel <command>` (or `pixi run raylabel <command>`) are supported. For detailed per-command flag specifications, data types, defaults, and GUI shortcuts, refer to the [Quick Reference: All CLI Commands & Flags](#quick-reference-all-cli-commands--flags) section above.
 
 | Command | Purpose |
 | :--- | :--- |

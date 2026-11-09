@@ -475,7 +475,8 @@ def propagate_dataset(
     for jp in json_paths:
         try:
             sc = load_sidecar(jp)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Skipping unparseable sidecar %s: %s", jp.name, exc)
             continue
         v_key = _resolve_view_key(engine.views, jp, sc)
         if v_key is not None:
