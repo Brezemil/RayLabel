@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pytest
 from PIL import Image
 
+from raylabel._typed.odm import ProjectFrame
 from raylabel._typed.raster import GeoGrid, GeoTiffWriter, read_geotransform
 from raylabel.annotation.app import launch_app
 from raylabel.annotation.raycaster import (
@@ -22,7 +24,8 @@ from raylabel.annotation.sidecar import (
     write_sidecar,
 )
 from raylabel.camera import PinholeIntrinsics, View, look_at
-from raylabel.types import Float64Array, Points3D
+from raylabel.geometry import clip_polygon_3d_near_plane, points_in_ring
+from raylabel.types import Float64Array, Points2D, Points3D
 
 
 class MockPlanarScene:
@@ -598,3 +601,534 @@ def test_off_nadir_bbox_and_polygon_never_split_into_triangles() -> None:
     out_poly = res_poly["cam_oblique.jpg"][0]
     assert out_poly.shape_type == "polygon"
     assert len(out_poly.points) >= 3
+
+
+def test_f4_ortho_propagation_with_project_frame_offset(tmp_path: Path) -> None:
+    """F4: RaycastingEngine with non-zero ProjectFrame.offset_xyz propagates ortho polygons accurately."""
+    utm_x = 500000.0
+    utm_y = 5400000.0
+    grid = GeoGrid(
+        x0=utm_x - 1.0,
+        y0=utm_y + 1.0,
+        res=0.02,
+        width=100,
+        height=100,
+        epsg=32632,
+    )
+    ortho_path = tmp_path / "ortho_utm.tif"
+    writer = GeoTiffWriter(ortho_path, grid=grid, bands=3, dtype="uint8")
+    writer.write_block(0, 0, np.full((100, 100, 3), 128, dtype=np.uint8))
+    writer.finalize(cog=False)
+
+    scene = MockPlanarScene(diagonal=20.0, plane_z=5.0)
+    views = _create_test_views()
+    config = PropagationConfig(densify_step_px=2.0, min_visible_ratio=0.1)
+    pf = ProjectFrame(epsg=32632, offset_xyz=(utm_x, utm_y, 0.0))
+
+    # Without offset, UTM coordinates do not project into local views
+    engine_no_offset = RaycastingEngine(scene=scene, views=views, config=config)
+    square = np.array(
+        [[45.0, 45.0], [55.0, 45.0], [55.0, 55.0], [45.0, 55.0]],
+        dtype=np.float64,
+    )
+    poly = PolygonShape(label="building", points=square)
+    assert engine_no_offset.propagate_ortho_polygon(ortho_path, poly) == {}
+
+    # With ProjectFrame offset (as wired by CLI propagate), it maps onto local mesh and projects
+    engine_offset = RaycastingEngine(scene=scene, views=views, config=config, project_frame=pf)
+    propagated = engine_offset.propagate_ortho_polygon(ortho_path, poly)
+    assert "view1.jpg" in propagated
+    assert "view2.jpg" in propagated
+    c1 = np.mean(propagated["view1.jpg"][0].ring_points(), axis=0)
+    assert np.allclose(c1, [50.0, 50.0], atol=1.5)
+
+
+def test_f5_partial_out_of_frame_and_full_frame_clipping() -> None:
+    """F5: Partially out-of-frame polygons and oversized polygons clip cleanly to [0, w] x [0, h]."""
+    scene = MockPlanarScene(diagonal=20.0, plane_z=5.0)
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+
+    r1, t1 = look_at(
+        center=np.array([0.0, 0.0, 0.0]),
+        target=np.array([0.0, 0.0, 5.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v1 = View(name="v1.jpg", R=r1, t=t1, intrinsics=intr)
+
+    # Shifted view so polygon [60, 40]..[90, 70] from v1 lands across u in [90, 120] in v_partial
+    r_part, t_part = look_at(
+        center=np.array([-1.5, 0.0, 0.0]),
+        target=np.array([-1.5, 0.0, 5.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v_partial = View(name="v_partial.jpg", R=r_part, t=t_part, intrinsics=intr)
+
+    # Close view so [25, 25]..[75, 75] from v1 spans [-6.8, 106.8]^2 (larger than entire frame)
+    r_zoom, t_zoom = look_at(
+        center=np.array([0.0, 0.0, 2.8]),
+        target=np.array([0.0, 0.0, 5.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v_zoom = View(name="v_zoom.jpg", R=r_zoom, t=t_zoom, intrinsics=intr)
+
+    engine = RaycastingEngine(
+        scene=scene,
+        views={"v1.jpg": v1, "v_partial.jpg": v_partial, "v_zoom.jpg": v_zoom},
+        config=PropagationConfig(densify_step_px=5.0, min_visible_ratio=0.1, simplify_tol_px=0.5),
+    )
+
+    partial_sq = np.array(
+        [[60.0, 40.0], [90.0, 40.0], [90.0, 70.0], [60.0, 70.0]],
+        dtype=np.float64,
+    )
+    res_part = engine.propagate_polygon(
+        "v1.jpg", PolygonShape(label="field", points=partial_sq), target_views={"v_partial.jpg"}
+    )
+    assert "v_partial.jpg" in res_part
+    pts_part = res_part["v_partial.jpg"][0].ring_points()
+    assert np.isclose(np.max(pts_part[:, 0]), 100.0, atol=1e-3)
+    assert np.isclose(np.min(pts_part[:, 0]), 90.0, atol=0.5)
+
+    oversized_sq = np.array(
+        [[25.0, 25.0], [75.0, 25.0], [75.0, 75.0], [25.0, 75.0]],
+        dtype=np.float64,
+    )
+    res_zoom = engine.propagate_polygon(
+        "v1.jpg", PolygonShape(label="canopy", points=oversized_sq), target_views={"v_zoom.jpg"}
+    )
+    assert "v_zoom.jpg" in res_zoom
+    pts_zoom = res_zoom["v_zoom.jpg"][0].ring_points()
+    assert np.isclose(np.min(pts_zoom[:, 0]), 0.0, atol=1e-3)
+    assert np.isclose(np.min(pts_zoom[:, 1]), 0.0, atol=1e-3)
+    assert np.isclose(np.max(pts_zoom[:, 0]), 100.0, atol=1e-3)
+    assert np.isclose(np.max(pts_zoom[:, 1]), 100.0, atol=1e-3)
+
+
+def test_f5_near_plane_straddling_and_aabb_fast_reject() -> None:
+    """F5: Near-plane straddling clips cleanly and off-screen views fast-reject before reverse raycast."""
+    pts_cam = np.array(
+        [[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    clipped = clip_polygon_3d_near_plane(pts_cam, z_near=1e-3)
+    assert len(clipped) == 4
+    assert bool(np.all(clipped[:, 2] >= 1e-3 - 1e-12))
+
+    # End-to-end propagation straddling z_cam = 0 + off-screen AABB fast-reject
+    class CountingPlanarScene(MockPlanarScene):
+        def __init__(self) -> None:
+            super().__init__(diagonal=20.0, plane_z=5.0)
+            self.calls: int = 0
+
+        def cast_rays(self, origins: Points3D, directions: Points3D) -> Float64Array:
+            self.calls += 1
+            return super().cast_rays(origins, directions)
+
+    scene = CountingPlanarScene()
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+    r1, t1 = look_at(
+        center=np.array([0.0, 0.0, 0.0]),
+        target=np.array([0.0, 0.0, 5.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v1 = View(name="v1.jpg", R=r1, t=t1, intrinsics=intr)
+
+    # v_straddle sits at (-0.5, 0, 4.5) looking along +X, so X in [-2, 2] straddles z_cam = 0
+    r_strad, t_strad = look_at(
+        center=np.array([-0.5, 0.0, 4.5]),
+        target=np.array([5.0, 0.0, 4.5]),
+        up=np.array([0.0, 0.0, 1.0]),
+    )
+    v_straddle = View(name="v_straddle.jpg", R=r_strad, t=t_strad, intrinsics=intr)
+
+    # v_offscreen sits at (-50, 0, 0) looking at (-50, 0, 5): polygon at (0,0,5) is in front (z_cam=5)
+    # but projected far outside [0, 100] -> AABB fast-reject skips reverse raycast completely
+    r_off, t_off = look_at(
+        center=np.array([-50.0, 0.0, 0.0]),
+        target=np.array([-50.0, 0.0, 5.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v_off = View(name="v_off.jpg", R=r_off, t=t_off, intrinsics=intr)
+
+    engine = RaycastingEngine(
+        scene=scene,
+        views={"v1.jpg": v1, "v_straddle.jpg": v_straddle, "v_off.jpg": v_off},
+        config=PropagationConfig(densify_step_px=5.0, min_visible_ratio=0.1),
+    )
+
+    wide_sq = np.array(
+        [[30.0, 48.0], [70.0, 48.0], [70.0, 52.0], [30.0, 52.0]],
+        dtype=np.float64,
+    )
+    poly = PolygonShape(label="road", points=wide_sq)
+    res_strad = engine.propagate_polygon("v1.jpg", poly, target_views={"v_straddle.jpg"})
+    assert "v_straddle.jpg" in res_strad
+
+    calls_before_off = scene.calls
+    res_off = engine.propagate_polygon("v1.jpg", poly, target_views={"v_off.jpg"})
+    assert res_off == {}
+    # Only the forward raycast in v1 ran; v_off did NOT trigger reverse raycast
+    assert scene.calls == calls_before_off + 1
+
+
+def test_f6_large_diagonal_culls_one_meter_occluder() -> None:
+    """F6: Scene with diagonal=3000.0 still culls an occluder 1.0 m in front of the surface."""
+
+    class OneMeterOccluderScene:
+        @property
+        def diagonal(self) -> float:
+            return 3000.0
+
+        def cast_rays(self, origins: Points3D, directions: Points3D) -> Float64Array:
+            t = np.full(len(origins), np.inf, dtype=np.float64)
+            dz = directions[:, 2]
+            valid = np.abs(dz) > 1e-6
+            # view2 at (1, 0, 0) gets hit by occluder 1.0 m in front of Z=5.0 (i.e. at Z=4.0)
+            if len(origins) > 0 and float(origins[0, 0]) > 0.5:
+                t_occ = (4.0 - origins[valid, 2]) / dz[valid]
+                ok = t_occ > 0.0
+                t[np.flatnonzero(valid)[ok]] = t_occ[ok]
+                return t
+            t_plane = (5.0 - origins[valid, 2]) / dz[valid]
+            ok = t_plane > 0.0
+            t[np.flatnonzero(valid)[ok]] = t_plane[ok]
+            return t
+
+    views = _create_test_views()
+    engine = RaycastingEngine(scene=OneMeterOccluderScene(), views=views)
+    square = np.array(
+        [[40.0, 40.0], [60.0, 40.0], [60.0, 60.0], [40.0, 60.0]],
+        dtype=np.float64,
+    )
+    propagated = engine.propagate_polygon("view1.jpg", PolygonShape(label="roof", points=square))
+    assert "view2.jpg" not in propagated
+
+
+def test_f6_depth_rectify_culls_external_occluder_but_passes_self_occlusion() -> None:
+    """F6: rectify_mode='depth' passes clamped self-occlusion but culls an external occluder 8 m in front."""
+
+    class ElevatedWithOptionalOccluderScene(MockForegroundElevatedScene):
+        def __init__(self, with_external_occluder: bool) -> None:
+            super().__init__(diagonal=50.0)
+            self.with_external_occluder = with_external_occluder
+
+        def cast_rays(self, origins: Points3D, directions: Points3D) -> Float64Array:
+            t = super().cast_rays(origins, directions)
+            # External wall at X = 6.0 (between cam_oblique at X=10 and object at X=0)
+            if self.with_external_occluder and len(origins) > 0 and float(origins[0, 0]) > 8.0:
+                dx = directions[:, 0]
+                valid_x = np.abs(dx) > 1e-6
+                t_wall = (6.0 - origins[valid_x, 0]) / dx[valid_x]
+                ok = (t_wall > 0.0) & (t_wall < t[valid_x])
+                t[np.flatnonzero(valid_x)[ok]] = t_wall[ok]
+            return t
+
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+    r1, t1 = look_at(
+        center=np.array([0.0, 0.0, 10.0]),
+        target=np.array([0.0, 0.0, 0.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v1 = View(name="cam_nadir.jpg", R=r1, t=t1, intrinsics=intr)
+    r2, t2 = look_at(
+        center=np.array([10.0, 0.0, 8.0]),
+        target=np.array([0.0, 0.0, 3.0]),
+        up=np.array([0.0, 0.0, 1.0]),
+    )
+    v2 = View(name="cam_oblique.jpg", R=r2, t=t2, intrinsics=intr)
+    views = {"cam_nadir.jpg": v1, "cam_oblique.jpg": v2}
+
+    bbox = np.array([[30.0, 30.0], [70.0, 70.0]], dtype=np.float64)
+    poly = PolygonShape(label="mound", points=bbox, shape_type="rectangle")
+    cfg = PropagationConfig(
+        task_type="bbox", densify_step_px=10.0, rectify_mode="depth", min_visible_ratio=0.1
+    )
+
+    eng_clear = RaycastingEngine(
+        scene=ElevatedWithOptionalOccluderScene(with_external_occluder=False),
+        views=views,
+        config=cfg,
+    )
+    res_clear = eng_clear.propagate_polygon("cam_nadir.jpg", poly)
+    assert "cam_oblique.jpg" in res_clear
+
+    eng_occl = RaycastingEngine(
+        scene=ElevatedWithOptionalOccluderScene(with_external_occluder=True),
+        views=views,
+        config=cfg,
+    )
+    res_occl = eng_occl.propagate_polygon("cam_nadir.jpg", poly)
+    assert "cam_oblique.jpg" not in res_occl
+
+
+def test_f7_concave_l_shape_core_sampling() -> None:
+    """F7: Concave L-shaped polygon core sampling stays inside the ring and ignores notch anomalies."""
+    l_ring = np.array(
+        [[20.0, 20.0], [80.0, 20.0], [80.0, 40.0], [40.0, 40.0], [40.0, 80.0], [20.0, 80.0]],
+        dtype=np.float64,
+    )
+    probe = np.array([[30.0, 30.0], [30.0, 60.0], [60.0, 30.0], [60.0, 60.0]], dtype=np.float64)
+    inside = points_in_ring(probe, l_ring)
+    assert list(inside) == [True, True, True, False]
+
+    # Scene where L-shape sits on Z=3.0 and the concave notch (x > -0.1, y > -0.1) has a deep pit Z=-20
+    class ConcaveNotchPitScene:
+        @property
+        def diagonal(self) -> float:
+            return 50.0
+
+        def cast_rays(self, origins: Points3D, directions: Points3D) -> Float64Array:
+            t = np.full(len(origins), np.inf, dtype=np.float64)
+            for i in range(len(origins)):
+                dz = float(directions[i, 2])
+                if abs(dz) <= 1e-6:
+                    continue
+                t3 = (3.0 - float(origins[i, 2])) / dz
+                if t3 > 0.0:
+                    xh = float(origins[i, 0]) + t3 * float(directions[i, 0])
+                    yh = float(origins[i, 1]) + t3 * float(directions[i, 1])
+                    # Concave notch corresponds to x > -0.5 and y > -0.5 on Z=3 (u > 42, v > 42)
+                    if xh > -0.5 and yh > -0.5:
+                        t[i] = (-20.0 - float(origins[i, 2])) / dz
+                    else:
+                        t[i] = t3
+            return t
+
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+    r1, t1 = look_at(
+        center=np.array([0.0, 0.0, 10.0]),
+        target=np.array([0.0, 0.0, 0.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v1 = View(name="v1.jpg", R=r1, t=t1, intrinsics=intr)
+    r2, t2 = look_at(
+        center=np.array([4.0, 0.0, 10.0]),
+        target=np.array([0.0, 0.0, 3.0]),
+        up=np.array([0.0, 0.0, 1.0]),
+    )
+    v2 = View(name="v2.jpg", R=r2, t=t2, intrinsics=intr)
+
+    engine = RaycastingEngine(
+        scene=ConcaveNotchPitScene(),
+        views={"v1.jpg": v1, "v2.jpg": v2},
+        config=PropagationConfig(densify_step_px=5.0, rectify_mode="depth", min_visible_ratio=0.1),
+    )
+    res_l = engine.propagate_polygon("v1.jpg", PolygonShape(label="l_roof", points=l_ring))
+    assert "v2.jpg" in res_l
+    pts_v2 = res_l["v2.jpg"][0].ring_points()
+    # True L-shape sits at Z=3.0; pit in notch (Z=-20.0) must not pull v2 projection off-target!
+    expected_pts_3d = (
+        v1.pixel_rays(l_ring)[0]
+        + 7.0 / np.abs(v1.pixel_rays(l_ring)[1][:, 2:3]) * v1.pixel_rays(l_ring)[1]
+    )
+    expected_uv, _ = v2.project(expected_pts_3d)
+    assert np.allclose(np.mean(pts_v2, axis=0), np.mean(expected_uv, axis=0), atol=2.0)
+
+
+def test_f7_tilted_45_deg_roof_not_distorted() -> None:
+    """F7: Flat 45-degree tilted roof viewed obliquely is NOT distorted by rectify_mode='depth'."""
+
+    class TiltedRoofScene:
+        @property
+        def diagonal(self) -> float:
+            return 40.0
+
+        def cast_rays(self, origins: Points3D, directions: Points3D) -> Float64Array:
+            # Plane: z = x  <=>  x - z = 0
+            denom = directions[:, 0] - directions[:, 2]
+            valid = np.abs(denom) > 1e-6
+            t = np.full(len(origins), np.inf, dtype=np.float64)
+            t_cand = (origins[valid, 2] - origins[valid, 0]) / denom[valid]
+            ok = t_cand > 0.0
+            t[np.flatnonzero(valid)[ok]] = t_cand[ok]
+            return t
+
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+    r1, t1 = look_at(
+        center=np.array([0.0, 0.0, 10.0]),
+        target=np.array([0.0, 0.0, 0.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v1 = View(name="v1.jpg", R=r1, t=t1, intrinsics=intr)
+    r2, t2 = look_at(
+        center=np.array([4.0, 0.0, 10.0]),
+        target=np.array([0.0, 0.0, 0.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v2 = View(name="v2.jpg", R=r2, t=t2, intrinsics=intr)
+    views = {"v1.jpg": v1, "v2.jpg": v2}
+
+    sq = np.array([[40.0, 40.0], [60.0, 40.0], [60.0, 60.0], [40.0, 60.0]], dtype=np.float64)
+    poly = PolygonShape(label="roof", points=sq)
+
+    eng_none = RaycastingEngine(
+        scene=TiltedRoofScene(),
+        views=views,
+        config=PropagationConfig(densify_step_px=5.0, rectify_mode="none", min_visible_ratio=0.1),
+    )
+    eng_depth = RaycastingEngine(
+        scene=TiltedRoofScene(),
+        views=views,
+        config=PropagationConfig(densify_step_px=5.0, rectify_mode="depth", min_visible_ratio=0.1),
+    )
+    res_none = eng_none.propagate_polygon("v1.jpg", poly)["v2.jpg"][0].ring_points()
+    res_depth = eng_depth.propagate_polygon("v1.jpg", poly)["v2.jpg"][0].ring_points()
+    assert np.isclose(np.mean(res_none[:, 0]), np.mean(res_depth[:, 0]), atol=0.5)
+    assert np.isclose(np.mean(res_none[:, 1]), np.mean(res_depth[:, 1]), atol=0.5)
+
+
+def test_f7_rectify_shape_on_target_single_view_and_no_source_fallback() -> None:
+    """F7: rectify_shape_on_target only projects onto target_name and fallback without source does not warp."""
+    scene = MockPlanarScene(diagonal=20.0, plane_z=5.0)
+    views = _create_test_views()
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+    r3, t3 = look_at(
+        center=np.array([-1.0, 0.0, 0.0]),
+        target=np.array([0.0, 0.0, 5.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v3 = View(name="view3.jpg", R=r3, t=t3, intrinsics=intr)
+
+    # Spy on view3.jpg project calls
+    v3_calls = 0
+    orig_project = v3.project
+
+    class SpyView(View):
+        def project(self, points: Points3D) -> tuple[Points2D, np.ndarray]:
+            nonlocal v3_calls
+            v3_calls += 1
+            return orig_project(points)
+
+    spy_v3 = SpyView(name=v3.name, R=v3.R, t=v3.t, intrinsics=v3.intrinsics)
+    all_views: dict[str, View] = {**views, "view3.jpg": spy_v3}
+
+    engine = RaycastingEngine(scene=scene, views=all_views)
+    src_poly = PolygonShape(
+        label="car",
+        points=np.array([[40.0, 40.0], [60.0, 60.0]], dtype=np.float64),
+        shape_type="rectangle",
+    )
+    tgt_poly = PolygonShape(
+        label="car",
+        points=np.array([[30.0, 40.0], [50.0, 60.0]], dtype=np.float64),
+        shape_type="rectangle",
+    )
+    _, _ = engine.rectify_shape_on_target(
+        target_name="view2.jpg",
+        target_poly=tgt_poly,
+        source_name="view1.jpg",
+        source_poly=src_poly,
+    )
+    assert v3_calls == 0
+
+    # Fallback without source_poly & without images_dir must return target_poly unchanged
+    poly_complex = PolygonShape(
+        label="complex",
+        points=np.array(
+            [[20.0, 20.0], [30.0, 21.0], [40.0, 20.0], [40.0, 40.0], [20.0, 40.0]],
+            dtype=np.float64,
+        ),
+        shape_type="polygon",
+    )
+    out_poly, (dx, dy) = engine.rectify_shape_on_target(
+        target_name="view2.jpg",
+        target_poly=poly_complex,
+    )
+    assert dx == 0.0 and dy == 0.0
+    assert np.array_equal(out_poly.points, poly_complex.points)
+
+
+def test_f8_rotated_180_deg_camera_pair_depth_patch(tmp_path: Path) -> None:
+    """F8: 180-degree rotated camera pair snaps accurately with rectify_mode='depth+patch'."""
+    scene = MockPlanarScene(diagonal=20.0, plane_z=5.0)
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+
+    r1, t1 = look_at(
+        center=np.array([0.0, 0.0, 0.0]),
+        target=np.array([0.0, 0.0, 5.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v1 = View(name="cam1.jpg", R=r1, t=t1, intrinsics=intr)
+
+    # cam2 rotated 180 degrees around optical axis (up = +Y instead of -Y)
+    r2, t2 = look_at(
+        center=np.array([0.0, 0.0, 0.0]),
+        target=np.array([0.0, 0.0, 5.0]),
+        up=np.array([0.0, 1.0, 0.0]),
+    )
+    v2 = View(name="cam2.jpg", R=r2, t=t2, intrinsics=intr)
+    views = {"cam1.jpg": v1, "cam2.jpg": v2}
+
+    # Asymmetric L-shaped bright pattern in 24x24 patch
+    pat = np.full((24, 24), 60, dtype=np.uint8)
+    pat[3:21, 3:8] = 240
+    pat[3:8, 3:21] = 240
+    pat_rot180 = np.rot90(pat, 2)
+
+    img1 = np.full((100, 100), 30, dtype=np.uint8)
+    img2 = np.full((100, 100), 30, dtype=np.uint8)
+    img1[38:62, 38:62] = pat
+
+    # Geometric projection in cam2 is also centered at (50, 50); shift visual target by (8, -6)
+    img2[32:56, 46:70] = pat_rot180
+    Image.fromarray(img1).save(tmp_path / "cam1.jpg")
+    Image.fromarray(img2).save(tmp_path / "cam2.jpg")
+
+    poly1 = PolygonShape(
+        label="crate",
+        points=np.array([[38.0, 38.0], [62.0, 62.0]], dtype=np.float64),
+        shape_type="rectangle",
+    )
+    cfg = PropagationConfig(
+        task_type="bbox",
+        rectify_mode="depth+patch",
+        images_dir=tmp_path,
+        rectify_search_radius_px=24,
+        rectify_min_corr=0.25,
+    )
+    engine = RaycastingEngine(scene=scene, views=views, config=cfg)
+    res = engine.propagate_polygon("cam1.jpg", poly1)
+    assert "cam2.jpg" in res
+    c2 = np.mean(res["cam2.jpg"][0].ring_points(), axis=0)
+    assert np.allclose(c2, [58.0, 44.0], atol=1.0)
+
+
+def test_f8_propagate_ortho_depth_patch_never_opens_ortho_pil(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F8: propagate_ortho_polygon with rectify_mode='depth+patch' never opens ortho_tif via PIL."""
+    ortho_path = _create_synthetic_ortho_tif(tmp_path / "ortho.tif")
+    scene = MockPlanarScene(diagonal=20.0, plane_z=5.0)
+    views = _create_test_views()
+    Image.fromarray(np.full((100, 100), 100, dtype=np.uint8)).save(tmp_path / "view1.jpg")
+    Image.fromarray(np.full((100, 100), 100, dtype=np.uint8)).save(tmp_path / "view2.jpg")
+
+    orig_open = Image.open
+
+    def guarded_open(
+        fp: str | Path,
+        mode: Literal["r"] = "r",
+        formats: list[str] | tuple[str, ...] | None = None,
+    ) -> Image.Image:
+        if "ortho.tif" in str(fp):
+            raise AssertionError(f"PIL.Image.open should never be called on orthophoto: {fp}")
+        return orig_open(fp, mode=mode, formats=formats)
+
+    monkeypatch.setattr(Image, "open", guarded_open)
+
+    cfg = PropagationConfig(
+        densify_step_px=2.0,
+        min_visible_ratio=0.1,
+        rectify_mode="depth+patch",
+        images_dir=tmp_path,
+    )
+    engine = RaycastingEngine(scene=scene, views=views, config=cfg)
+    square = np.array(
+        [[45.0, 45.0], [55.0, 45.0], [55.0, 55.0], [45.0, 55.0]],
+        dtype=np.float64,
+    )
+    propagated = engine.propagate_ortho_polygon(
+        ortho_path, PolygonShape(label="bldg", points=square)
+    )
+    assert "view1.jpg" in propagated
+    assert "view2.jpg" in propagated

@@ -40,7 +40,7 @@ from raylabel.annotation.sidecar import (
     load_sidecar,
 )
 from raylabel.camera import View
-from raylabel.geometry import densify_ring
+from raylabel.geometry import densify_ring, points_in_ring
 from raylabel.tiers import GpuTier, resolve_profile
 from raylabel.training.active_learning import (
     load_seg_model,
@@ -467,21 +467,63 @@ def _raycast_shape_to_3d(
     view: View,
     shape: PolygonShape,
 ) -> tuple[Vec3, Points2D, Points3D, bool]:
-    """Densify a 2D shape ring and raycast against mesh to compute 3D centroid and XY footprint."""
-    densified = densify_ring(shape.ring_points(), step_px=10.0)
-    pts_all, hit = engine.raycast_pixels(view, densified)
-    hit_count = int(np.count_nonzero(hit))
-    if hit_count >= 1:
-        pts_valid = pts_all[hit]
-        if engine.project_frame.has_offset():
-            pts_valid = engine.project_frame.to_utm_xyz(pts_valid)
-        centroid = np.mean(pts_valid, axis=0)
-        footprint = compute_convex_hull_2d(pts_valid[:, :2], buffer_radius=0.5)
-        return centroid, footprint, pts_valid, True
-    nan_centroid = np.full(3, np.nan, dtype=np.float64)
-    empty_footprint = np.empty((0, 2), dtype=np.float64)
-    empty_pts = np.empty((0, 3), dtype=np.float64)
-    return nan_centroid, empty_footprint, empty_pts, False
+    """Sample interior and perimeter of a 2D shape, filter foreground rays, and compute 3D centroid."""
+    ring = shape.ring_points()
+    if len(ring) < 3:
+        nan_centroid = np.full(3, np.nan, dtype=np.float64)
+        empty_footprint = np.empty((0, 2), dtype=np.float64)
+        empty_pts = np.empty((0, 3), dtype=np.float64)
+        return nan_centroid, empty_footprint, empty_pts, False
+
+    densified = densify_ring(ring, step_px=10.0)
+    min_u, min_v = np.min(ring, axis=0)
+    max_u, max_v = np.max(ring, axis=0)
+    us = np.linspace(float(min_u), float(max_u), 5, dtype=np.float64)
+    vs = np.linspace(float(min_v), float(max_v), 5, dtype=np.float64)
+    gxx, gyy = np.meshgrid(us, vs)
+    grid_uv = as_points2d(np.column_stack([gxx.ravel(), gyy.ravel()]))
+    inside_mask = points_in_ring(grid_uv, ring)
+    c_uv = as_points2d(np.mean(ring, axis=0, keepdims=True))
+    interior_uv = as_points2d(np.vstack([grid_uv[inside_mask], c_uv]))
+
+    n_int = len(interior_uv)
+    all_uv = as_points2d(np.vstack([interior_uv, densified]))
+    pts_all, hit = engine.raycast_pixels(view, all_uv)
+    hit_mask = np.asarray(hit, dtype=np.bool_)
+
+    if not bool(hit_mask.any()):
+        nan_centroid = np.full(3, np.nan, dtype=np.float64)
+        empty_footprint = np.empty((0, 2), dtype=np.float64)
+        empty_pts = np.empty((0, 3), dtype=np.float64)
+        return nan_centroid, empty_footprint, empty_pts, False
+
+    int_hit = hit_mask[:n_int]
+    if int(np.count_nonzero(int_hit)) >= 3:
+        int_pts = pts_all[:n_int][int_hit]
+        t_int = np.linalg.norm(int_pts - view.center[None, :], axis=1)
+        t_fg = float(np.percentile(t_int, 25.0))
+        p60 = float(np.percentile(t_int, 60.0))
+        t_low = t_int[t_int <= p60]
+        mad = float(np.median(np.abs(t_low - np.median(t_low))))
+        sigma_t = max(0.25, 1.4826 * mad, 0.02 * t_fg)
+        cutoff = p60 + 2.5 * sigma_t
+
+        int_fg_pts = as_points3d(int_pts[t_int <= cutoff])
+        all_valid = pts_all[hit_mask]
+        t_all = np.linalg.norm(all_valid - view.center[None, :], axis=1)
+        fg_mask = t_all <= cutoff
+        pts_valid = as_points3d(all_valid[fg_mask] if bool(fg_mask.any()) else int_pts)
+        centroid_src = int_fg_pts if len(int_fg_pts) >= 1 else pts_valid
+    else:
+        pts_valid = as_points3d(pts_all[hit_mask])
+        centroid_src = pts_valid
+
+    if engine.project_frame.has_offset():
+        pts_valid = engine.project_frame.to_utm_xyz(pts_valid)
+        centroid_src = engine.project_frame.to_utm_xyz(centroid_src)
+    centroid: Vec3 = np.asarray(np.median(centroid_src, axis=0), dtype=np.float64)
+    footprint = compute_convex_hull_2d(pts_valid[:, :2], buffer_radius=0.5)
+    return centroid, footprint, pts_valid, True
 
 
 # ---------------------------------------------------------------------------
