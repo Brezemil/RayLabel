@@ -33,7 +33,7 @@ import math
 
 import numpy as np
 
-from raylabel.types import BoolMask, Points2D, as_points2d
+from raylabel.types import BoolMask, Float64Array, Points2D, Points3D, as_points2d, as_points3d
 
 
 def densify_ring(ring: Points2D, step_px: float) -> Points2D:
@@ -183,3 +183,80 @@ def clip_ring_to_rect(
     from raylabel._typed.shapes import clip_ring as _typed_clip_ring
 
     return _typed_clip_ring(ring, (xmin, ymin, xmax, ymax), min_area=min_area)
+
+
+def points_in_ring(points: Points2D, ring: Points2D) -> BoolMask:
+    """Vectorized even-odd point-in-polygon test against an implicitly closed 2D ring.
+
+    Args:
+        points: (M, 2) query coordinates.
+        ring: (N, 2) polygon vertex coordinates (implicitly closed).
+
+    Returns:
+        (M,) boolean mask indicating whether each query point lies inside ``ring``.
+    """
+    pts = as_points2d(points)
+    poly = as_points2d(ring)
+    m = len(pts)
+    if m == 0 or len(poly) < 3:
+        return np.zeros(m, dtype=np.bool_)
+
+    nxt = np.roll(poly, -1, axis=0)
+    px = pts[:, 0:1]
+    py = pts[:, 1:2]
+    x1 = poly[:, 0][None, :]
+    y1 = poly[:, 1][None, :]
+    x2 = nxt[:, 0][None, :]
+    y2 = nxt[:, 1][None, :]
+
+    cond_y = (y1 > py) != (y2 > py)
+    dy = y2 - y1
+    safe_dy = np.where(np.abs(dy) > 0.0, dy, 1.0)
+    x_intersect = x1 + (py - y1) * (x2 - x1) / safe_dy
+    crossings = cond_y & (px < x_intersect)
+    inside = (np.count_nonzero(crossings, axis=1) % 2) == 1
+    return np.asarray(inside, dtype=np.bool_)
+
+
+def clip_polygon_3d_near_plane(pts_cam: Points3D, z_near: float = 1e-3) -> Points3D:
+    """Clip a 3D polygon ring in camera space against the near plane ``z >= z_near``.
+
+    Uses Sutherland-Hodgman clipping against the half-space ``z >= z_near`` and linearly
+    interpolates crossing edges onto ``z = z_near``.
+
+    Args:
+        pts_cam: (N, 3) polygon vertex coordinates in camera space.
+        z_near: Positive near-plane depth threshold.
+
+    Returns:
+        (K, 3) clipped 3D polygon vertices in camera space (empty if completely behind).
+    """
+    pts = as_points3d(pts_cam)
+    if len(pts) == 0:
+        return np.empty((0, 3), dtype=np.float64)
+
+    clipped: list[Float64Array] = []
+    prev = pts[-1]
+    prev_in = bool(prev[2] >= z_near)
+    for curr in pts:
+        curr_in = bool(curr[2] >= z_near)
+        if curr_in:
+            if not prev_in:
+                dz = float(curr[2] - prev[2])
+                t = (z_near - float(prev[2])) / dz if abs(dz) > 1e-12 else 0.0
+                inter = prev + t * (curr - prev)
+                inter[2] = z_near
+                clipped.append(inter)
+            clipped.append(curr)
+        elif prev_in:
+            dz = float(curr[2] - prev[2])
+            t = (z_near - float(prev[2])) / dz if abs(dz) > 1e-12 else 0.0
+            inter = prev + t * (curr - prev)
+            inter[2] = z_near
+            clipped.append(inter)
+        prev = curr
+        prev_in = curr_in
+
+    if not clipped:
+        return np.empty((0, 3), dtype=np.float64)
+    return as_points3d(np.stack(clipped, axis=0))

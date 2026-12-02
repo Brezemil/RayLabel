@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from PIL import Image
 
 from raylabel._typed.odm import ProjectFrame, load_reconstruction, resolve_odm_paths
@@ -33,7 +35,7 @@ from raylabel.annotation.sidecar import (
     sync_save_sidecar,
 )
 from raylabel.camera import View
-from raylabel.geometry import densify_ring
+from raylabel.geometry import clip_polygon_3d_near_plane, densify_ring, points_in_ring
 from raylabel.types import (
     BoolMask,
     Float64Array,
@@ -76,11 +78,14 @@ class PropagationConfig:
     rectify_min_corr: float = 0.25
     images_dir: Path | None = None
 
-    def resolve_occlusion_eps(self, scene_diagonal: float) -> float:
-        """Return explicit occlusion margin or scale relative to scene bounding diagonal."""
+    def resolve_occlusion_eps(self, scene_diagonal: float, ray_dist: float | None = None) -> float:
+        """Return explicit occlusion margin or bounded margin relative to scene and ray depth."""
         if self.occlusion_eps is not None:
             return self.occlusion_eps
-        return max(1e-3, float(scene_diagonal) * self.occlusion_eps_scale)
+        diag_eps = min(0.15, float(scene_diagonal) * self.occlusion_eps_scale)
+        if ray_dist is not None:
+            return max(1e-3, diag_eps, 2e-3 * float(ray_dist))
+        return max(1e-3, diag_eps)
 
 
 class RaycastingEngine:
@@ -220,10 +225,20 @@ class RaycastingEngine:
                 self.scene.cast_rays(origins, direction),
                 dtype=np.float64,
             ).reshape(-1)
-            base_eps = self.config.resolve_occlusion_eps(self.scene.diagonal)
-            eps = max(base_eps, extra_occlusion_tol)
+            if self.config.occlusion_eps is not None:
+                eps_arr: Float64Array = np.full(
+                    len(dist),
+                    max(self.config.occlusion_eps, extra_occlusion_tol),
+                    dtype=np.float64,
+                )
+            else:
+                base_eps = max(
+                    self.config.resolve_occlusion_eps(self.scene.diagonal),
+                    extra_occlusion_tol,
+                )
+                eps_arr = np.asarray(np.maximum(base_eps, 2e-3 * dist), dtype=np.float64)
             unoccluded_cand: BoolMask = np.asarray(
-                ~np.isfinite(t_rev) | (t_rev >= dist - eps),
+                ~np.isfinite(t_rev) | (t_rev <= 0.0) | (t_rev >= dist - eps_arr),
                 dtype=np.bool_,
             )
             unoccluded: BoolMask = np.zeros(n, dtype=np.bool_)
@@ -231,6 +246,61 @@ class RaycastingEngine:
             visible = in_bounds & unoccluded
 
         return uv, visible, in_front
+
+    def _test_reverse_occlusion(
+        self,
+        target: View,
+        pts_3d: Points3D,
+        in_front: BoolMask,
+        *,
+        clamped_mask: BoolMask | None = None,
+        fg_anchor_3d: Float64Array | None = None,
+        self_occ_radius: float = 0.0,
+    ) -> BoolMask:
+        """Test reverse line-of-sight occlusion with object-aware clamped-ray self-occlusion."""
+        n = len(pts_3d)
+        unoccluded: BoolMask = np.zeros(n, dtype=np.bool_)
+        if not bool(in_front.any()):
+            return unoccluded
+
+        cand_pts = pts_3d[in_front]
+        o_target = target.center
+        vec = cand_pts - o_target[None, :]
+        dist = np.asarray(np.linalg.norm(vec, axis=1), dtype=np.float64)
+        direction = vec / np.maximum(dist[:, None], 1e-12)
+        origins = np.broadcast_to(o_target, cand_pts.shape).copy()
+        t_rev = np.asarray(
+            self.scene.cast_rays(origins, direction),
+            dtype=np.float64,
+        ).reshape(-1)
+
+        if self.config.occlusion_eps is not None:
+            eps_arr: Float64Array = np.full(len(dist), self.config.occlusion_eps, dtype=np.float64)
+        else:
+            base_eps = self.config.resolve_occlusion_eps(self.scene.diagonal)
+            eps_arr = np.asarray(np.maximum(base_eps, 2e-3 * dist), dtype=np.float64)
+
+        unocc: BoolMask = np.asarray(
+            ~np.isfinite(t_rev) | (t_rev <= 0.0) | (t_rev >= dist - eps_arr),
+            dtype=np.bool_,
+        )
+
+        if fg_anchor_3d is not None and self_occ_radius > 0.0 and clamped_mask is not None:
+            clamped_cand = clamped_mask[in_front]
+            check_idx = np.flatnonzero(clamped_cand & (~unocc))
+            if len(check_idx) > 0:
+                hit_pts = origins[check_idx] + t_rev[check_idx, None] * direction[check_idx]
+                dist_to_anchor = np.asarray(
+                    np.linalg.norm(hit_pts - fg_anchor_3d[None, :], axis=1),
+                    dtype=np.float64,
+                )
+                self_occ = (dist_to_anchor <= self_occ_radius) & (
+                    t_rev[check_idx] >= dist[check_idx] - 1.5 * self_occ_radius
+                )
+                unocc[check_idx[self_occ]] = True
+
+        unoccluded[in_front] = unocc
+        return unoccluded
 
     def _resolve_scene_z_max(self) -> float:
         """Determine highest elevation (z_max) from scene bounds or camera positions."""
@@ -265,12 +335,41 @@ class RaycastingEngine:
         densified_uv: Points2D,
     ) -> tuple[Points3D, BoolMask, Float64Array | None]:
         """Cast perimeter rays with interior depth-core and local tangent-plane clamping."""
-        points_3d, hit = self.raycast_pixels(source_view, densified_uv)
-        if self.config.rectify_mode == "none" or len(densified_uv) == 0:
-            return points_3d, hit, None
+        points_3d, hit, fg_anchor, _, _ = self._raycast_polygon_depth_core_detailed(
+            source_view, ring_uv, densified_uv
+        )
+        return points_3d, hit, fg_anchor
 
-        if len(ring_uv) == 0:
-            return points_3d, hit, None
+    def _raycast_polygon_depth_core_detailed(
+        self,
+        source_view: View,
+        ring_uv: Points2D,
+        densified_uv: Points2D,
+    ) -> tuple[Points3D, BoolMask, Float64Array | None, BoolMask, Float64Array | None]:
+        """Cast perimeter rays with interior depth-core, tangent-plane clamping, and clamp mask."""
+        pts_uv = as_points2d(densified_uv)
+        n_pts = len(pts_uv)
+        if n_pts == 0:
+            return (
+                np.empty((0, 3), dtype=np.float64),
+                np.empty(0, dtype=np.bool_),
+                None,
+                np.empty(0, dtype=np.bool_),
+                None,
+            )
+
+        origins_p, dirs_p = source_view.pixel_rays(pts_uv)
+        t_p_raw = self.scene.cast_rays(origins_p, dirs_p)
+        t_p_flat = np.asarray(t_p_raw, dtype=np.float64).reshape(-1)
+        hit: BoolMask = np.asarray(np.isfinite(t_p_flat) & (t_p_flat > 0.0), dtype=np.bool_)
+
+        points_3d = np.full((n_pts, 3), np.nan, dtype=np.float64)
+        if bool(hit.any()):
+            points_3d[hit] = origins_p[hit] + t_p_flat[hit, None] * dirs_p[hit]
+
+        clamped_mask: BoolMask = np.zeros(n_pts, dtype=np.bool_)
+        if self.config.rectify_mode == "none" or len(ring_uv) == 0:
+            return points_3d, hit, None, clamped_mask, None
 
         u_min = float(np.min(ring_uv[:, 0]))
         v_min = float(np.min(ring_uv[:, 1]))
@@ -290,28 +389,37 @@ class RaycastingEngine:
             np.column_stack([uu_flat, vv_flat]), dtype=np.float64
         )
 
+        in_ring = points_in_ring(core_uv, ring_uv)
+        if int(np.count_nonzero(in_ring)) >= 3:
+            core_uv = core_uv[in_ring]
+        else:
+            centroid: Points2D = np.asarray(
+                np.mean(ring_uv, axis=0, keepdims=True), dtype=np.float64
+            )
+            core_uv = np.ascontiguousarray(np.vstack([centroid, core_uv]), dtype=np.float64)
+
         origins_c, dirs_c = source_view.pixel_rays(core_uv)
         t_c_raw = self.scene.cast_rays(origins_c, dirs_c)
         t_c = np.asarray(t_c_raw, dtype=np.float64).reshape(-1)
         valid_c: BoolMask = np.asarray(np.isfinite(t_c) & (t_c > 0.0), dtype=np.bool_)
 
-        origins_p, dirs_p = source_view.pixel_rays(densified_uv)
-        t_p = np.full(len(densified_uv), np.inf, dtype=np.float64)
-        if bool(hit.any()):
-            t_p[hit] = np.linalg.norm(points_3d[hit] - origins_p[hit], axis=1)
+        t_p = np.where(hit, t_p_flat, np.inf)
 
         if int(np.count_nonzero(valid_c)) >= 3:
             t_valid = t_c[valid_c]
-            pts_valid = origins_c[valid_c] + t_c[valid_c, None] * dirs_c[valid_c]
+            origins_valid = origins_c[valid_c]
+            dirs_valid = dirs_c[valid_c]
+            pts_valid = origins_valid + t_valid[:, None] * dirs_valid
         else:
-            valid_p = np.isfinite(t_p) & (t_p > 0.0)
-            if int(np.count_nonzero(valid_p)) < 3:
-                return points_3d, hit, None
-            t_valid = t_p[valid_p]
-            pts_valid = points_3d[valid_p]
+            if int(np.count_nonzero(hit)) < 3:
+                return points_3d, hit, None, clamped_mask, None
+            t_valid = t_p_flat[hit]
+            origins_valid = origins_p[hit]
+            dirs_valid = dirs_p[hit]
+            pts_valid = points_3d[hit]
 
         if len(t_valid) < 3:
-            return points_3d, hit, None
+            return points_3d, hit, None, clamped_mask, None
 
         t_fg = float(np.percentile(t_valid, 25.0))
         p60 = float(np.percentile(t_valid, 60.0))
@@ -320,11 +428,12 @@ class RaycastingEngine:
             mask_fg = np.ones(len(t_valid), dtype=np.bool_)
 
         pts_fg = pts_valid[mask_fg]
-        pts_fg_t = t_valid[mask_fg]
+        origins_fg = origins_valid[mask_fg]
+        dirs_fg = dirs_valid[mask_fg]
+        t_fg_pts = t_valid[mask_fg]
 
+        pts_fg_mean = np.asarray(np.mean(pts_fg, axis=0), dtype=np.float64)
         fg_anchor = np.asarray(np.median(pts_fg, axis=0), dtype=np.float64)
-        mad = float(np.median(np.abs(pts_fg_t - np.median(pts_fg_t))))
-        sigma_t = max(0.25, 1.4826 * mad, 0.02 * t_fg)
 
         d_center_unnorm = fg_anchor - source_view.center
         norm_c = float(np.linalg.norm(d_center_unnorm))
@@ -333,7 +442,7 @@ class RaycastingEngine:
         n_plane = n_reg
 
         if len(pts_fg) >= 3:
-            centered = pts_fg - fg_anchor[None, :]
+            centered = pts_fg - pts_fg_mean[None, :]
             _, _, vh_raw = np.linalg.svd(centered, full_matrices=False)
             vh: Float64Array = np.asarray(vh_raw, dtype=np.float64)
             n_svd: Float64Array = np.asarray(vh[-1], dtype=np.float64)
@@ -344,23 +453,47 @@ class RaycastingEngine:
                 n_svd = -n_svd
             dot_val = float(np.dot(n_svd, d_center))
             if abs(dot_val) >= 0.35:
-                blend: Float64Array = np.asarray(0.5 * n_svd + 0.5 * n_reg, dtype=np.float64)
+                blend: Float64Array = np.asarray(0.85 * n_svd + 0.15 * n_reg, dtype=np.float64)
                 blend_norm = float(np.linalg.norm(blend))
                 if blend_norm > 1e-12:
                     n_plane = blend / blend_norm
 
-        for i in range(len(densified_uv)):
-            if not hit[i] or t_p[i] > t_fg + 2.0 * sigma_t or t_p[i] < t_fg - 3.0 * sigma_t:
-                denom = float(np.dot(dirs_p[i], n_plane))
-                if abs(denom) > 1e-6:
-                    t_plane = float(np.dot(fg_anchor - origins_p[i], n_plane) / denom)
-                    t_clamped = float(np.clip(t_plane, 0.5 * t_fg, 1.5 * t_fg))
-                else:
-                    t_clamped = t_fg
+        denom_fg = np.asarray(dirs_fg @ n_plane, dtype=np.float64)
+        valid_denom = np.abs(denom_fg) > 1e-6
+        if bool(np.any(valid_denom)):
+            num_fg = np.asarray(
+                (pts_fg_mean[None, :] - origins_fg[valid_denom]) @ n_plane, dtype=np.float64
+            )
+            t_plane_fg = num_fg / denom_fg[valid_denom]
+            mad_res = float(np.median(np.abs(t_fg_pts[valid_denom] - t_plane_fg)))
+        else:
+            mad_res = 0.0
+        sigma_plane = max(0.25, 1.4826 * mad_res, 0.02 * t_fg)
+
+        for i in range(n_pts):
+            denom = float(np.dot(dirs_p[i], n_plane))
+            if abs(denom) > 1e-6:
+                t_plane_i = float(np.dot(pts_fg_mean - origins_p[i], n_plane) / denom)
+                should_clamp = (
+                    (not hit[i])
+                    or (t_p[i] > t_plane_i + 2.0 * sigma_plane)
+                    or (t_p[i] < t_plane_i - 3.0 * sigma_plane)
+                )
+                t_clamped = float(np.clip(t_plane_i, 0.5 * t_fg, 1.5 * t_fg))
+            else:
+                should_clamp = (
+                    (not hit[i])
+                    or (t_p[i] > t_fg + 2.0 * sigma_plane)
+                    or (t_p[i] < t_fg - 3.0 * sigma_plane)
+                )
+                t_clamped = t_fg
+
+            if should_clamp:
                 points_3d[i] = origins_p[i] + t_clamped * dirs_p[i]
                 hit[i] = True
+                clamped_mask[i] = True
 
-        return points_3d, hit, fg_anchor
+        return points_3d, hit, fg_anchor, clamped_mask, n_plane
 
     def _load_gray_image(self, image_path: Path) -> Float64Array | None:
         """Load an image file as 2D float64 grayscale array in range [0, 1] with LRU-16 cache."""
@@ -380,6 +513,96 @@ class RaycastingEngine:
         except Exception:
             return None
 
+    def _warp_template_tangent_plane(
+        self,
+        *,
+        img_s: Float64Array,
+        source_view: View,
+        target_view: View,
+        fg_anchor_3d: Float64Array,
+        plane_normal: Float64Array | None,
+        tw: int,
+        th: int,
+        tx0: int,
+        ty0: int,
+        tw_s: int,
+        th_s: int,
+        scale: float,
+    ) -> Float64Array | None:
+        """Build an orientation-aligned source template via tangent-plane affine warp."""
+        if plane_normal is not None and float(np.linalg.norm(plane_normal)) > 1e-9:
+            n = np.asarray(plane_normal / float(np.linalg.norm(plane_normal)), dtype=np.float64)
+        else:
+            v_ray = fg_anchor_3d - source_view.center
+            nv = float(np.linalg.norm(v_ray))
+            if nv <= 1e-12:
+                return None
+            n = np.asarray(-v_ray / nv, dtype=np.float64)
+
+        aux = (
+            np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            if abs(float(n[0])) < 0.9
+            else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        )
+        e1: Float64Array = np.asarray(np.cross(n, aux), dtype=np.float64)
+        norm_e1 = float(np.linalg.norm(e1))
+        if norm_e1 <= 1e-12:
+            return None
+        e1 = e1 / norm_e1
+        e2: Float64Array = np.asarray(np.cross(n, e1), dtype=np.float64)
+        norm_e2 = float(np.linalg.norm(e2))
+        if norm_e2 <= 1e-12:
+            return None
+        e2 = e2 / norm_e2
+
+        dist_s = float(np.linalg.norm(fg_anchor_3d - source_view.center))
+        fx_raw: Any = getattr(source_view.intrinsics, "fx", None)
+        fx_est = float(fx_raw) if isinstance(fx_raw, (int, float)) else float(source_view.width)
+        delta = max(1e-3, 0.5 * dist_s / max(1.0, fx_est) * float(max(tw, th)))
+
+        pts_basis: Points3D = np.ascontiguousarray(
+            np.stack(
+                [fg_anchor_3d, fg_anchor_3d + delta * e1, fg_anchor_3d + delta * e2],
+                axis=0,
+            ),
+            dtype=np.float64,
+        )
+        uv_s, ok_s = source_view.project(pts_basis)
+        uv_t, ok_t = target_view.project(pts_basis)
+        if not (bool(ok_s.all()) and bool(ok_t.all())):
+            return None
+
+        qx = (uv_t[:, 0] - float(tx0)) * scale
+        qy = (uv_t[:, 1] - float(ty0)) * scale
+        mat: Float64Array = np.asarray(
+            np.column_stack([qx, qy, np.ones(3, dtype=np.float64)]),
+            dtype=np.float64,
+        )
+        if abs(float(np.linalg.det(mat))) <= 1e-6 or float(np.linalg.cond(mat)) > 1e4:
+            return None
+
+        abc: Float64Array = np.asarray(np.linalg.solve(mat, uv_s[:, 0]), dtype=np.float64)
+        def_: Float64Array = np.asarray(np.linalg.solve(mat, uv_s[:, 1]), dtype=np.float64)
+        data = (
+            float(abc[0]),
+            float(abc[1]),
+            float(abc[2]),
+            float(def_[0]),
+            float(def_[1]),
+            float(def_[2]),
+        )
+        img_s_u8 = (np.clip(img_s, 0.0, 1.0) * 255.0).astype(np.uint8)
+        warped_pil = Image.fromarray(img_s_u8).transform(
+            (tw_s, th_s),
+            Image.Transform.AFFINE,
+            data=data,
+            resample=Image.Resampling.BILINEAR,
+        )
+        tmpl: Float64Array = np.asarray(warped_pil, dtype=np.float64) / 255.0
+        if float(np.var(tmpl)) < 1e-6:
+            return None
+        return tmpl
+
     def _refine_points_with_patch_matching(
         self,
         source_image_name: str,
@@ -388,8 +611,13 @@ class RaycastingEngine:
         target_points: Points2D,
         target_width: int,
         target_height: int,
+        *,
+        source_view: View | None = None,
+        target_view: View | None = None,
+        fg_anchor_3d: Float64Array | None = None,
+        plane_normal: Float64Array | None = None,
     ) -> tuple[Points2D, tuple[float, float]]:
-        """Refine target points via normalized cross-correlation visual patch alignment."""
+        """Refine target points via tangent-plane aligned, vectorized ZNCC patch matching."""
         if self.config.images_dir is None or len(target_points) < 2 or len(source_ring_uv) < 2:
             return target_points, (0.0, 0.0)
 
@@ -449,11 +677,29 @@ class RaycastingEngine:
             tw_s = tw
             th_s = th
 
-        src_patch_u8 = (np.clip(src_patch, 0.0, 1.0) * 255.0).astype(np.uint8)
-        tmpl_pil = Image.fromarray(src_patch_u8).resize(
-            (tw_s, th_s), resample=Image.Resampling.BILINEAR
-        )
-        tmpl = np.asarray(tmpl_pil, dtype=np.float64) / 255.0
+        tmpl: Float64Array | None = None
+        if source_view is not None and target_view is not None and fg_anchor_3d is not None:
+            tmpl = self._warp_template_tangent_plane(
+                img_s=img_s,
+                source_view=source_view,
+                target_view=target_view,
+                fg_anchor_3d=fg_anchor_3d,
+                plane_normal=plane_normal,
+                tw=tw,
+                th=th,
+                tx0=tx0,
+                ty0=ty0,
+                tw_s=tw_s,
+                th_s=th_s,
+                scale=scale,
+            )
+
+        if tmpl is None:
+            src_patch_u8 = (np.clip(src_patch, 0.0, 1.0) * 255.0).astype(np.uint8)
+            tmpl_pil = Image.fromarray(src_patch_u8).resize(
+                (tw_s, th_s), resample=Image.Resampling.BILINEAR
+            )
+            tmpl = np.asarray(tmpl_pil, dtype=np.float64) / 255.0
 
         if float(np.var(tmpl)) < 1e-6:
             return target_points, (0.0, 0.0)
@@ -464,7 +710,7 @@ class RaycastingEngine:
             gy_s[1:-1, :] = 0.5 * (tmpl[2:, :] - tmpl[:-2, :])
         if tmpl.shape[1] > 1:
             gx_s[:, 1:-1] = 0.5 * (tmpl[:, 2:] - tmpl[:, :-2])
-        tmpl_g = np.hypot(gx_s, gy_s)
+        tmpl_g: Float64Array = np.asarray(np.hypot(gx_s, gy_s), dtype=np.float64)
 
         std_ti = float(np.std(tmpl))
         std_tg = float(np.std(tmpl_g))
@@ -473,8 +719,12 @@ class RaycastingEngine:
         if not has_ti and not has_tg:
             return target_points, (0.0, 0.0)
 
-        norm_ti = (tmpl - np.mean(tmpl)) / (std_ti if has_ti else 1.0)
-        norm_tg = (tmpl_g - np.mean(tmpl_g)) / (std_tg if has_tg else 1.0)
+        norm_ti: Float64Array = np.asarray(
+            (tmpl - float(np.mean(tmpl))) / (std_ti if has_ti else 1.0), dtype=np.float64
+        )
+        norm_tg: Float64Array = np.asarray(
+            (tmpl_g - float(np.mean(tmpl_g))) / (std_tg if has_tg else 1.0), dtype=np.float64
+        )
 
         radius = min(self.config.rectify_search_radius_px, max(16, int(max(tw, th) * 0.75)))
         radius_s = max(4, round(radius * scale)) if scale < 1.0 else radius
@@ -489,7 +739,7 @@ class RaycastingEngine:
             crop_w = max(4, round(crop.shape[1] * scale))
             crop_h = max(4, round(crop.shape[0] * scale))
             crop_pil = Image.fromarray((np.clip(crop, 0.0, 1.0) * 255.0).astype(np.uint8))
-            search_img = (
+            search_img: Float64Array = (
                 np.asarray(
                     crop_pil.resize((crop_w, crop_h), resample=Image.Resampling.BILINEAR),
                     dtype=np.float64,
@@ -503,107 +753,150 @@ class RaycastingEngine:
             base_x = float(tx0 - crop_x0)
             base_y = float(ty0 - crop_y0)
 
+        if search_img.shape[0] < th_s or search_img.shape[1] < tw_s:
+            return target_points, (0.0, 0.0)
+
         gy_c = np.zeros_like(search_img)
         gx_c = np.zeros_like(search_img)
         if search_img.shape[0] > 1:
             gy_c[1:-1, :] = 0.5 * (search_img[2:, :] - search_img[:-2, :])
         if search_img.shape[1] > 1:
             gx_c[:, 1:-1] = 0.5 * (search_img[:, 2:] - search_img[:, :-2])
-        grad_search = np.hypot(gx_c, gy_c)
+        grad_search: Float64Array = np.asarray(np.hypot(gx_c, gy_c), dtype=np.float64)
+
+        win_i: Float64Array = np.asarray(
+            sliding_window_view(search_img, (th_s, tw_s)), dtype=np.float64
+        )
+        win_g: Float64Array = np.asarray(
+            sliding_window_view(grad_search, (th_s, tw_s)), dtype=np.float64
+        )
+        h_win, w_win = win_i.shape[0], win_i.shape[1]
+        n_pix = float(th_s * tw_s)
+
+        mean_ci: Float64Array = np.asarray(np.mean(win_i, axis=(2, 3)), dtype=np.float64)
+        std_ci: Float64Array = np.asarray(np.std(win_i, axis=(2, 3)), dtype=np.float64)
+        mean_cg: Float64Array = np.asarray(np.mean(win_g, axis=(2, 3)), dtype=np.float64)
+        std_cg: Float64Array = np.asarray(np.std(win_g, axis=(2, 3)), dtype=np.float64)
+
+        has_ci: BoolMask = np.asarray(std_ci > 1e-6, dtype=np.bool_)
+        has_cg: BoolMask = np.asarray(std_cg > 1e-6, dtype=np.bool_)
+
+        dot_i: Float64Array = np.asarray(
+            np.einsum("ijkl,kl->ij", win_i, norm_ti) / n_pix, dtype=np.float64
+        )
+        dot_g: Float64Array = np.asarray(
+            np.einsum("ijkl,kl->ij", win_g, norm_tg) / n_pix, dtype=np.float64
+        )
+        mean_norm_ti = float(np.mean(norm_ti))
+        mean_norm_tg = float(np.mean(norm_tg))
+
+        c_i: Float64Array = np.asarray(
+            np.where(
+                has_ci,
+                (dot_i - mean_ci * mean_norm_ti) / np.where(has_ci, std_ci, 1.0),
+                0.0,
+            ),
+            dtype=np.float64,
+        )
+        c_g: Float64Array = np.asarray(
+            np.where(
+                has_cg,
+                (dot_g - mean_cg * mean_norm_tg) / np.where(has_cg, std_cg, 1.0),
+                0.0,
+            ),
+            dtype=np.float64,
+        )
+
+        both = has_ti & has_tg & has_ci & has_cg
+        only_i = has_ti & has_ci & (~both)
+        only_g = has_tg & has_cg & (~both)
+        valid_win = both | only_i | only_g
+
+        raw_corr: Float64Array = np.full((h_win, w_win), -1.0, dtype=np.float64)
+        raw_corr = np.asarray(np.where(both, 0.5 * c_i + 0.5 * c_g, raw_corr), dtype=np.float64)
+        raw_corr = np.asarray(np.where(only_i, c_i, raw_corr), dtype=np.float64)
+        raw_corr = np.asarray(np.where(only_g, c_g, raw_corr), dtype=np.float64)
 
         zero_shift_score = -1.0
         x0_0 = round(base_x)
         y0_0 = round(base_y)
-        if (
-            x0_0 >= 0
-            and y0_0 >= 0
-            and x0_0 + tw_s <= search_img.shape[1]
-            and y0_0 + th_s <= search_img.shape[0]
-        ):
-            cand_i0 = search_img[y0_0 : y0_0 + th_s, x0_0 : x0_0 + tw_s]
-            cand_g0 = grad_search[y0_0 : y0_0 + th_s, x0_0 : x0_0 + tw_s]
-            std_ci0 = float(np.std(cand_i0))
-            std_cg0 = float(np.std(cand_g0))
-            has_ci0 = std_ci0 > 1e-6
-            has_cg0 = std_cg0 > 1e-6
-            c_i0 = (
-                float(np.mean(norm_ti * ((cand_i0 - np.mean(cand_i0)) / std_ci0)))
-                if (has_ti and has_ci0)
-                else 0.0
-            )
-            c_g0 = (
-                float(np.mean(norm_tg * ((cand_g0 - np.mean(cand_g0)) / std_cg0)))
-                if (has_tg and has_cg0)
-                else 0.0
-            )
-            if has_ti and has_tg and has_ci0 and has_cg0:
-                zero_shift_score = 0.5 * c_i0 + 0.5 * c_g0
-            elif has_ti and has_ci0:
-                zero_shift_score = c_i0
-            elif has_tg and has_cg0:
-                zero_shift_score = c_g0
+        if 0 <= x0_0 < w_win and 0 <= y0_0 < h_win and bool(valid_win[y0_0, x0_0]):
+            zero_shift_score = float(raw_corr[y0_0, x0_0])
 
-        best_score = -1.0
-        best_du = 0.0
-        best_dv = 0.0
+        cx_idx: Float64Array = np.arange(w_win, dtype=np.float64)[None, :]
+        cy_idx: Float64Array = np.arange(h_win, dtype=np.float64)[:, None]
+        du_s_grid: Float64Array = np.asarray(cx_idx - base_x, dtype=np.float64)
+        dv_s_grid: Float64Array = np.asarray(cy_idx - base_y, dtype=np.float64)
+        du_orig_grid: Float64Array = np.asarray(du_s_grid / scale, dtype=np.float64)
+        dv_orig_grid: Float64Array = np.asarray(dv_s_grid / scale, dtype=np.float64)
 
-        for dv_s in range(-radius_s, radius_s + 1):
-            for du_s in range(-radius_s, radius_s + 1):
-                cx = round(base_x + du_s)
-                cy = round(base_y + dv_s)
-                if (
-                    cx < 0
-                    or cy < 0
-                    or cx + tw_s > search_img.shape[1]
-                    or cy + th_s > search_img.shape[0]
-                ):
-                    continue
-                cand_i = search_img[cy : cy + th_s, cx : cx + tw_s]
-                cand_g = grad_search[cy : cy + th_s, cx : cx + tw_s]
-                std_ci = float(np.std(cand_i))
-                std_cg = float(np.std(cand_g))
-                has_ci = std_ci > 1e-6
-                has_cg = std_cg > 1e-6
-                if not has_ci and not has_cg:
-                    continue
-                c_i = (
-                    float(np.mean(norm_ti * ((cand_i - np.mean(cand_i)) / std_ci)))
-                    if (has_ti and has_ci)
-                    else 0.0
+        dist_sq: Float64Array = np.asarray(du_orig_grid**2 + dv_orig_grid**2, dtype=np.float64)
+        if source_view is not None and target_view is not None and fg_anchor_3d is not None:
+            d_src_vec = fg_anchor_3d - source_view.center
+            d_src_norm = float(np.linalg.norm(d_src_vec))
+            if d_src_norm > 1e-12:
+                d_src = d_src_vec / d_src_norm
+                epi_pts: Points3D = np.ascontiguousarray(
+                    np.stack([fg_anchor_3d, fg_anchor_3d + 0.1 * d_src], axis=0),
+                    dtype=np.float64,
                 )
-                c_g = (
-                    float(np.mean(norm_tg * ((cand_g - np.mean(cand_g)) / std_cg)))
-                    if (has_tg and has_cg)
-                    else 0.0
-                )
-                if has_ti and has_tg and has_ci and has_cg:
-                    raw_corr = 0.5 * c_i + 0.5 * c_g
-                elif has_ti and has_ci:
-                    raw_corr = c_i
-                elif has_tg and has_cg:
-                    raw_corr = c_g
-                else:
-                    continue
+                uv_epi, ok_epi = target_view.project(epi_pts)
+                if bool(ok_epi.all()):
+                    epi_diff: Float64Array = np.asarray(uv_epi[1] - uv_epi[0], dtype=np.float64)
+                    epi_len = math.hypot(float(epi_diff[0]), float(epi_diff[1]))
+                    if epi_len > 1e-6:
+                        e_epi = epi_diff / epi_len
+                        d_par = du_orig_grid * float(e_epi[0]) + dv_orig_grid * float(e_epi[1])
+                        d_perp = -du_orig_grid * float(e_epi[1]) + dv_orig_grid * float(e_epi[0])
+                        dist_sq = np.asarray(d_par**2 + 1.5 * (d_perp**2), dtype=np.float64)
 
-                du_orig = float(du_s / scale)
-                dv_orig = float(dv_s / scale)
-                dist_sq = du_orig**2 + dv_orig**2
-                prior = float(np.exp(-0.15 * dist_sq / max(1.0, float(radius**2))))
-                score = raw_corr * prior
-                if score > best_score:
-                    best_score = score
-                    best_du = du_orig
-                    best_dv = dv_orig
+        prior_grid: Float64Array = np.asarray(
+            np.exp(-0.15 * dist_sq / max(1.0, float(radius**2))), dtype=np.float64
+        )
+        in_rad = (np.abs(du_s_grid) <= float(radius_s) + 0.5) & (
+            np.abs(dv_s_grid) <= float(radius_s) + 0.5
+        )
+        score_grid: Float64Array = np.asarray(
+            np.where(valid_win & in_rad, raw_corr * prior_grid, -2.0),
+            dtype=np.float64,
+        )
+
+        flat_best = int(np.argmax(score_grid))
+        by, bx = divmod(flat_best, w_win)
+        best_score = float(score_grid[by, bx])
 
         if best_score >= self.config.rectify_min_corr and best_score > zero_shift_score + 0.02:
-            best_du_round = float(round(best_du))
-            best_dv_round = float(round(best_dv))
-            shifted = target_points + np.array([best_du_round, best_dv_round], dtype=np.float64)
+            dx_sub = 0.0
+            dy_sub = 0.0
+            if (
+                0 < bx < w_win - 1
+                and float(score_grid[by, bx - 1]) > -1.5
+                and float(score_grid[by, bx + 1]) > -1.5
+            ):
+                s_minus = float(score_grid[by, bx - 1])
+                s_plus = float(score_grid[by, bx + 1])
+                denom_x = s_minus - 2.0 * best_score + s_plus
+                if denom_x < -1e-9:
+                    dx_sub = float(np.clip(0.5 * (s_minus - s_plus) / denom_x, -0.5, 0.5))
+            if (
+                0 < by < h_win - 1
+                and float(score_grid[by - 1, bx]) > -1.5
+                and float(score_grid[by + 1, bx]) > -1.5
+            ):
+                s_minus = float(score_grid[by - 1, bx])
+                s_plus = float(score_grid[by + 1, bx])
+                denom_y = s_minus - 2.0 * best_score + s_plus
+                if denom_y < -1e-9:
+                    dy_sub = float(np.clip(0.5 * (s_minus - s_plus) / denom_y, -0.5, 0.5))
+
+            best_du = (float(bx) - base_x + dx_sub) / scale
+            best_dv = (float(by) - base_y + dy_sub) / scale
+            shifted = target_points + np.array([best_du, best_dv], dtype=np.float64)
             shifted[:, 0] = np.clip(shifted[:, 0], 0.0, float(target_width))
             shifted[:, 1] = np.clip(shifted[:, 1], 0.0, float(target_height))
             if len(target_points) == 2:
                 shifted = ring_to_bbox_points(shifted)
-            return shifted, (best_du_round, best_dv_round)
+            return shifted, (best_du, best_dv)
 
         return target_points, (0.0, 0.0)
 
@@ -616,42 +909,75 @@ class RaycastingEngine:
         fg_anchor_3d: Float64Array | None = None,
         source_view: View | None = None,
         source_ring_uv: Points2D | None = None,
+        clamped_mask: BoolMask | None = None,
+        plane_normal: Float64Array | None = None,
+        target_views: set[str] | None = None,
     ) -> dict[str, list[PolygonShape]]:
         gid = polygon.group_id
         link_id = polygon.link_id
         results: dict[str, list[PolygonShape]] = {}
         is_bbox = bool(polygon.shape_type == "rectangle" or len(polygon.points) == 2)
 
-        extra_tol = 0.0
+        self_occ_radius = 0.0
         if (
             self.config.rectify_mode in ("depth", "depth+patch")
             and fg_anchor_3d is not None
             and len(pts_3d) > 0
         ):
-            r_obj = float(
+            self_occ_radius = float(
                 np.percentile(np.linalg.norm(pts_3d - fg_anchor_3d[None, :], axis=1), 75.0)
             )
-            extra_tol = 1.5 * r_obj
 
         for target_name, target_view in self.views.items():
             if skip_view is not None and target_name == skip_view:
                 continue
-
-            uv_all, visible, in_front = self.project_and_test_visibility(
-                target_view, pts_3d, extra_occlusion_tol=extra_tol
-            )
-            if int(np.count_nonzero(visible)) < 3:
+            if target_views is not None and target_name not in target_views:
                 continue
 
+            pts_cam = target_view.cam_from_world(pts_3d)
+            if bool(np.any(pts_cam[:, 2] <= 1e-3)):
+                if bool(np.all(pts_cam[:, 2] <= 1e-3)):
+                    continue
+                pts_cam_clipped = clip_polygon_3d_near_plane(pts_cam, z_near=1e-3)
+                if len(pts_cam_clipped) < 3:
+                    continue
+                pts_eff = target_view.world_from_cam(pts_cam_clipped)
+                clamped_eff: BoolMask | None = None
+            else:
+                pts_eff = pts_3d
+                clamped_eff = clamped_mask
+
+            uv_all, in_front = target_view.project(pts_eff)
             if int(np.count_nonzero(in_front)) < 3:
                 continue
-            ref_area = ring_area(uv_all[in_front])
+
+            uv_front = uv_all[in_front]
+            if (
+                float(np.max(uv_front[:, 0])) < 0.0
+                or float(np.min(uv_front[:, 0])) > float(target_view.width)
+                or float(np.max(uv_front[:, 1])) < 0.0
+                or float(np.min(uv_front[:, 1])) > float(target_view.height)
+            ):
+                continue
+
+            unoccluded = self._test_reverse_occlusion(
+                target_view,
+                pts_eff,
+                in_front,
+                clamped_mask=clamped_eff,
+                fg_anchor_3d=fg_anchor_3d,
+                self_occ_radius=self_occ_radius,
+            )
+            if int(np.count_nonzero(unoccluded)) < 3:
+                continue
+
+            ref_area = ring_area(uv_front)
             if ref_area <= 0.0:
                 continue
 
-            uv_vis = uv_all[visible]
+            uv_unocc = uv_all[unoccluded]
             bbox = (0.0, 0.0, float(target_view.width), float(target_view.height))
-            consolidated_ring, vis_area = consolidate_clipped_ring(uv_vis, bbox, min_area=1.0)
+            consolidated_ring, vis_area = consolidate_clipped_ring(uv_unocc, bbox, min_area=1.0)
             if consolidated_ring is None:
                 continue
 
@@ -682,6 +1008,10 @@ class RaycastingEngine:
                     target_points=pts_out,
                     target_width=target_view.width,
                     target_height=target_view.height,
+                    source_view=source_view,
+                    target_view=target_view,
+                    fg_anchor_3d=fg_anchor_3d,
+                    plane_normal=plane_normal,
                 )
 
             results[target_name] = [
@@ -703,8 +1033,9 @@ class RaycastingEngine:
         self,
         source_name: str,
         polygon: PolygonShape,
+        target_views: set[str] | None = None,
     ) -> dict[str, list[PolygonShape]]:
-        """Propagate a polygon from source view onto all other views via mesh raycasting."""
+        """Propagate a polygon from source view onto target views via mesh raycasting."""
         if source_name not in self.views:
             raise KeyError(f"Source view {source_name!r} not found in engine views.")
 
@@ -712,13 +1043,14 @@ class RaycastingEngine:
         densified = densify_ring(ring_uv, self.config.densify_step_px)
         source_view = self.views[source_name]
 
-        points_3d, hit, fg_anchor = self._raycast_polygon_depth_core(
-            source_view, ring_uv, densified
+        points_3d, hit, fg_anchor, clamped_mask, plane_normal = (
+            self._raycast_polygon_depth_core_detailed(source_view, ring_uv, densified)
         )
         if int(np.count_nonzero(hit)) < 3:
             return {}
 
         pts_3d = points_3d[hit]
+        clamped_3d = clamped_mask[hit]
 
         link_id = polygon.link_id if polygon.link_id else new_link_id()
         gid = polygon.group_id if polygon.group_id is not None else group_id_for_link(link_id)
@@ -733,6 +1065,9 @@ class RaycastingEngine:
             fg_anchor_3d=fg_anchor,
             source_view=source_view,
             source_ring_uv=ring_uv,
+            clamped_mask=clamped_3d,
+            plane_normal=plane_normal,
+            target_views=target_views,
         )
 
     def rectify_shape_on_target(
@@ -764,7 +1099,7 @@ class RaycastingEngine:
 
         try:
             if source_name is not None and source_name in self.views and source_poly is not None:
-                res = self.propagate_polygon(source_name, source_poly)
+                res = self.propagate_polygon(source_name, source_poly, target_views={target_name})
                 if target_name in res and len(res[target_name]) > 0:
                     new_poly = res[target_name][0]
                     new_poly.link_id = target_poly.link_id
@@ -777,83 +1112,78 @@ class RaycastingEngine:
                     dy = float(new_c[1] - orig_c[1])
                     return new_poly, (dx, dy)
 
-            # Fallback (when source_poly is not available or did not project to target_name):
-            if target_name in self.views:
+            # Fallback (when source_poly is absent or did not project to target_name):
+            if (
+                target_name in self.views
+                and eff_images_dir is not None
+                and eff_mode == "depth+patch"
+            ):
                 target_view = self.views[target_name]
-                ring_uv = target_poly.ring_points()
-                densified = densify_ring(ring_uv, self.config.densify_step_px)
-                points_3d, hit, _ = self._raycast_polygon_depth_core(
-                    target_view, ring_uv, densified
-                )
-                if int(np.count_nonzero(hit)) >= 3:
-                    pts_3d = points_3d[hit]
-                    uv_proj, in_front = target_view.project(pts_3d)
-                    if int(np.count_nonzero(in_front)) >= 3:
-                        is_bbox = bool(
-                            target_poly.shape_type == "rectangle" or len(target_poly.points) == 2
-                        )
+                tgt_path = eff_images_dir / Path(target_name).name
+                if not tgt_path.is_file():
+                    for ext in (".jpg", ".jpeg", ".png", ".JPG", ".JPEG", ".PNG"):
+                        cand = tgt_path.with_suffix(ext)
+                        if cand.is_file():
+                            tgt_path = cand
+                            break
+                img_t = self._load_gray_image(tgt_path)
+                if img_t is not None:
+                    is_bbox = bool(
+                        target_poly.shape_type == "rectangle" or len(target_poly.points) == 2
+                    )
+                    st_out: ShapeType = "rectangle" if is_bbox else "polygon"
+                    new_pts = target_poly.points.copy()
+                    snap_pts = bbox_to_ring_points(new_pts) if is_bbox else new_pts
+                    if len(snap_pts) == 0:
+                        return target_poly, (0.0, 0.0)
+
+                    gy_t = np.zeros_like(img_t)
+                    gx_t = np.zeros_like(img_t)
+                    if img_t.shape[0] > 1:
+                        gy_t[1:-1, :] = 0.5 * (img_t[2:, :] - img_t[:-2, :])
+                    if img_t.shape[1] > 1:
+                        gx_t[:, 1:-1] = 0.5 * (img_t[:, 2:] - img_t[:, :-2])
+                    grad_t = np.hypot(gx_t, gy_t)
+
+                    h_t, w_t = img_t.shape
+                    best_snap_du = 0.0
+                    best_snap_dv = 0.0
+                    best_grad_score = -1.0
+                    if (
+                        not np.any(snap_pts[:, 0] < 0)
+                        and not np.any(snap_pts[:, 0] >= w_t)
+                        and not np.any(snap_pts[:, 1] < 0)
+                        and not np.any(snap_pts[:, 1] >= h_t)
+                    ):
+                        cx0 = np.clip(np.round(snap_pts[:, 0]).astype(int), 0, w_t - 1)
+                        cy0 = np.clip(np.round(snap_pts[:, 1]).astype(int), 0, h_t - 1)
+                        best_grad_score = float(np.mean(grad_t[cy0, cx0]))
+
+                    for dv in range(-8, 9):
+                        for du in range(-8, 9):
+                            if du == 0 and dv == 0:
+                                continue
+                            sp = snap_pts + np.array([du, dv], dtype=np.float64)
+                            if np.any(sp[:, 0] < 0) or np.any(sp[:, 0] >= w_t):
+                                continue
+                            if np.any(sp[:, 1] < 0) or np.any(sp[:, 1] >= h_t):
+                                continue
+                            coords_x = np.clip(np.round(sp[:, 0]).astype(int), 0, w_t - 1)
+                            coords_y = np.clip(np.round(sp[:, 1]).astype(int), 0, h_t - 1)
+                            mean_g = float(np.mean(grad_t[coords_y, coords_x]))
+                            prior = float(np.exp(-0.15 * (du**2 + dv**2) / 64.0))
+                            score = mean_g * prior
+                            if score > best_grad_score:
+                                best_grad_score = score
+                                best_snap_du = float(du)
+                                best_snap_dv = float(dv)
+
+                    if best_snap_du != 0.0 or best_snap_dv != 0.0:
+                        new_pts = new_pts + np.array([best_snap_du, best_snap_dv], dtype=np.float64)
+                        new_pts[:, 0] = np.clip(new_pts[:, 0], 0.0, float(target_view.width))
+                        new_pts[:, 1] = np.clip(new_pts[:, 1], 0.0, float(target_view.height))
                         if is_bbox:
-                            new_pts = ring_to_bbox_points(uv_proj[in_front])
-                            st_out: ShapeType = "rectangle"
-                        else:
-                            new_pts = simplify_ring(uv_proj[in_front], self.config.simplify_tol_px)
-                            st_out = "polygon"
-
-                        if eff_images_dir is not None and self.config.rectify_mode == "depth+patch":
-                            tgt_path = eff_images_dir / Path(target_name).name
-                            img_t = self._load_gray_image(tgt_path)
-                            if img_t is not None:
-                                snap_pts = (
-                                    bbox_to_ring_points(new_pts)
-                                    if st_out == "rectangle"
-                                    else new_pts
-                                )
-                                best_snap_du = 0.0
-                                best_snap_dv = 0.0
-                                best_grad_score = -1.0
-                                gy_t = np.zeros_like(img_t)
-                                gx_t = np.zeros_like(img_t)
-                                if img_t.shape[0] > 1:
-                                    gy_t[1:-1, :] = 0.5 * (img_t[2:, :] - img_t[:-2, :])
-                                if img_t.shape[1] > 1:
-                                    gx_t[:, 1:-1] = 0.5 * (img_t[:, 2:] - img_t[:, :-2])
-                                grad_t = np.hypot(gx_t, gy_t)
-
-                                h_t, w_t = img_t.shape
-                                for dv in range(-8, 9):
-                                    for du in range(-8, 9):
-                                        sp = snap_pts + np.array([du, dv], dtype=np.float64)
-                                        if np.any(sp[:, 0] < 0) or np.any(sp[:, 0] >= w_t):
-                                            continue
-                                        if np.any(sp[:, 1] < 0) or np.any(sp[:, 1] >= h_t):
-                                            continue
-                                        coords_x = np.clip(
-                                            np.round(sp[:, 0]).astype(int), 0, w_t - 1
-                                        )
-                                        coords_y = np.clip(
-                                            np.round(sp[:, 1]).astype(int), 0, h_t - 1
-                                        )
-                                        mean_g = float(np.mean(grad_t[coords_y, coords_x]))
-                                        prior = float(np.exp(-0.15 * (du**2 + dv**2) / 64.0))
-                                        score = mean_g * prior
-                                        if score > best_grad_score:
-                                            best_grad_score = score
-                                            best_snap_du = float(du)
-                                            best_snap_dv = float(dv)
-
-                                if best_snap_du != 0.0 or best_snap_dv != 0.0:
-                                    new_pts = new_pts + np.array(
-                                        [best_snap_du, best_snap_dv], dtype=np.float64
-                                    )
-                                    new_pts[:, 0] = np.clip(
-                                        new_pts[:, 0], 0.0, float(target_view.width)
-                                    )
-                                    new_pts[:, 1] = np.clip(
-                                        new_pts[:, 1], 0.0, float(target_view.height)
-                                    )
-                                    if st_out == "rectangle":
-                                        new_pts = ring_to_bbox_points(new_pts)
-
+                            new_pts = ring_to_bbox_points(new_pts)
                         new_poly = PolygonShape(
                             label=target_poly.label,
                             points=new_pts,
@@ -940,7 +1270,7 @@ class RaycastingEngine:
             polygon=polygon,
             source_image=ortho_tif.name,
             skip_view=None,
-            source_ring_uv=polygon.ring_points(),
+            source_ring_uv=None,
         )
 
 

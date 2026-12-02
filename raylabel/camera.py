@@ -92,6 +92,49 @@ class Intrinsics(Protocol):
 CameraIntrinsics = Intrinsics
 
 
+def _monotonic_radial_limit(
+    k1: float,
+    k2: float = 0.0,
+    k3: float = 0.0,
+    max_r: float = 10.0,
+) -> float:
+    """Compute maximum normalized radius before radial distortion becomes non-monotonic."""
+    coeffs = [7.0 * k3, 5.0 * k2, 3.0 * k1, 1.0]
+    if all(abs(c) < 1e-15 for c in coeffs[:-1]):
+        return max_r
+    roots = np.asarray(np.roots(coeffs), dtype=np.complex128)
+    mask = (np.abs(np.imag(roots)) < 1e-10) & (np.real(roots) > 0.0)
+    if not bool(np.any(mask)):
+        return max_r
+    r_root = float(np.sqrt(np.min(np.real(roots[mask]))))
+    return min(max_r, 0.98 * r_root)
+
+
+def _monotonic_fisheye_theta_limit(k1: float, k2: float = 0.0) -> float:
+    """Compute maximum incidence angle theta (rad) before fisheye distortion folds over."""
+    coeffs = [5.0 * k2, 3.0 * k1, 1.0]
+    if abs(coeffs[0]) < 1e-15 and abs(coeffs[1]) < 1e-15:
+        return 1.55
+    roots = np.asarray(np.roots(coeffs), dtype=np.complex128)
+    mask = (np.abs(np.imag(roots)) < 1e-10) & (np.real(roots) > 0.0)
+    if not bool(np.any(mask)):
+        return 1.55
+    theta_root = float(np.sqrt(np.min(np.real(roots[mask]))))
+    return min(1.55, 0.98 * theta_root)
+
+
+def _effective_max_radius(intr: Intrinsics, max_radius: float) -> float:
+    """Clamp max_radius to the monotonic radial distortion domain of intr."""
+    if isinstance(intr, SimpleRadialIntrinsics):
+        return min(max_radius, _monotonic_radial_limit(intr.k1))
+    if isinstance(intr, OpenCVIntrinsics):
+        return min(max_radius, _monotonic_radial_limit(intr.k1, intr.k2, intr.k3))
+    if isinstance(intr, FisheyeIntrinsics):
+        theta_limit = _monotonic_fisheye_theta_limit(intr.k1, intr.k2)
+        return min(max_radius, float(np.tan(theta_limit)))
+    return max_radius
+
+
 def _corner_radius(intr: Intrinsics) -> float:
     """Compute maximum normalized distance of sensor border points from optical axis."""
     w, h = float(intr.width), float(intr.height)
@@ -110,7 +153,11 @@ def _corner_radius(intr: Intrinsics) -> float:
     )
     res = intr.cam_from_img(border)
     xy = res[0] if isinstance(res, tuple) else res
-    return float(np.max(np.linalg.norm(xy, axis=1)))
+    norms = np.linalg.norm(xy, axis=1)
+    finite_norms = norms[np.isfinite(norms)]
+    if len(finite_norms) == 0:
+        return _effective_max_radius(intr, 10.0)
+    return float(np.max(finite_norms))
 
 
 def _compute_pixel_rays(
@@ -120,11 +167,23 @@ def _compute_pixel_rays(
 ) -> tuple[Points3D, Points3D]:
     """Compute world-space ray origins and unit directions through pixels uv."""
     pts = as_points2d(uv)
+    if len(pts) == 0:
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.float64)
     res = intr.cam_from_img(pts)
-    xy = res[0] if isinstance(res, tuple) else res
+    if isinstance(res, tuple):
+        xy, valid_mask = res
+        xy = xy.copy()
+        if not bool(valid_mask.all()):
+            xy[~valid_mask] = np.nan
+    else:
+        xy = res
     d_cam = np.column_stack([xy, np.ones(len(xy), dtype=np.float64)])
-    d_cam /= np.linalg.norm(d_cam, axis=1, keepdims=True)
-    d_world = d_cam @ pose.R  # Equivalent to (pose.R.T @ d_cam.T).T
+    norms = np.linalg.norm(d_cam, axis=1, keepdims=True)
+    ok = np.isfinite(norms[:, 0]) & (norms[:, 0] > 1e-12)
+    d_cam_norm = np.full_like(d_cam, np.nan)
+    if bool(np.any(ok)):
+        d_cam_norm[ok] = d_cam[ok] / norms[ok]
+    d_world = d_cam_norm @ pose.R  # Equivalent to (pose.R.T @ d_cam.T).T
     origins = np.broadcast_to(pose.center, d_world.shape).copy()
     return origins, np.ascontiguousarray(d_world)
 
@@ -142,7 +201,8 @@ def _project_points(
     xy = np.full((len(cam), 2), np.nan, dtype=np.float64)
     xy[valid] = cam[valid, :2] / z[valid, None]
     r = np.linalg.norm(np.nan_to_num(xy, nan=np.inf), axis=1)
-    valid &= r <= max_radius
+    eff_max_radius = _effective_max_radius(intr, max_radius)
+    valid &= r <= eff_max_radius
     uv = np.full((len(cam), 2), np.nan, dtype=np.float64)
     if bool(valid.any()):
         res = intr.img_from_cam(xy[valid])
@@ -537,6 +597,59 @@ class PinholeIntrinsics:
         )
 
 
+def _solve_radial_newton(
+    target: Float64Array,
+    k1: float,
+    k2: float,
+    limit: float,
+) -> tuple[Float64Array, BoolMask]:
+    """Solve x * (1 + k1*x^2 + k2*x^4) = target via damped Newton-Raphson."""
+    finite_in = np.isfinite(target)
+    target_safe = np.where(finite_in, target, 0.0)
+    x = target_safe.copy()
+    max_step = 0.5
+    tol = 1e-11
+
+    for _ in range(25):
+        x2 = x * x
+        x4 = x2 * x2
+        f = x * (1.0 + k1 * x2 + k2 * x4) - target_safe
+        res_norm = np.abs(f)
+        active = finite_in & (res_norm > tol)
+        if not bool(np.any(active)):
+            break
+        df = 1.0 + 3.0 * k1 * x2 + 5.0 * k2 * x4
+        good_df = active & (np.abs(df) > 1e-12)
+        step = np.zeros_like(x)
+        step[good_df] = f[good_df] / df[good_df]
+        step = np.clip(step, -max_step, max_step)
+
+        x_next = x - step
+        for _ in range(4):
+            xn2 = x_next * x_next
+            xn4 = xn2 * xn2
+            f_next = x_next * (1.0 + k1 * xn2 + k2 * xn4) - target_safe
+            worse = good_df & (~np.isfinite(f_next) | (np.abs(f_next) > res_norm))
+            if not bool(np.any(worse)):
+                break
+            step = np.where(worse, 0.5 * step, step)
+            x_next = x - step
+
+        xn2 = x_next * x_next
+        xn4 = xn2 * xn2
+        f_try = x_next * (1.0 + k1 * xn2 + k2 * xn4) - target_safe
+        accept = good_df & np.isfinite(f_try) & (np.abs(f_try) <= res_norm)
+        x = np.where(accept, x_next, x)
+
+    x2_end = x * x
+    x4_end = x2_end * x2_end
+    res_end = np.abs(x * (1.0 + k1 * x2_end + k2 * x4_end) - target_safe)
+    valid: BoolMask = (
+        finite_in & np.isfinite(x) & (res_end <= 1e-4) & (np.abs(x) <= limit) & (x >= 0.0)
+    )
+    return x, np.ascontiguousarray(valid, dtype=np.bool_)
+
+
 @dataclass(frozen=True, slots=True)
 class SimpleRadialIntrinsics:
     """Simple radial camera model with single focal length and radial distortion parameter k1.
@@ -581,14 +694,13 @@ class SimpleRadialIntrinsics:
         xd = (pts[:, 0] - self.cx) / self.focal
         yd = (pts[:, 1] - self.cy) / self.focal
         rd = np.hypot(xd, yd)
-        r = rd.copy()
-        for _ in range(10):
-            r2 = r * r
-            f = r * (1.0 + self.k1 * r2) - rd
-            df = 1.0 + 3.0 * self.k1 * r2
-            r -= f / np.where(np.abs(df) > 1e-12, df, 1.0)
+        r_limit = _monotonic_radial_limit(self.k1)
+        r, valid = _solve_radial_newton(rd, self.k1, 0.0, r_limit)
         scale = np.where(rd > 1e-8, r / np.where(rd > 1e-8, rd, 1.0), 1.0)
-        return as_points2d(np.column_stack([xd * scale, yd * scale]))
+        xy = as_points2d(np.column_stack([xd * scale, yd * scale]))
+        if not bool(valid.all()):
+            xy[~valid] = np.nan
+        return xy
 
     def img_from_cam(self, xy: Points2D) -> Points2D:
         """Distort normalized coordinates $(x/z, y/z)$ to image pixels."""
@@ -655,6 +767,21 @@ class OpenCVIntrinsics:
     height: int
     k3: float = 0.0
 
+    def _residual(
+        self,
+        xn: Float64Array,
+        yn: Float64Array,
+        xd: Float64Array,
+        yd: Float64Array,
+    ) -> tuple[Float64Array, Float64Array]:
+        r2 = xn * xn + yn * yn
+        r4 = r2 * r2
+        r6 = r4 * r2
+        radial = 1.0 + self.k1 * r2 + self.k2 * r4 + self.k3 * r6
+        dx = 2.0 * self.p1 * xn * yn + self.p2 * (r2 + 2.0 * xn * xn)
+        dy = self.p1 * (r2 + 2.0 * yn * yn) + 2.0 * self.p2 * xn * yn
+        return xn * radial + dx - xd, yn * radial + dy - yd
+
     def cam_from_img(self, uv: Points2D) -> Points2D:
         """Undistort image pixels to normalized coordinates $(x/z, y/z)$."""
         pts = as_points2d(uv)
@@ -662,9 +789,16 @@ class OpenCVIntrinsics:
             return np.zeros((0, 2), dtype=np.float64)
         xd = (pts[:, 0] - self.cx) / self.fx
         yd = (pts[:, 1] - self.cy) / self.fy
-        xn = xd.copy()
-        yn = yd.copy()
-        for _ in range(10):
+        finite_in = np.isfinite(xd) & np.isfinite(yd)
+        xd_safe = np.where(finite_in, xd, 0.0)
+        yd_safe = np.where(finite_in, yd, 0.0)
+        xn = xd_safe.copy()
+        yn = yd_safe.copy()
+        r_limit = _monotonic_radial_limit(self.k1, self.k2, self.k3)
+        max_step = 0.5
+        tol = 1e-11
+
+        for _ in range(25):
             r2 = xn * xn + yn * yn
             r4 = r2 * r2
             r6 = r4 * r2
@@ -674,8 +808,12 @@ class OpenCVIntrinsics:
             dx = 2.0 * self.p1 * xn * yn + self.p2 * (r2 + 2.0 * xn * xn)
             dy = self.p1 * (r2 + 2.0 * yn * yn) + 2.0 * self.p2 * xn * yn
 
-            fx_val = xn * radial + dx - xd
-            fy_val = yn * radial + dy - yd
+            fx_val = xn * radial + dx - xd_safe
+            fy_val = yn * radial + dy - yd_safe
+            res_norm = np.hypot(fx_val, fy_val)
+            active = finite_in & (res_norm > tol)
+            if not bool(np.any(active)):
+                break
 
             j00 = radial + 2.0 * xn * xn * drad_dr2 + 2.0 * self.p1 * yn + 6.0 * self.p2 * xn
             j01 = 2.0 * xn * yn * drad_dr2 + 2.0 * self.p1 * xn + 2.0 * self.p2 * yn
@@ -683,10 +821,50 @@ class OpenCVIntrinsics:
             j11 = radial + 2.0 * yn * yn * drad_dr2 + 6.0 * self.p1 * yn + 2.0 * self.p2 * xn
 
             det = j00 * j11 - j01 * j10
-            det_safe = np.where(np.abs(det) > 1e-12, det, 1.0)
-            xn -= (j11 * fx_val - j01 * fy_val) / det_safe
-            yn -= (-j10 * fx_val + j00 * fy_val) / det_safe
-        return as_points2d(np.column_stack([xn, yn]))
+            good_det = active & (np.abs(det) > 1e-12)
+            step_x = np.zeros_like(xn)
+            step_y = np.zeros_like(yn)
+            step_x[good_det] = (
+                j11[good_det] * fx_val[good_det] - j01[good_det] * fy_val[good_det]
+            ) / det[good_det]
+            step_y[good_det] = (
+                -j10[good_det] * fx_val[good_det] + j00[good_det] * fy_val[good_det]
+            ) / det[good_det]
+
+            step_norm = np.hypot(step_x, step_y)
+            too_big = step_norm > max_step
+            if bool(np.any(too_big)):
+                cap_scale = np.where(too_big, max_step / np.where(too_big, step_norm, 1.0), 1.0)
+                step_x = step_x * cap_scale
+                step_y = step_y * cap_scale
+
+            xn_next = xn - step_x
+            yn_next = yn - step_y
+            for _ in range(4):
+                fx_try, fy_try = self._residual(xn_next, yn_next, xd_safe, yd_safe)
+                res_try = np.hypot(fx_try, fy_try)
+                worse = good_det & (~np.isfinite(res_try) | (res_try > res_norm))
+                if not bool(np.any(worse)):
+                    break
+                step_x = np.where(worse, 0.5 * step_x, step_x)
+                step_y = np.where(worse, 0.5 * step_y, step_y)
+                xn_next = xn - step_x
+                yn_next = yn - step_y
+
+            fx_try, fy_try = self._residual(xn_next, yn_next, xd_safe, yd_safe)
+            res_try = np.hypot(fx_try, fy_try)
+            accept = good_det & np.isfinite(res_try) & (res_try <= res_norm)
+            xn = np.where(accept, xn_next, xn)
+            yn = np.where(accept, yn_next, yn)
+
+        fx_end, fy_end = self._residual(xn, yn, xd_safe, yd_safe)
+        res_end = np.hypot(fx_end, fy_end)
+        r_end = np.hypot(xn, yn)
+        valid = finite_in & np.isfinite(r_end) & (res_end <= 1e-4) & (r_end <= r_limit)
+        xy = as_points2d(np.column_stack([xn, yn]))
+        if not bool(valid.all()):
+            xy[~valid] = np.nan
+        return xy
 
     def img_from_cam(self, xy: Points2D) -> Points2D:
         """Distort normalized coordinates $(x/z, y/z)$ to image pixels."""
@@ -747,6 +925,8 @@ class FisheyeIntrinsics:
             yn = pts[:, 1]
         r = np.hypot(xn, yn)
         theta = np.arctan(r)
+        theta_limit = _monotonic_fisheye_theta_limit(self.k1, self.k2)
+        valid &= np.isfinite(theta) & (theta <= theta_limit)
         theta2 = theta * theta
         theta4 = theta2 * theta2
         theta_d = theta * (1.0 + self.k1 * theta2 + self.k2 * theta4)
@@ -754,6 +934,8 @@ class FisheyeIntrinsics:
         u = self.fx * (xn * scale) + self.cx
         v = self.fy * (yn * scale) + self.cy
         uv = as_points2d(np.column_stack([u, v]))
+        if not bool(valid.all()):
+            uv[~valid] = np.nan
         return (uv, valid) if is_3d else uv
 
     def cam_from_img(self, uv: Points2D) -> tuple[Points2D, BoolMask]:
@@ -764,18 +946,14 @@ class FisheyeIntrinsics:
         xd = (pts[:, 0] - self.cx) / self.fx
         yd = (pts[:, 1] - self.cy) / self.fy
         theta_d = np.hypot(xd, yd)
-        theta = theta_d.copy()
-        for _ in range(10):
-            theta2 = theta * theta
-            theta4 = theta2 * theta2
-            f = theta * (1.0 + self.k1 * theta2 + self.k2 * theta4) - theta_d
-            df = 1.0 + 3.0 * self.k1 * theta2 + 5.0 * self.k2 * theta4
-            theta -= f / np.where(np.abs(df) > 1e-12, df, 1.0)
-        r = np.tan(np.clip(theta, -1.55, 1.55))
+        theta_limit = _monotonic_fisheye_theta_limit(self.k1, self.k2)
+        theta, valid = _solve_radial_newton(theta_d, self.k1, self.k2, theta_limit)
+        r = np.tan(np.clip(theta, -theta_limit, theta_limit))
         scale = np.where(theta_d > 1e-8, r / np.where(theta_d > 1e-8, theta_d, 1.0), 1.0)
-        return as_points2d(np.column_stack([xd * scale, yd * scale])), np.ones(
-            len(pts), dtype=np.bool_
-        )
+        xy = as_points2d(np.column_stack([xd * scale, yd * scale]))
+        if not bool(valid.all()):
+            xy[~valid] = np.nan
+        return xy, valid
 
     @property
     def K(self) -> Mat3:
@@ -913,7 +1091,12 @@ def look_at(center: Vec3, target: Vec3, up: Vec3) -> tuple[Mat3, Vec3]:
     z /= np.linalg.norm(z)
     x = np.cross(z, np.asarray(up, dtype=np.float64))
     if np.linalg.norm(x) < 1e-9:
-        x = np.cross(z, np.array([0.0, 1.0, 0.0], dtype=np.float64))
+        alt_up = (
+            np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            if abs(float(z[1])) > 0.9
+            else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        )
+        x = np.cross(z, alt_up)
     x /= np.linalg.norm(x)
     y = np.cross(z, x)
     R = np.stack([x, y, z])

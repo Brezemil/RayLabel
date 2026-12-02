@@ -306,7 +306,9 @@ def propagate(
         rectify_mode=rectify_mode,
         images_dir=images_dir,
     )
-    engine = RaycastingEngine(scene=scene, views=rec.views, config=config)
+    engine = RaycastingEngine(
+        scene=scene, views=rec.views, config=config, project_frame=rec.project_frame
+    )
     summary = propagate_dataset(
         engine=engine,
         images_dir=images_dir,

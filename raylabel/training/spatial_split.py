@@ -29,8 +29,9 @@ from raylabel.annotation.sidecar import (
     sidecar_path,
 )
 from raylabel.camera import View
+from raylabel.geometry import densify_ring, points_in_ring
 from raylabel.training.active_learning import validate_raw_uav_images
-from raylabel.types import Float64Array, Points2D, Points3D, as_points2d
+from raylabel.types import Float64Array, Points2D, Points3D, as_points2d, as_points3d
 
 logger = logging.getLogger(__name__)
 
@@ -287,6 +288,176 @@ class _AnnotationObs:
     centroid_3d: Float64Array
     radius_m: float
     points_3d: Points3D
+
+
+def _raycast_polygon_to_utm(
+    engine: RaycastingEngine,
+    view: View,
+    ring_pts: Points2D,
+    fallback_centroid_utm: tuple[float, float, float],
+    image_name: str,
+    shape_index: int,
+) -> tuple[Float64Array, float, Points3D]:
+    """Raycast interior and perimeter samples of a polygon with foreground depth filtering."""
+    densified = densify_ring(ring_pts, step_px=10.0)
+    min_u, min_v = np.min(ring_pts, axis=0)
+    max_u, max_v = np.max(ring_pts, axis=0)
+    us = np.linspace(float(min_u), float(max_u), 5, dtype=np.float64)
+    vs = np.linspace(float(min_v), float(max_v), 5, dtype=np.float64)
+    gxx, gyy = np.meshgrid(us, vs)
+    grid_uv = as_points2d(np.column_stack([gxx.ravel(), gyy.ravel()]))
+    inside_mask = points_in_ring(grid_uv, ring_pts)
+    c_uv = as_points2d(np.mean(ring_pts, axis=0, keepdims=True))
+    interior_uv = as_points2d(np.vstack([grid_uv[inside_mask], c_uv]))
+
+    n_int = len(interior_uv)
+    all_uv = as_points2d(np.vstack([interior_uv, densified]))
+    all_pts_3d, all_hit = engine.raycast_pixels(view, all_uv)
+    all_hit_mask = np.asarray(all_hit, dtype=np.bool_)
+
+    int_pts_3d = all_pts_3d[:n_int]
+    int_hit = all_hit_mask[:n_int]
+    perim_pts_3d = all_pts_3d[n_int:]
+    perim_hit = all_hit_mask[n_int:]
+
+    if int(np.count_nonzero(int_hit)) >= 3:
+        int_pts = int_pts_3d[int_hit]
+        t_int = np.linalg.norm(int_pts - view.center[None, :], axis=1)
+        t_fg = float(np.percentile(t_int, 25.0))
+        p60 = float(np.percentile(t_int, 60.0))
+        t_low = t_int[t_int <= p60]
+        mad = float(np.median(np.abs(t_low - np.median(t_low))))
+        sigma_t = max(0.25, 1.4826 * mad, 0.02 * t_fg)
+        cutoff = p60 + 2.5 * sigma_t
+
+        all_valid = all_pts_3d[all_hit_mask]
+        t_all = np.linalg.norm(all_valid - view.center[None, :], axis=1)
+        fg_mask = t_all <= cutoff
+        inlier_pts = all_valid[fg_mask] if bool(fg_mask.any()) else int_pts
+        c3d: Float64Array = np.asarray(np.median(inlier_pts, axis=0), dtype=np.float64)
+        rad = float(np.max(np.linalg.norm(inlier_pts - c3d[None, :], axis=1)))
+        pts_stored: Points3D = as_points3d(inlier_pts)
+    elif bool(perim_hit.any()):
+        hit_pts = perim_pts_3d[perim_hit]
+        c3d = np.asarray(np.median(hit_pts, axis=0), dtype=np.float64)
+        rad = float(np.max(np.linalg.norm(hit_pts - c3d[None, :], axis=1)))
+        pts_stored = as_points3d(hit_pts)
+    elif bool(int_hit.any()):
+        hit_pts = int_pts_3d[int_hit]
+        c3d = np.asarray(np.median(hit_pts, axis=0), dtype=np.float64)
+        rad = (
+            float(np.max(np.linalg.norm(hit_pts - c3d[None, :], axis=1)))
+            if len(hit_pts) > 1
+            else 1.0
+        )
+        pts_stored = as_points3d(hit_pts)
+    else:
+        logger.warning(
+            "All annotation rays missed mesh for '%s' shape %d; falling back to view ground footprint centroid.",
+            image_name,
+            shape_index,
+        )
+        c3d_utm = np.array(fallback_centroid_utm, dtype=np.float64)
+        return c3d_utm, 1.0, as_points3d(c3d_utm[None, :])
+
+    c3d_utm = np.asarray(
+        engine.project_frame.to_utm_vec3((float(c3d[0]), float(c3d[1]), float(c3d[2]))),
+        dtype=np.float64,
+    )
+    pts_utm = engine.project_frame.to_utm_xyz(pts_stored)
+    return c3d_utm, rad, pts_utm
+
+
+def _verify_post_exclusion_leakage(
+    object_footprints: tuple[ObjectFootprint3D, ...],
+    shape_to_obj: Mapping[tuple[str, int], ObjectFootprint3D],
+    view_split_map: Mapping[str, PartitionZone],
+    excluded_shape_indices: Mapping[str, tuple[int, ...]],
+    buffer_m: float,
+) -> int:
+    """Count 3D objects violating cross-split isolation or buffer distance after exclusion."""
+    obj_active_splits: dict[int, set[PartitionZone]] = {}
+    for (img_name, s_idx), obj in shape_to_obj.items():
+        img_split = view_split_map[img_name]
+        if img_split == "buffer":
+            continue
+        if s_idx in excluded_shape_indices.get(img_name, ()):
+            continue
+        obj_active_splits.setdefault(id(obj), set()).add(img_split)
+
+    active_val_test_pts_list = [
+        o.centroid_world
+        for o in object_footprints
+        if o.split in ("val", "test") and len(obj_active_splits.get(id(o), set())) > 0
+    ]
+    active_val_test_pts = (
+        np.array(active_val_test_pts_list, dtype=np.float64)
+        if active_val_test_pts_list
+        else np.empty((0, 3), dtype=np.float64)
+    )
+    active_test_pts_list = [
+        o.centroid_world
+        for o in object_footprints
+        if o.split == "test" and len(obj_active_splits.get(id(o), set())) > 0
+    ]
+    active_test_pts = (
+        np.array(active_test_pts_list, dtype=np.float64)
+        if active_test_pts_list
+        else np.empty((0, 3), dtype=np.float64)
+    )
+
+    leaked_count = 0
+    for obj in object_footprints:
+        active_splits = obj_active_splits.get(id(obj), set())
+        if not active_splits:
+            continue
+        violates = len(active_splits) > 1 or obj.split not in active_splits
+        if not violates and obj.split == "train" and len(active_val_test_pts) > 0:
+            c_world = np.array(obj.centroid_world, dtype=np.float64)
+            min_dist = float(np.min(np.linalg.norm(active_val_test_pts - c_world[None, :], axis=1)))
+            if min_dist <= buffer_m:
+                violates = True
+        elif not violates and obj.split == "val" and len(active_test_pts) > 0:
+            c_world = np.array(obj.centroid_world, dtype=np.float64)
+            min_dist = float(np.min(np.linalg.norm(active_test_pts - c_world[None, :], axis=1)))
+            if min_dist <= buffer_m:
+                violates = True
+        if violates:
+            leaked_count += 1
+    return leaked_count
+
+
+def _warn_cross_split_footprint_overlaps(view_footprints: tuple[ViewFootprint3D, ...]) -> None:
+    """Log a warning if active view ground footprints from different splits overlap in XY."""
+    by_split: dict[SplitName, list[ViewFootprint3D]] = {"train": [], "val": [], "test": []}
+    for vf in view_footprints:
+        if vf.split != "buffer":
+            by_split[vf.split].append(vf)
+
+    split_pairs: tuple[tuple[SplitName, SplitName], ...] = (
+        ("train", "val"),
+        ("val", "test"),
+        ("train", "test"),
+    )
+    for split_a, split_b in split_pairs:
+        fps_a = by_split[split_a]
+        fps_b = by_split[split_b]
+        overlap_count = 0
+        for va in fps_a:
+            ax0, ay0, ax1, ay1 = va.bounds_xy
+            for vb in fps_b:
+                bx0, by0, bx1, by1 = vb.bounds_xy
+                if ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0:
+                    overlap_count += 1
+        if overlap_count > 0:
+            logger.warning(
+                "Detected %d XY ground-footprint overlap(s) between '%s' and '%s' views "
+                "(buffer_m may not fully separate camera frusta; cross-split 3D object "
+                "exclusion remains active).",
+                overlap_count,
+                split_a,
+                split_b,
+            )
 
 
 def export_spatial_split_geojson(
@@ -763,27 +934,14 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
             ring_pts: Points2D = poly.ring_points()
             if len(ring_pts) == 0:
                 continue
-            pts_3d, hit = engine.raycast_pixels(view, ring_pts)
-            if hit.any():
-                hit_pts = pts_3d[hit]
-                c3d: Float64Array = np.mean(hit_pts, axis=0)
-                dists = np.linalg.norm(hit_pts - c3d[None, :], axis=1)
-                rad = float(np.max(dists))
-                pts_stored = hit_pts
-            else:
-                c_uv: Points2D = as_points2d(np.mean(ring_pts, axis=0, keepdims=True))
-                c_pts_3d, c_hit = engine.raycast_pixels(view, c_uv)
-                if c_hit.any():
-                    c3d = c_pts_3d[0]
-                    rad = 1.0
-                    pts_stored = c_pts_3d
-                else:
-                    c3d = view.center
-                    rad = 1.0
-                    pts_stored = c3d[None, :]
-
-            c3d = np.asarray(engine.project_frame.to_utm_vec3(c3d), dtype=np.float64)
-            pts_stored = engine.project_frame.to_utm_xyz(pts_stored)
+            c3d, rad, pts_stored = _raycast_polygon_to_utm(
+                engine=engine,
+                view=view,
+                ring_pts=ring_pts,
+                fallback_centroid_utm=rec["centroid_world"],
+                image_name=img_p.name,
+                shape_index=s_idx,
+            )
 
             observations.append(
                 _AnnotationObs(
@@ -948,6 +1106,15 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
         img_name: tuple(sorted(set(indices))) for img_name, indices in sorted(excluded_map.items())
     }
 
+    leaked_after_count = _verify_post_exclusion_leakage(
+        object_footprints=object_footprints,
+        shape_to_obj=shape_to_obj,
+        view_split_map=view_split_map,
+        excluded_shape_indices=excluded_shape_indices,
+        buffer_m=config.buffer_m,
+    )
+    _warn_cross_split_footprint_overlaps(view_footprints)
+
     map_output_p = (
         config.map_output_path
         if config.map_output_path is not None
@@ -977,7 +1144,7 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
         object_footprints=object_footprints,
         excluded_shape_indices=excluded_shape_indices,
         buffer_m=config.buffer_m,
-        leaked_objects_count=0,
+        leaked_objects_count=leaked_after_count,
         output_path=config.output_path,
         map_path=map_output_p,
         geojson_path=geojson_output_p,
@@ -1001,11 +1168,12 @@ def compute_spatial_split(config: SpatialSplitConfig) -> SpatialSplitManifest:
     config.output_path.parent.mkdir(parents=True, exist_ok=True)
     config.output_path.write_text(json.dumps(manifest.to_json(), indent=2), encoding="utf-8")
     logger.info(
-        "Spatial split computed: %d train, %d val, %d test views, %d buffer views (0 leaked 3D objects). Saved to %s",
+        "Spatial split computed: %d train, %d val, %d test views, %d buffer views (%d leaked 3D objects). Saved to %s",
         len(train_images),
         len(val_images),
         len(test_images),
         len(buffer_excluded_images),
+        leaked_after_count,
         config.output_path,
     )
     return manifest

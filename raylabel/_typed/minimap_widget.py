@@ -9,13 +9,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
+import shapely  # type: ignore[import-untyped]
 from shapely.geometry import Polygon as ShapelyPolygon  # type: ignore[import-untyped]
 
 from raylabel._typed.eval_viz import load_ortho_backdrop
 from raylabel._typed.labelme_gui import HAS_QT
+from raylabel.types import BoolMask, Points2D, Points3D, as_points2d, as_points3d
 
 if TYPE_CHECKING:
+    from raylabel._typed.odm import ProjectFrame
     from raylabel.annotation.raycaster import RaycastingEngine
+    from raylabel.camera import View
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +32,143 @@ class ViewFootprintInfo:
     centroid_utm: tuple[float, float]
     polygon_utm: list[tuple[float, float]]
     bounds_utm: tuple[float, float, float, float]  # (xmin, ymin, xmax, ymax)
+
+
+def _extract_polygon_parts(geom: Any) -> list[ShapelyPolygon]:
+    """Flatten any Shapely geometry into valid polygonal parts."""
+    if geom is None or geom.is_empty:
+        return []
+    gtype: str = str(geom.geom_type)
+    if gtype == "Polygon":
+        return [geom]
+    if gtype in ("MultiPolygon", "GeometryCollection"):
+        parts: list[ShapelyPolygon] = []
+        for sub in geom.geoms:
+            parts.extend(_extract_polygon_parts(sub))
+        return parts
+    return []
+
+
+def _compute_view_footprint_utm(
+    engine: RaycastingEngine,
+    name: str,
+    view: View,
+) -> tuple[ViewFootprintInfo, ShapelyPolygon | None]:
+    """Raycast 16 perimeter samples plus optical center to compute a valid UTM view footprint."""
+    w, h = float(view.width), float(view.height)
+    x0, x1 = 0.5, max(0.5, w - 0.5)
+    y0, y1 = 0.5, max(0.5, h - 0.5)
+    ts = np.arange(4, dtype=np.float64) / 4.0
+
+    top = np.column_stack([x0 + ts * (x1 - x0), np.full(4, y0, dtype=np.float64)])
+    right = np.column_stack([np.full(4, x1, dtype=np.float64), y0 + ts * (y1 - y0)])
+    bottom = np.column_stack([x1 - ts * (x1 - x0), np.full(4, y1, dtype=np.float64)])
+    left = np.column_stack([np.full(4, x0, dtype=np.float64), y1 - ts * (y1 - y0)])
+    center = np.array([[w * 0.5, h * 0.5]], dtype=np.float64)
+    sample_px: Points2D = as_points2d(np.vstack([top, right, bottom, left, center]))
+
+    pts_3d, hit = engine.raycast_pixels(view, sample_px)
+    hit_mask = np.asarray(hit, dtype=np.bool_)
+    b_hits = hit_mask[:-1]
+    c_hit = bool(hit_mask[-1])
+
+    if int(np.count_nonzero(b_hits)) >= 3:
+        utm_pts = engine.project_frame.to_utm_xyz(pts_3d[:-1][b_hits])
+        polygon_utm: list[tuple[float, float]] = [(float(p[0]), float(p[1])) for p in utm_pts]
+        if c_hit:
+            c_utm = engine.project_frame.to_utm_vec3(
+                (float(pts_3d[-1, 0]), float(pts_3d[-1, 1]), float(pts_3d[-1, 2]))
+            )
+            cx, cy = float(c_utm[0]), float(c_utm[1])
+        else:
+            cx = float(np.median(utm_pts[:, 0]))
+            cy = float(np.median(utm_pts[:, 1]))
+        bounds = (
+            float(np.min(utm_pts[:, 0])),
+            float(np.min(utm_pts[:, 1])),
+            float(np.max(utm_pts[:, 0])),
+            float(np.max(utm_pts[:, 1])),
+        )
+    else:
+        if c_hit:
+            c_utm = engine.project_frame.to_utm_vec3(
+                (float(pts_3d[-1, 0]), float(pts_3d[-1, 1]), float(pts_3d[-1, 2]))
+            )
+        else:
+            c_utm = engine.project_frame.to_utm_vec3(
+                (float(view.center[0]), float(view.center[1]), float(view.center[2]))
+            )
+        cx, cy = float(c_utm[0]), float(c_utm[1])
+        d = 15.0
+        polygon_utm = [
+            (cx - d, cy - d),
+            (cx + d, cy - d),
+            (cx + d, cy + d),
+            (cx - d, cy + d),
+        ]
+        bounds = (cx - d, cy - d, cx + d, cy + d)
+
+    poly_geom: ShapelyPolygon | None = None
+    try:
+        raw_poly = ShapelyPolygon(polygon_utm)
+        if not raw_poly.is_valid:
+            repaired = shapely.make_valid(raw_poly)
+            parts = _extract_polygon_parts(repaired)
+            poly_geom = max(parts, key=lambda p: float(p.area)) if parts else raw_poly.buffer(0)
+            if not poly_geom.is_empty and float(poly_geom.area) > 0.0:
+                coords = list(poly_geom.exterior.coords)[:-1]
+                if len(coords) >= 3:
+                    polygon_utm = [(float(x), float(y)) for x, y in coords]
+                    b = poly_geom.bounds
+                    bounds = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+        else:
+            poly_geom = raw_poly
+    except Exception as exc:
+        logger.warning("Failed to construct/repair footprint polygon for view '%s': %s", name, exc)
+        poly_geom = None
+
+    info = ViewFootprintInfo(
+        image_name=name,
+        centroid_utm=(cx, cy),
+        polygon_utm=polygon_utm,
+        bounds_utm=bounds,
+    )
+    return info, poly_geom
+
+
+def _split_feature_raycast_utm(
+    pts_3d: Points3D,
+    hit_mask: BoolMask,
+    project_frame: ProjectFrame,
+) -> tuple[Points3D | None, Points3D | None, tuple[float, float] | None]:
+    """Separate boundary-only UTM vertices from the centroid UTM marker."""
+    mask = np.asarray(hit_mask, dtype=np.bool_)
+    if len(mask) == 0 or not bool(mask.any()):
+        return None, None, None
+
+    feature_3d = as_points3d(pts_3d[mask])
+    b_hits = mask[:-1]
+    c_hit = bool(mask[-1])
+
+    if bool(b_hits.any()):
+        boundary_utm: Points3D | None = project_frame.to_utm_xyz(pts_3d[:-1][b_hits])
+    else:
+        boundary_utm = None
+
+    if c_hit:
+        c_utm = project_frame.to_utm_vec3(
+            (float(pts_3d[-1, 0]), float(pts_3d[-1, 1]), float(pts_3d[-1, 2]))
+        )
+        centroid_utm: tuple[float, float] | None = (float(c_utm[0]), float(c_utm[1]))
+    elif boundary_utm is not None and len(boundary_utm) >= 1:
+        centroid_utm = (
+            float(np.mean(boundary_utm[:, 0])),
+            float(np.mean(boundary_utm[:, 1])),
+        )
+    else:
+        centroid_utm = None
+
+    return feature_3d, boundary_utm, centroid_utm
 
 
 if HAS_QT:
@@ -86,6 +227,7 @@ if HAS_QT:
             self._selected_feature_label: str | None = None
             self._selected_feature_3d: np.ndarray | None = None
             self._selected_feature_utm: np.ndarray | None = None
+            self._selected_feature_centroid_utm: tuple[float, float] | None = None
             self._selected_feature_source_view: str | None = None
 
             self._ortho_pixmap: QPixmap | None = None
@@ -141,59 +283,10 @@ if HAS_QT:
         def _init_footprints(self) -> None:
             """Precompute 3D raycast ground footprints in UTM coordinates for all views."""
             for name, view in self.engine.views.items():
-                w, h = float(view.width), float(view.height)
-                # Sample 8 points around perimeter (corners + edge midpoints)
-                perimeter_px = np.array(
-                    [
-                        [0.5, 0.5],
-                        [w * 0.5, 0.5],
-                        [w - 0.5, 0.5],
-                        [w - 0.5, h * 0.5],
-                        [w - 0.5, h - 0.5],
-                        [w * 0.5, h - 0.5],
-                        [0.5, h - 0.5],
-                        [0.5, h * 0.5],
-                    ],
-                    dtype=np.float64,
-                )
-                pts_3d, hit = self.engine.raycast_pixels(view, perimeter_px)
-                hit_mask = np.asarray(hit, dtype=bool)
-
-                if int(np.count_nonzero(hit_mask)) >= 3:
-                    hit_pts = pts_3d[hit_mask]
-                    utm_pts = self.engine.project_frame.to_utm_xyz(hit_pts)
-                    polygon_utm = [(float(p[0]), float(p[1])) for p in utm_pts]
-                    cx = float(np.mean(utm_pts[:, 0]))
-                    cy = float(np.mean(utm_pts[:, 1]))
-                    min_x = float(np.min(utm_pts[:, 0]))
-                    min_y = float(np.min(utm_pts[:, 1]))
-                    max_x = float(np.max(utm_pts[:, 0]))
-                    max_y = float(np.max(utm_pts[:, 1]))
-                    bounds = (min_x, min_y, max_x, max_y)
-                else:
-                    c_cam = self.engine.project_frame.to_utm_vec3(tuple(view.center))
-                    cx, cy = float(c_cam[0]), float(c_cam[1])
-                    d = 15.0
-                    polygon_utm = [
-                        (cx - d, cy - d),
-                        (cx + d, cy - d),
-                        (cx + d, cy + d),
-                        (cx - d, cy + d),
-                    ]
-                    bounds = (cx - d, cy - d, cx + d, cy + d)
-
-                info = ViewFootprintInfo(
-                    image_name=name,
-                    centroid_utm=(cx, cy),
-                    polygon_utm=polygon_utm,
-                    bounds_utm=bounds,
-                )
+                info, poly_geom = _compute_view_footprint_utm(self.engine, name, view)
                 self._view_footprints[name] = info
-                try:
-                    poly_geom = ShapelyPolygon(polygon_utm).buffer(0)
+                if poly_geom is not None:
                     self._shapely_polygons[name] = poly_geom
-                except Exception:
-                    pass
 
         def set_active_image(self, image_name: str) -> None:
             """Update the active image, re-center mini-map, and compute overlapping views."""
@@ -367,8 +460,13 @@ if HAS_QT:
 
         @property
         def selected_feature_utm(self) -> np.ndarray | None:
-            """UTM coordinates of currently selected feature."""
+            """UTM boundary coordinates of currently selected feature."""
             return self._selected_feature_utm
+
+        @property
+        def selected_feature_centroid_utm(self) -> tuple[float, float] | None:
+            """UTM centroid coordinates of currently selected feature."""
+            return self._selected_feature_centroid_utm
 
         def update_selected_feature(
             self,
@@ -403,7 +501,7 @@ if HAS_QT:
                             x1, y1 = float(pts[1][0]), float(pts[1][1])
                             min_x, max_x = min(x0, x1), max(x0, x1)
                             min_y, max_y = min(y0, y1), max(y0, y1)
-                            sample_pts = np.array(
+                            boundary_pts = np.array(
                                 [
                                     [min_x, min_y],
                                     [0.5 * (min_x + max_x), min_y],
@@ -413,37 +511,44 @@ if HAS_QT:
                                     [0.5 * (min_x + max_x), max_y],
                                     [min_x, max_y],
                                     [min_x, 0.5 * (min_y + max_y)],
-                                    [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)],
                                 ],
                                 dtype=np.float64,
                             )
                         else:
-                            centroid = np.mean(pts, axis=0, keepdims=True)
-                            sample_pts = np.vstack([pts, centroid])
+                            boundary_pts = pts
+
+                        centroid_pt = np.mean(boundary_pts, axis=0, keepdims=True)
+                        all_sample_pts = as_points2d(np.vstack([boundary_pts, centroid_pt]))
 
                         try:
-                            pts_3d, hit = self.engine.raycast_pixels(act_v, sample_pts)
-                            hit_mask = np.asarray(hit, dtype=bool)
-                            if int(np.count_nonzero(hit_mask)) >= 1:
-                                hit_3d = pts_3d[hit_mask]
-                                self._selected_feature_3d = hit_3d
-                                self._selected_feature_utm = self.engine.project_frame.to_utm_xyz(
-                                    hit_3d
-                                )
+                            pts_3d, hit = self.engine.raycast_pixels(act_v, all_sample_pts)
+                            hit_mask = np.asarray(hit, dtype=np.bool_)
+                            feature_3d, boundary_utm, centroid_utm = _split_feature_raycast_utm(
+                                pts_3d, hit_mask, self.engine.project_frame
+                            )
+                            if feature_3d is not None:
+                                self._selected_feature_3d = feature_3d
+                                self._selected_feature_utm = boundary_utm
+                                self._selected_feature_centroid_utm = centroid_utm
                                 self._selected_feature_source_view = src_name
                             else:
                                 self._selected_feature_3d = None
                                 self._selected_feature_utm = None
-                        except Exception:
+                                self._selected_feature_centroid_utm = None
+                        except Exception as exc:
+                            logger.debug("Failed to raycast selected feature: %s", exc)
                             self._selected_feature_3d = None
                             self._selected_feature_utm = None
+                            self._selected_feature_centroid_utm = None
                     else:
                         self._selected_feature_3d = None
                         self._selected_feature_utm = None
+                        self._selected_feature_centroid_utm = None
                 else:
                     self._selected_feature_points = None
                     self._selected_feature_3d = None
                     self._selected_feature_utm = None
+                    self._selected_feature_centroid_utm = None
                     self._selected_feature_source_view = None
             else:
                 self._selected_feature_points = None
@@ -451,6 +556,7 @@ if HAS_QT:
                 self._selected_feature_label = None
                 self._selected_feature_3d = None
                 self._selected_feature_utm = None
+                self._selected_feature_centroid_utm = None
                 self._selected_feature_source_view = None
 
             if self._filter_mode == "Overlap With Selected Feature":
@@ -654,14 +760,21 @@ if HAS_QT:
                     painter.drawEllipse(QPointF(acx_px, acy_px), 6.5, 6.5)
 
             # 4b. Draw Selected Feature Ground Footprint & Target Marker
-            if self._selected_feature_utm is not None and len(self._selected_feature_utm) >= 1:
+            if (
+                self._selected_feature_utm is not None and len(self._selected_feature_utm) >= 1
+            ) or self._selected_feature_centroid_utm is not None:
                 feat_pts_utm = self._selected_feature_utm
-                fcx = float(np.mean(feat_pts_utm[:, 0]))
-                fcy = float(np.mean(feat_pts_utm[:, 1]))
+                if self._selected_feature_centroid_utm is not None:
+                    fcx, fcy = self._selected_feature_centroid_utm
+                elif feat_pts_utm is not None and len(feat_pts_utm) >= 1:
+                    fcx = float(np.mean(feat_pts_utm[:, 0]))
+                    fcy = float(np.mean(feat_pts_utm[:, 1]))
+                else:
+                    fcx, fcy = 0.0, 0.0
                 fpx, fpy = self._utm_to_pixel(fcx, fcy, v_bounds)
 
-                # If 3 or more points, draw ground polygon outline
-                if len(feat_pts_utm) >= 3:
+                # If 3 or more boundary points, draw ground polygon outline
+                if feat_pts_utm is not None and len(feat_pts_utm) >= 3:
                     f_poly_pts = [
                         QPointF(*self._utm_to_pixel(float(p[0]), float(p[1]), v_bounds))
                         for p in feat_pts_utm
@@ -862,6 +975,7 @@ else:
         selected_feature_link_id: str | None = None
         selected_feature_3d: Any = None
         selected_feature_utm: Any = None
+        selected_feature_centroid_utm: tuple[float, float] | None = None
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             pass

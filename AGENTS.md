@@ -42,3 +42,95 @@ Before opening a pull request or marking a feature complete:
   2. Proof of passing type checks, linter runs, and pytest suite.
   3. Mathematical description of any geometric transformations introduced.
 - If `gh` is not authenticated, write PR descriptions to `docs/prs/` and prompt the user to run `gh auth login` if needed.
+
+---
+
+## 5. Raycasting Fallacies Audit & Invariants
+
+Audit of the multi-view 3D raycasting, camera projection, occlusion culling, oblique rectification, and downstream spatial-split / consensus-evaluation pipelines. Every fallacy below must be guarded by automated tests and preserved across future edits.
+
+### Summary Register (F1–F11)
+
+| ID | Subsystem | Location | Status |
+| :--- | :--- | :--- | :--- |
+| **F1** | Camera Distortion, Undistortion & `look_at` | `raylabel/camera.py` | Remediated |
+| **F2** | Float32 Embree Precision & Ray Normalization | `raylabel/_typed/o3d.py` | Remediated |
+| **F3** | Sub-Reconstruction Selection & Camera Deduplication | `raylabel/_typed/odm.py` | Remediated |
+| **F4** | Missing `project_frame` in `raylabel propagate` | `raylabel/cli/annotation.py` | Remediated |
+| **F5** | Premature In-Bounds Filtering & Near-Plane Clipping | `raylabel/annotation/raycaster.py`, `raylabel/geometry.py` | Remediated |
+| **F6** | Unbounded Occlusion Epsilon & `1.5 * r_obj` Blindspot | `raylabel/annotation/raycaster.py` | Remediated |
+| **F7** | Depth-Core AABB Leak, Scalar Clamping & Identity Fallback | `raylabel/annotation/raycaster.py` | Remediated |
+| **F8** | Unwarped Patch Matching & Orthophoto `depth+patch` OOM | `raylabel/annotation/raycaster.py` | Remediated |
+| **F9** | Corner-Only Spatial Split Raycasting & Airborne Fallback | `raylabel/training/spatial_split.py` | Remediated |
+| **F10** | Perimeter-Only Non-Robust 3D Consensus Raycasting | `raylabel/training/consensus_eval.py` | Remediated |
+| **F11** | Mini-Map Centroid-in-Ring Bowtie & 8-Point Footprints | `raylabel/_typed/minimap_widget.py` | Remediated |
+
+### Detailed Fallacy Specifications & Required Invariants
+
+#### F1 — Radial Distortion Foldover, Undamped Newton Undistortion & `look_at` Singularity
+- **Locations:** `raylabel/camera.py` (`_project_points`, `_compute_pixel_rays`, `SimpleRadialIntrinsics`, `OpenCVIntrinsics`, `FisheyeIntrinsics`, `look_at`).
+- **Fallacy:**
+  1. `_project_points` only checks normalized radius against `_corner_radius * domain_scale` (1.25) without enforcing radial distortion monotonicity. Under negative barrel distortion (`k1 < 0`), points far outside the field of view fold back across the distortion turnaround and project inside the sensor as ghost detections.
+  2. `cam_from_img` in `SimpleRadialIntrinsics`, `OpenCVIntrinsics`, and `FisheyeIntrinsics` performs 10 fixed undamped Newton iterations, substitutes `1.0` for singular Jacobian determinants (`abs(det) <= 1e-12`), performs no convergence check, and `_compute_pixel_rays` ignores any returned validity mask.
+  3. `look_at` falls back to `[0, 1, 0]` even when the view direction `z` is collinear with `[0, 1, 0]`, producing zero cross products and a NaN rotation matrix.
+- **Invariant:** Enforce monotonic radial distortion limits (via polynomial derivative roots) in `_project_points` and `FisheyeIntrinsics.img_from_cam`; use damped Newton-Raphson with singular-step zeroing, residual checks, and NaN invalidation in `cam_from_img`; propagate invalid masks into `_compute_pixel_rays`; choose an orthogonal fallback axis in `look_at` when `z` aligns with `[0, 1, 0]`.
+
+#### F2 — Uncentered Float32 Embree Precision Loss & Direction Normalization
+- **Locations:** `raylabel/_typed/o3d.py` (`MeshScene.__init__`, `cast_rays`, `cast_rays_full`).
+- **Fallacy:** Embree `RaycastingScene` stores vertices and ray origins in 32-bit `Float32`. Meshes carrying large coordinate offsets (e.g., UTM coordinates) lose sub-meter precision before raycasting, and non-unit ray directions return scaled `t_hit` values that diverge from Euclidean distance.
+- **Invariant:** Compute an explicit `float64` bounding-box midpoint shift in `MeshScene.__init__`, upload shifted vertices to Embree in `Float32` while retaining original `float64` vertices, shift ray origins and unit-normalize ray directions in `cast_rays` and `cast_rays_full`, and return `np.inf` for invalid/NaN/zero-length rays.
+
+#### F3 — Sub-Reconstruction Selection & Lossy Camera Deduplication
+- **Locations:** `raylabel/_typed/odm.py` (`load_reconstruction`, `save_synthetic_reconstruction`).
+- **Fallacy:** `load_reconstruction` blindly selects `raw[0]` when OpenSfM emits multiple sub-reconstructions instead of selecting the largest component by shot count. `save_synthetic_reconstruction` deduplicates camera models using only `(w, h, proj_type, round(focal_x, 4))`, merging distinct `fy`, principal points, and distortion parameters.
+- **Invariant:** Select the sub-reconstruction with the maximum number of registered shots (logging a warning when multiple exist) and deduplicate cameras on the full intrinsics parameter tuple.
+
+#### F4 — Missing `project_frame` in `raylabel propagate` CLI
+- **Location:** `raylabel/cli/annotation.py` (`propagate`).
+- **Fallacy:** `propagate` constructs `RaycastingEngine` without `project_frame=rec.project_frame`, leaving `offset_xyz = (0, 0, 0)` so `propagate_ortho_polygon` casts rays at full UTM coordinates against a local-frame mesh and misses every triangle.
+- **Invariant:** Always pass `project_frame=rec.project_frame` when instantiating `RaycastingEngine` from a `LoadedReconstruction`.
+
+#### F5 — Premature In-Bounds Filtering Before Image-Frame Clipping, Near-Plane Straddling & Wasted Reverse Raycasts
+- **Locations:** `raylabel/annotation/raycaster.py` (`project_and_test_visibility`, `_propagate_3d_points_to_views`), `raylabel/geometry.py`.
+- **Fallacy:**
+  1. `_propagate_3d_points_to_views` filters projected points to `uv_all[visible]` (already masked by `in_bounds`) before calling `consolidate_clipped_ring`, slicing border-crossing edges diagonally and dropping polygons larger than the target frame (`count_nonzero(visible) < 3`).
+  2. Polygons straddling the target camera near plane drop behind-camera vertices rather than clipping 3D edges against `z >= z_near`.
+  3. Reverse occlusion rays are cast for views whose projected 2D bounding box does not intersect the target frame at all.
+- **Invariant:** Clip straddling 3D polygons against a positive camera near plane, reject non-overlapping views via projected 2D AABB before casting reverse occlusion rays, and pass all unoccluded `in_front` points to `consolidate_clipped_ring` so Shapely clips edges cleanly against image bounds.
+
+#### F6 — Unbounded Diagonal Occlusion Epsilon & `1.5 * r_obj` Occlusion Blindspot
+- **Locations:** `raylabel/annotation/raycaster.py` (`PropagationConfig.resolve_occlusion_eps`, `project_and_test_visibility`, `_propagate_3d_points_to_views`).
+- **Fallacy:**
+  1. Scaling default occlusion epsilon linearly by `scene_diagonal * 1e-3` yields 1.5–3.0 m margins on large surveys, passing rays straight through genuine occluders.
+  2. Applying `extra_occlusion_tol = 1.5 * r_obj` globally along reverse rays in `depth`/`depth+patch` modes disables occlusion culling meters in front of large objects.
+- **Invariant:** Cap default diagonal epsilon (`min(0.15, scene_diagonal * 1e-3)`) combined with distance-proportional tolerance (`2e-3 * dist`); restrict object-radius self-occlusion tolerance to rays clamped by depth-core whose reverse hit lies within the foreground object's neighborhood.
+
+#### F7 — Depth-Core Rectification Fallacies: AABB Leak, Plane-Blind Scalar Clamping, Normal Over-Tilting & No-Op Fallback
+- **Locations:** `raylabel/annotation/raycaster.py` (`_raycast_polygon_depth_core`, `rectify_shape_on_target`), `raylabel/geometry.py`.
+- **Fallacy:**
+  1. The 7x7 core grid samples the polygon's axis-aligned bounding box without a point-in-polygon mask, leaking onto background surfaces for diagonal or concave polygons.
+  2. Clamping compares scalar ray range `t_p` against `p25` rather than residual to the fitted foreground tangent plane, and blends the SVD plane normal 50/50 toward the camera ray, warping genuinely sloped surfaces viewed obliquely.
+  3. Perimeter rays are unprojected twice (`raycast_pixels` then `pixel_rays`).
+  4. `rectify_shape_on_target` propagates across all survey views only to discard `N - 1`, and its fallback reprojects clamped rays back into the same target view (a mathematical identity).
+- **Invariant:** Mask core samples with `points_in_ring`, fit the plane via orthogonal least squares with light regularization (`0.85 * n_svd + 0.15 * n_reg`), clamp perimeter outliers by residual to the fitted plane, reuse single-pass raycasts, and restrict `rectify_shape_on_target` to the target view without an identity reprojection fallback.
+
+#### F8 — Unwarped Template Matching & Orthophoto `depth+patch` Misalignment/OOM
+- **Locations:** `raylabel/annotation/raycaster.py` (`_refine_points_with_patch_matching`, `propagate_ortho_polygon`).
+- **Fallacy:** `_refine_points_with_patch_matching` correlates an unrotated axis-aligned source crop against rotated/cross-heading target frames using a slow nested Python loop without sub-pixel peak refinement or soft epipolar weighting, and `propagate_ortho_polygon` passes `source_ring_uv` and `ortho_tif.name`, risking multi-GB GeoTIFF PIL loads and misaligned ortho-to-perspective patches.
+- **Invariant:** Warp the source template into the target view via the local 3D tangent-plane affine Jacobian, vectorize sliding-window ZNCC + gradient correlation in NumPy with parabolic sub-pixel peak refinement and a soft epipolar prior, and pass `source_ring_uv=None` from `propagate_ortho_polygon`.
+
+#### F9 — Corner-Only Annotation Raycasting, Airborne `view.center` Fallback & Hardcoded Leakage Metric
+- **Location:** `raylabel/training/spatial_split.py` (`compute_spatial_split`).
+- **Fallacy:** Sidecar annotations are raycast only at raw vertices (4 corners for bounding boxes), causing elevated objects to sample background terrain; total ray misses fall back to airborne `view.center` altitude; `leaked_objects_count=0` is hardcoded without post-exclusion verification, and overlapping split-boundary view footprints are not diagnosed.
+- **Invariant:** Sample densified perimeter plus masked interior grid points with foreground-depth outlier filtering; on total ray miss, fall back to the view's ground footprint centroid rather than airborne `view.center`; compute `leaked_objects_count` post-exclusion and warn when adjacent split view footprints overlap.
+
+#### F10 — Perimeter-Only Non-Robust Raycasting in 3D Consensus Evaluation
+- **Location:** `raylabel/training/consensus_eval.py` (`_raycast_shape_to_3d`).
+- **Fallacy:** Raycasting only perimeter samples and averaging with unweighted `np.mean` lets background overshoot hits pull 3D centroids by meters and inflate footprints during DBSCAN consensus clustering.
+- **Invariant:** Combine densified perimeter and interior point-in-ring samples, reject background depth outliers relative to the foreground depth distribution, and compute centroids via `np.median` on inliers.
+
+#### F11 — Mini-Map Centroid-in-Ring Bowtie Artifact & Degenerate Oblique Footprints
+- **Location:** `raylabel/_typed/minimap_widget.py` (`_init_footprints`, `update_selected_feature`, `paintEvent`).
+- **Fallacy:** `update_selected_feature` appends the centroid to the boundary array drawn as a `QPolygonF` ring, creating a self-intersecting bowtie wedge; `_init_footprints` samples only 8 perimeter points, averages surviving hits instead of raycasting the optical center, and silently swallows exceptions.
+- **Invariant:** Store selected-feature boundary UTM vertices separately from the raycast centroid marker; sample a 16-point perimeter plus the optical center in `_init_footprints`, repair geometries safely, and log failures instead of silent `pass`.
+
