@@ -562,12 +562,12 @@ def test_off_nadir_bbox_and_polygon_never_split_into_triangles() -> None:
     v2 = View(name="cam_oblique.jpg", R=r2, t=t2, intrinsics=intr)
     views = {"cam_src.jpg": v1, "cam_oblique.jpg": v2}
 
-    # Even with default task_type="segmentation", a rectangle must stay 1 single rectangle!
+    # With task_type="auto", rectangles stay 1 rectangle and polygons stay 1 polygon!
     engine = RaycastingEngine(
         scene=scene,
         views=views,
         config=PropagationConfig(
-            task_type="segmentation",
+            task_type="auto",
             densify_step_px=5.0,
             min_visible_ratio=0.05,
         ),
@@ -585,8 +585,6 @@ def test_off_nadir_bbox_and_polygon_never_split_into_triangles() -> None:
     assert out_bbox.shape_type == "rectangle"
     assert out_bbox.points.shape == (2, 2)
 
-    # And a polygon must stay 1 single consolidated polygon (never 3 triangles), even if task_type="bbox"
-    engine.config.task_type = "bbox"
     poly_shape = PolygonShape(
         label="roof",
         points=np.array(
@@ -601,6 +599,18 @@ def test_off_nadir_bbox_and_polygon_never_split_into_triangles() -> None:
     out_poly = res_poly["cam_oblique.jpg"][0]
     assert out_poly.shape_type == "polygon"
     assert len(out_poly.points) >= 3
+
+    # Explicit coercion with task_type="bbox" converts polygon -> rectangle
+    engine.config.task_type = "bbox"
+    res_forced_box = engine.propagate_polygon("cam_src.jpg", poly_shape)
+    assert res_forced_box["cam_oblique.jpg"][0].shape_type == "rectangle"
+    assert res_forced_box["cam_oblique.jpg"][0].points.shape == (2, 2)
+
+    # Explicit coercion with task_type="segmentation" converts rectangle -> polygon
+    engine.config.task_type = "segmentation"
+    res_forced_seg = engine.propagate_polygon("cam_src.jpg", bbox_shape)
+    assert res_forced_seg["cam_oblique.jpg"][0].shape_type == "polygon"
+    assert len(res_forced_seg["cam_oblique.jpg"][0].points) >= 3
 
 
 def test_f4_ortho_propagation_with_project_frame_offset(tmp_path: Path) -> None:
@@ -719,9 +729,12 @@ def test_f5_near_plane_straddling_and_aabb_fast_reject() -> None:
         def __init__(self) -> None:
             super().__init__(diagonal=20.0, plane_z=5.0)
             self.calls: int = 0
+            self.offscreen_calls: int = 0
 
         def cast_rays(self, origins: Points3D, directions: Points3D) -> Float64Array:
             self.calls += 1
+            if len(origins) > 0 and bool(np.any(origins[:, 0] < -40.0)):
+                self.offscreen_calls += 1
             return super().cast_rays(origins, directions)
 
     scene = CountingPlanarScene()
@@ -767,8 +780,9 @@ def test_f5_near_plane_straddling_and_aabb_fast_reject() -> None:
     calls_before_off = scene.calls
     res_off = engine.propagate_polygon("v1.jpg", poly, target_views={"v_off.jpg"})
     assert res_off == {}
-    # Only the forward raycast in v1 ran; v_off did NOT trigger reverse raycast
-    assert scene.calls == calls_before_off + 1
+    # Only the forward perimeter + interior raycasts in v1 ran; v_off did NOT trigger reverse raycasts
+    assert scene.calls == calls_before_off + 2
+    assert scene.offscreen_calls == 0
 
 
 def test_f6_large_diagonal_culls_one_meter_occluder() -> None:
@@ -994,10 +1008,12 @@ def test_f7_rectify_shape_on_target_single_view_and_no_source_fallback() -> None
     orig_project = v3.project
 
     class SpyView(View):
-        def project(self, points: Points3D) -> tuple[Points2D, np.ndarray]:
+        def project(
+            self, points: Points3D, *, enforce_fov_domain: bool = True
+        ) -> tuple[Points2D, np.ndarray]:
             nonlocal v3_calls
             v3_calls += 1
-            return orig_project(points)
+            return orig_project(points, enforce_fov_domain=enforce_fov_domain)
 
     spy_v3 = SpyView(name=v3.name, R=v3.R, t=v3.t, intrinsics=v3.intrinsics)
     all_views: dict[str, View] = {**views, "view3.jpg": spy_v3}
@@ -1132,3 +1148,124 @@ def test_f8_propagate_ortho_depth_patch_never_opens_ortho_pil(
     )
     assert "view1.jpg" in propagated
     assert "view2.jpg" in propagated
+
+
+def test_central_occluder_blocks_bridging_and_culls_heavy_interior_occlusion() -> None:
+    """Interior visibility test stops chord-bridging across central occluders and culls <30% visible objects."""
+
+    class CentralPillarScene:
+        @property
+        def diagonal(self) -> float:
+            return 40.0
+
+        def cast_rays(self, origins: Points3D, directions: Points3D) -> Float64Array:
+            t = np.full(len(origins), np.inf, dtype=np.float64)
+            dz = directions[:, 2]
+            valid = np.abs(dz) > 1e-6
+            # Reverse rays from oblique target camera (origins[:, 0] > 2.0):
+            # Rays from (3,0,0) to [-1,1] at Z=5 cross Z=2 at xp = 1.8 + 0.4*X in [1.4, 2.2];
+            # intersect central pillar blocking xp in [1.52, 2.08] (70% central occlusion).
+            for i in np.flatnonzero(valid):
+                if origins[i, 0] > 2.0:
+                    t_pil = (2.0 - origins[i, 2]) / dz[i]
+                    if t_pil > 0.0:
+                        xp = origins[i, 0] + t_pil * directions[i, 0]
+                        yp = origins[i, 1] + t_pil * directions[i, 1]
+                        if 1.52 <= xp <= 2.08 and -2.0 <= yp <= 2.0:
+                            t[i] = t_pil
+                            continue
+                t_gnd = (5.0 - origins[i, 2]) / dz[i]
+                if t_gnd > 0.0:
+                    t[i] = t_gnd
+            return t
+
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+    r1, t1 = look_at(
+        center=np.array([0.0, 0.0, 0.0]),
+        target=np.array([0.0, 0.0, 5.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v1 = View(name="src.jpg", R=r1, t=t1, intrinsics=intr)
+    r2, t2 = look_at(
+        center=np.array([3.0, 0.0, 0.0]),
+        target=np.array([0.0, 0.0, 5.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    v2 = View(name="tgt.jpg", R=r2, t=t2, intrinsics=intr)
+
+    # Large square spanning [-1.0, 1.0]^2 at Z=5 (70% blocked across its center!)
+    sq = np.array([[40.0, 40.0], [60.0, 40.0], [60.0, 60.0], [40.0, 60.0]], dtype=np.float64)
+    engine = RaycastingEngine(
+        scene=CentralPillarScene(),
+        views={"src.jpg": v1, "tgt.jpg": v2},
+        config=PropagationConfig(densify_step_px=2.0, min_visible_ratio=0.5),
+    )
+    res = engine.propagate_polygon("src.jpg", PolygonShape(label="target", points=sq))
+    assert "tgt.jpg" not in res
+
+
+def test_accepted_propagated_shapes_do_not_cascade_in_propagate_dataset(tmp_path: Path) -> None:
+    """Accepting a propagated shape keeps propagated=True and never triggers O(K^2) re-propagation."""
+    scene = MockPlanarScene(diagonal=20.0, plane_z=5.0)
+    views = _create_test_views()
+    intr = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+    r3, t3 = look_at(
+        center=np.array([0.0, 1.0, 0.0]),
+        target=np.array([0.0, 0.0, 5.0]),
+        up=np.array([0.0, -1.0, 0.0]),
+    )
+    views["view3.jpg"] = View(name="view3.jpg", R=r3, t=t3, intrinsics=intr)
+    engine = RaycastingEngine(scene=scene, views=views)
+
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    for k in views:
+        (images_dir / k).write_bytes(b"")
+
+    # Only view2 has an accepted propagated shape; no manual shapes exist anywhere.
+    accepted_prop = PolygonShape(
+        label="roof",
+        points=np.array([[40.0, 40.0], [60.0, 40.0], [60.0, 60.0], [40.0, 60.0]], dtype=np.float64),
+        flags={"propagated": True, "accepted": True},
+        link_id="orig_link_1",
+        source_image="view1.jpg",
+    )
+    write_sidecar(
+        images_dir / "view2.json",
+        Sidecar(
+            image_path="view2.jpg", image_width=100, image_height=100, polygons=[accepted_prop]
+        ),
+    )
+
+    summary = propagate_dataset(engine, images_dir=images_dir)
+    assert summary["source_polygons"] == 0
+    assert summary["propagated_shapes"] == 0
+    assert not (images_dir / "view3.json").exists()
+
+
+def test_rectify_shape_on_target_does_not_mutate_config(tmp_path: Path) -> None:
+    """rectify_shape_on_target leaves engine.config.rectify_mode and images_dir untouched."""
+    scene = MockPlanarScene(diagonal=20.0, plane_z=5.0)
+    views = _create_test_views()
+    cfg = PropagationConfig(rectify_mode="none", images_dir=None)
+    engine = RaycastingEngine(scene=scene, views=views, config=cfg)
+
+    tgt_poly = PolygonShape(
+        label="crate",
+        points=np.array([[30.0, 40.0], [50.0, 60.0]], dtype=np.float64),
+        shape_type="rectangle",
+    )
+    src_poly = PolygonShape(
+        label="crate",
+        points=np.array([[40.0, 40.0], [60.0, 60.0]], dtype=np.float64),
+        shape_type="rectangle",
+    )
+    engine.rectify_shape_on_target(
+        target_name="view2.jpg",
+        target_poly=tgt_poly,
+        source_name="view1.jpg",
+        source_poly=src_poly,
+        images_dir=tmp_path,
+    )
+    assert engine.config.rectify_mode == "none"
+    assert engine.config.images_dir is None

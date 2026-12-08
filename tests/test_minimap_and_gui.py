@@ -18,9 +18,9 @@ from raylabel.annotation.sidecar import (
     load_or_create_sidecar,
     load_sidecar,
     resolve_sidecar_path,
-    sync_save_sidecar,
+    write_sidecar,
 )
-from raylabel.photogrammetry.sample_data import generate_synthetic_drone_dataset
+from tests.synthetic_odm import generate_synthetic_drone_dataset
 
 
 def test_annotate_config_odm_ortho_resolution(tmp_path: Path) -> None:
@@ -175,7 +175,7 @@ def test_raylabel_main_window_propagation_actions(tmp_path: Path) -> None:
         link_id="link_test_999",
     )
     sc.polygons = [manual_shape, prop_shape]
-    sync_save_sidecar(sc, sc_p, images_dir=images_dir, annotations_dir=ann_dir)
+    write_sidecar(sc_p, sc)
 
     # 3. Test clear unedited propagated
     window.clear_propagated_shapes_dataset(only_unedited=True)
@@ -186,7 +186,7 @@ def test_raylabel_main_window_propagation_actions(tmp_path: Path) -> None:
 
     # 4. Test delete linked shapes across dataset
     sc_after.polygons.append(prop_shape)
-    sync_save_sidecar(sc_after, sc_p, images_dir=images_dir, annotations_dir=ann_dir)
+    write_sidecar(sc_p, sc_after)
 
     # Mock selection of shape
     class MockShape:
@@ -255,7 +255,7 @@ def test_dashed_rendering_context_for_propagated_shapes() -> None:
         label="roof",
         points=np.array([[10.0, 10.0], [50.0, 50.0]]),
         shape_type="rectangle",
-        flags={"propagated": False, "accepted": True},
+        flags={"propagated": True, "accepted": True},
     )
     shape_manual = Shape(
         label="roof",
@@ -323,29 +323,21 @@ def test_raylabel_acceptance_and_filter_actions(tmp_path: Path) -> None:
     s1 = MockShapeLive("roof", propagated=True)
     s2 = MockShapeLive("panel", propagated=True)
     s3 = MockShapeLive("chimney", propagated=False)
-    s4 = MockShapeLive("turbine", propagated=False)
-    s4.flags = {"prelabeled": True}
 
     canvas = getattr(window, "canvas", None)
     if canvas is not None:
-        canvas.shapes = [s1, s2, s3, s4]
+        canvas.shapes = [s1, s2, s3]
         canvas.selectedShape = s1
 
-        # Test accept selected shape ('V')
+        # Test accept selected shape ('V'): keeps propagated=True and marks accepted=True
         window.accept_selected_shape()
-        assert not s1.flags.get("propagated")
-        assert s1.flags.get("accepted")
-
-        # Test accept prelabeled shape ('V')
-        canvas.selectedShape = s4
-        window.accept_selected_shape()
-        assert not s4.flags.get("prelabeled")
-        assert s4.flags.get("accepted")
+        assert s1.flags.get("propagated") is True
+        assert s1.flags.get("accepted") is True
 
         # Test accept all candidate shapes ('Shift+V')
         window.accept_all_propagated_shapes()
-        assert not s2.flags.get("propagated")
-        assert s2.flags.get("accepted")
+        assert s2.flags.get("propagated") is True
+        assert s2.flags.get("accepted") is True
 
     # 3. Test mini-map dropdown filter modes
     minimap = window._minimap_widget
@@ -364,9 +356,7 @@ def test_raylabel_acceptance_and_filter_actions(tmp_path: Path) -> None:
                 link_id="link_filter_abc",
             )
         ]
-        sync_save_sidecar(
-            sc1, ann_dir / f"{images[1].stem}.json", images_dir=images_dir, annotations_dir=ann_dir
-        )
+        write_sidecar(ann_dir / f"{images[1].stem}.json", sc1)
 
         # img 2: has accepted/manual shape
         sc2 = load_or_create_sidecar(ann_dir / f"{images[2].stem}.json", images[2], 128, 128)
@@ -377,9 +367,7 @@ def test_raylabel_acceptance_and_filter_actions(tmp_path: Path) -> None:
                 flags={"accepted": True},
             )
         ]
-        sync_save_sidecar(
-            sc2, ann_dir / f"{images[2].stem}.json", images_dir=images_dir, annotations_dir=ann_dir
-        )
+        write_sidecar(ann_dir / f"{images[2].stem}.json", sc2)
 
         # Filter mode: All Views
         minimap.set_filter_mode("All Views")
@@ -431,7 +419,7 @@ def test_raylabel_acceptance_and_filter_actions(tmp_path: Path) -> None:
     # 4. Test RayLabelMainWindow file filter dropdown and mode switching
     if window._file_filter_combo is not None:
         assert window._file_filter_combo.count() == 4
-        window._on_file_filter_changed(1, "Unconfirmed Propagated / AI")
+        window._on_file_filter_changed(1, "Unconfirmed Propagated")
         assert window._file_filter_mode == "unconfirmed"
         window._on_file_filter_changed(2, "Labelled")
         assert window._file_filter_mode == "labelled"
@@ -448,7 +436,7 @@ def test_classify_sidecar_and_file_status(tmp_path: Path) -> None:
         classify_image_file_status,
         classify_sidecar_status,
         load_or_create_sidecar,
-        sync_save_sidecar,
+        write_sidecar,
     )
 
     # 1. Empty sidecar or None -> unlabelled
@@ -470,10 +458,10 @@ def test_classify_sidecar_and_file_status(tmp_path: Path) -> None:
     )
     sc1.polygons.append(manual_shape)
     assert classify_sidecar_status(sc1) == "labelled"
-    sync_save_sidecar(sc1, tmp_path / "img1.json", images_dir=tmp_path)
+    write_sidecar(tmp_path / "img1.json", sc1)
     assert classify_image_file_status("img1.jpg", images_dir=tmp_path) == "labelled"
 
-    # 3. Sidecar with unconfirmed candidate shape -> unconfirmed
+    # 3. Sidecar with unconfirmed propagated shape -> unconfirmed
     cand_prop = PolygonShape(
         label="roof",
         points=np.array([[30.0, 30.0], [40.0, 40.0], [30.0, 40.0]]),
@@ -482,28 +470,9 @@ def test_classify_sidecar_and_file_status(tmp_path: Path) -> None:
     sc1.polygons.append(cand_prop)
     assert classify_sidecar_status(sc1) == "unconfirmed"
 
-    # 4. Accepted candidate shape -> labelled
+    # 4. Accepted propagated shape -> labelled
     cand_prop.flags["accepted"] = True
     assert classify_sidecar_status(sc1) == "labelled"
-
-    # 5. AI prelabeled candidate -> unconfirmed
-    ai_cand = PolygonShape(
-        label="car",
-        points=np.array([[50.0, 50.0], [60.0, 60.0], [50.0, 60.0]]),
-        flags={"prelabeled": True},
-    )
-    sc1.polygons.append(ai_cand)
-    assert classify_sidecar_status(sc1) == "unconfirmed"
-
-    # 6. Audit candidate -> unconfirmed
-    ai_cand.flags["accepted"] = True
-    audit_cand = PolygonShape(
-        label="tree",
-        points=np.array([[70.0, 70.0], [80.0, 80.0], [70.0, 80.0]]),
-        flags={"audit_fn_candidate": True},
-    )
-    sc1.polygons.append(audit_cand)
-    assert classify_sidecar_status(sc1) == "unconfirmed"
 
 
 def test_file_list_filter_gui_and_navigation(tmp_path: Path) -> None:
@@ -625,13 +594,13 @@ def test_file_list_filter_gui_and_navigation(tmp_path: Path) -> None:
     # Test combo label count update
     titles = [
         "All Images (4)",
-        "Unconfirmed Propagated / AI (2)",
+        "Unconfirmed Propagated (2)",
         "Labelled (1)",
         "Unlabelled (1)",
     ]
     update_file_filter_combo_labels(combo, titles)
     assert combo.itemText(0) == "All Images (4)"
-    assert combo.itemText(1) == "Unconfirmed Propagated / AI (2)"
+    assert combo.itemText(1) == "Unconfirmed Propagated (2)"
     assert combo.itemText(2) == "Labelled (1)"
     assert combo.itemText(3) == "Unlabelled (1)"
 
@@ -930,9 +899,9 @@ def test_delete_selected_shapes_auto_prop_and_minimap_refresh(tmp_path: Path) ->
     sc0_p = resolve_sidecar_path(img0.name, images_dir=images_dir, annotations_dir=ann_dir)
     sc1_p = resolve_sidecar_path(img1.name, images_dir=images_dir, annotations_dir=ann_dir)
     sc2_p = resolve_sidecar_path(img2.name, images_dir=images_dir, annotations_dir=ann_dir)
-    sync_save_sidecar(sc0, sc0_p, images_dir=images_dir, annotations_dir=ann_dir)
-    sync_save_sidecar(sc1, sc1_p, images_dir=images_dir, annotations_dir=ann_dir)
-    sync_save_sidecar(sc2, sc2_p, images_dir=images_dir, annotations_dir=ann_dir)
+    write_sidecar(sc0_p, sc0)
+    write_sidecar(sc1_p, sc1)
+    write_sidecar(sc2_p, sc2)
 
     class MockCanvasShape:
         def __init__(self) -> None:
@@ -998,3 +967,100 @@ def test_delete_selected_shapes_auto_prop_and_minimap_refresh(tmp_path: Path) ->
         resolve_sidecar_path(img2.name, images_dir=images_dir, annotations_dir=ann_dir)
     )
     assert len(sc2_final.polygons) == 0
+
+
+def test_single_shape_edit_isolation_and_ai_mask_preservation(tmp_path: Path) -> None:
+    """Verify _on_shape_action marks only moved shapes and _save preserves Labelme masks/points."""
+    if not HAS_QT:
+        pytest.skip("Qt not available in this test environment")
+
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    survey_dir = tmp_path / "survey"
+    res = generate_synthetic_drone_dataset(survey_dir, num_images=2, image_size=64)
+    engine = RaycastingEngine.from_files(mesh_path=res["mesh"], colmap_dir=res["sparse"])
+    images_dir = res["images"]
+    ann_dir = res["annotations"]
+    img0 = sorted(images_dir.glob("*.jpg"))[0]
+
+    window = RayLabelMainWindow(
+        engine=engine, images_dir=images_dir, annotations_dir=ann_dir, task_type="auto"
+    )
+    window.auto_accept_on_edit = True
+    window.auto_propagate_enabled = False
+
+    class MockShape:
+        def __init__(self, shape_type: str, pts: list[list[float]], *, prop: bool = False) -> None:
+            self.label = "roof"
+            self.shape_type = shape_type
+            self.points = pts
+            self.flags = {"propagated": True} if prop else {}
+            self.mask = None
+            self.other_data: dict[str, object] = {}
+
+    shape_a = MockShape("polygon", [[10.0, 10.0], [30.0, 10.0], [30.0, 30.0]], prop=True)
+    shape_b = MockShape("polygon", [[40.0, 40.0], [55.0, 40.0], [55.0, 55.0]], prop=True)
+    point_c = MockShape("point", [[5.0, 5.0]])
+    mask_d = MockShape("mask", [[12.0, 12.0], [31.0, 31.0]])
+    mask_arr = np.zeros((20, 20), dtype=np.uint8)
+    mask_arr[2:18, 2:18] = 255
+    mask_d.mask = mask_arr
+
+    canvas = get_canvas(window)
+    assert canvas is not None
+    canvas.shapes = [shape_a, shape_b, point_c, mask_d]
+    window._image_path = str(img0)
+    window._refresh_shape_snapshot()
+
+    # Move only shape_a
+    shape_a.points = [[12.0, 10.0], [32.0, 10.0], [32.0, 30.0]]
+    window._on_shape_action()
+
+    # Only shape_a becomes edited & accepted; shape_b stays untouched unconfirmed propagated!
+    assert shape_a.flags.get("edited") is True
+    assert shape_a.flags.get("accepted") is True
+    assert shape_a.flags.get("propagated") is True
+    assert not shape_b.flags.get("edited")
+    assert not shape_b.flags.get("accepted")
+
+    # Mask and point must be preserved in sidecar.other_shapes after save!
+    saved = load_sidecar(
+        resolve_sidecar_path(img0.name, images_dir=images_dir, annotations_dir=ann_dir)
+    )
+    assert any(s.get("shape_type") == "point" for s in saved.other_shapes)
+    assert any(s.get("shape_type") == "mask" and s.get("mask") for s in saved.other_shapes)
+    assert len(saved.extractable_polygons()) >= 3
+
+
+def test_minimap_pan_utm_stability_on_zoom(tmp_path: Path) -> None:
+    """Panning in UTM meters keeps viewport center invariant when zoom_factor changes."""
+    if not HAS_QT:
+        pytest.skip("Qt not available in this test environment")
+
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    survey_dir = tmp_path / "survey"
+    res = generate_synthetic_drone_dataset(survey_dir, num_images=2, image_size=64)
+    engine = RaycastingEngine.from_files(mesh_path=res["mesh"], colmap_dir=res["sparse"])
+    widget = OrthophotoMiniMapWidget(engine=engine)
+    widget.resize(300, 300)
+    first_view = next(iter(engine.views.keys()))
+    widget.set_active_image(first_view)
+
+    widget.pan_offset_utm = (12.5, -7.5)
+    b1 = widget.get_viewport_bounds()
+    c1 = (0.5 * (b1[0] + b1[2]), 0.5 * (b1[1] + b1[3]))
+
+    widget.zoom_factor = 2.5
+    b2 = widget.get_viewport_bounds()
+    c2 = (0.5 * (b2[0] + b2[2]), 0.5 * (b2[1] + b2[3]))
+
+    assert np.allclose(c1, c2, atol=1e-6)
