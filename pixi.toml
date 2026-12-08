@@ -2,7 +2,7 @@
 name = "raylabel"
 version = "0.1.0"
 description = "3D multi-view drone photogrammetry annotation propagation and leakage-free dataset export"
-authors = ["Brezemil"]
+authors = ["Emil Brezovsky"]
 channels = ["conda-forge"]
 platforms = ["win-64", "linux-64"]
 

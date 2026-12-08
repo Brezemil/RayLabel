@@ -1,5 +1,6 @@
 # RayLabel: Multi-View Drone Photogrammetry & 3D Raycast Labelling
 
+[![CI](https://github.com/Brezemil/RayLabel/actions/workflows/ci.yml/badge.svg)](https://github.com/Brezemil/RayLabel/actions/workflows/ci.yml)
 [![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -248,4 +249,21 @@ Individual quality gates:
 pixi run lint-check    # ruff check . && ruff format --check .
 pixi run typecheck     # pyright (strict mode; untyped imports isolated to raylabel/_typed/)
 pixi run test          # pytest -q
+```
+
+---
+
+## Citation & License
+
+`RayLabel` is released under the [MIT License](LICENSE). If you use `RayLabel` in academic work, please cite [CITATION.cff](CITATION.cff):
+
+```bibtex
+@software{brezovsky2026raylabel,
+  author  = {Brezovsky, Emil},
+  title   = {RayLabel: Multi-View Drone Photogrammetry 3D Raycast Labelling and Leakage-Free Spatial Dataset Export},
+  year    = {2026},
+  version = {0.1.0},
+  url     = {https://github.com/Brezemil/RayLabel},
+  license = {MIT}
+}
 ```
