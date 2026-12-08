@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "raylabel"
 version = "0.1.0"
-description = "Multi-view drone photogrammetry, raycast annotation propagation, slicing and DINOv3-first SSL"
+description = "3D multi-view drone photogrammetry annotation propagation and leakage-free dataset export"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
@@ -19,7 +19,7 @@ packages = ["raylabel"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = ["typings", ".pixi", "docs/knowledge_base"]
+extend-exclude = ["typings", ".pixi"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "N", "SIM", "RUF"]
@@ -34,7 +34,7 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.pyright]
-include = ["raylabel", "scripts", "tests"]
+include = ["raylabel", "tests"]
 exclude = ["**/__pycache__", ".pixi"]
 stubPath = "typings"
 typeCheckingMode = "strict"
@@ -47,7 +47,5 @@ venv = "default"
 testpaths = ["tests"]
 addopts = "-ra"
 markers = [
-    "gpu: requires a CUDA GPU",
-    "network: requires internet access",
     "slow: long-running",
 ]
