@@ -1,5 +1,5 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-"""Open3D adapter: RaycastingScene, triangle mesh loading/saving, Poisson meshing."""
+"""Open3D adapter: RaycastingScene and triangle mesh loading/saving."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from raylabel.types import (
     Float64Array,
     Int64Array,
     Points3D,
-    UInt8Image,
     Vec3,
     as_points3d,
 )
@@ -142,41 +141,3 @@ def save_mesh(
         tmesh.vertex.colors = o3d.core.Tensor.from_numpy(c_arr)
     o3d.t.io.write_triangle_mesh(path, tmesh)  # type: ignore[arg-type]
     return path
-
-
-def poisson_mesh_from_points(
-    xyz: Points3D,
-    rgb: UInt8Image | None,
-    out_path: Path,
-    depth: int = 8,
-) -> Path:
-    """Generate a Poisson surface reconstruction mesh from a point cloud.
-
-    Computes normals, reconstructs surface via Screened Poisson Surface Reconstruction,
-    crops to point cloud bounding box, and writes out_path (.ply).
-    """
-    pts = as_points3d(xyz)
-    if len(pts) < 4:
-        raise ValueError(f"At least 4 points required for Poisson meshing, got {len(pts)}")
-    pcd: Any = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(pts)
-    if rgb is not None and len(rgb) == len(pts):
-        rgb_norm = np.ascontiguousarray(rgb.astype(np.float64) / 255.0)
-        pcd.colors = o3d.utility.Vector3dVector(rgb_norm)
-    pcd.estimate_normals()
-    mesh, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
-        pcd,
-        depth=int(depth),
-        width=0.0,
-        scale=1.1,
-        linear_fit=False,
-        n_threads=-1,
-        full_depth=2,
-        samples_per_node=1.5,
-        point_weight=4.0,
-    )
-    bbox = pcd.get_axis_aligned_bounding_box()
-    cropped = mesh.crop(bbox)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    o3d.io.write_triangle_mesh(out_path, cropped)  # type: ignore[arg-type]
-    return out_path

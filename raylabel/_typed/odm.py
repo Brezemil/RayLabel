@@ -257,24 +257,28 @@ def load_project_frame(path: Path, ortho_path: Path | None = None) -> ProjectFra
 
     epsg: int | None = None
     offset_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    coords_offset_found: bool = False
     proj4: str = ""
     crs_wkt: str = ""
 
     # 1. Parse coords.txt
     coords_file: Path | None = None
-    for r in candidate_roots:
-        c1 = r / "odm_georeferencing" / "coords.txt"
-        c2 = r / "odm_georeferencing" / "odm_georeferencing_model_geo.txt"
-        c3 = r / "coords.txt"
-        if c1.is_file():
-            coords_file = c1
-            break
-        if c2.is_file():
-            coords_file = c2
-            break
-        if c3.is_file():
-            coords_file = c3
-            break
+    if p.is_file() and p.suffix.lower() == ".txt" and p.name.lower() != "proj.txt":
+        coords_file = p
+    if coords_file is None:
+        for r in candidate_roots:
+            c1 = r / "odm_georeferencing" / "coords.txt"
+            c2 = r / "odm_georeferencing" / "odm_georeferencing_model_geo.txt"
+            c3 = r / "coords.txt"
+            if c1.is_file():
+                coords_file = c1
+                break
+            if c2.is_file():
+                coords_file = c2
+                break
+            if c3.is_file():
+                coords_file = c3
+                break
 
     if coords_file is not None:
         try:
@@ -282,14 +286,18 @@ def load_project_frame(path: Path, ortho_path: Path | None = None) -> ProjectFra
             lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
             if len(lines) >= 1:
                 line1 = lines[0]
-                m = re.search(r"UTM\s+(\d+)\s*([NS])", line1, re.IGNORECASE)
+                m = re.search(r"UTM\s+(?:zone\s+)?(\d+)\s*([NS])", line1, re.IGNORECASE)
                 if m:
                     zone = int(m.group(1))
                     hemi = m.group(2).upper()
                     upper1 = line1.upper()
-                    if "ETRS89" in upper1 or "ETRF" in upper1:
+                    if (
+                        ("ETRS89" in upper1 or "ETRF" in upper1)
+                        and hemi == "N"
+                        and 28 <= zone <= 38
+                    ):
                         epsg = 25800 + zone
-                    elif "NAD83" in upper1:
+                    elif "NAD83" in upper1 and hemi == "N" and 1 <= zone <= 23:
                         epsg = 26900 + zone
                     else:
                         epsg = (32600 if hemi == "N" else 32700) + zone
@@ -308,6 +316,7 @@ def load_project_frame(path: Path, ortho_path: Path | None = None) -> ProjectFra
                     oy = float(parts[1])
                     oz = float(parts[2]) if len(parts) >= 3 else 0.0
                     offset_xyz = (ox, oy, oz)
+                    coords_offset_found = True
         except Exception as exc:
             logger.warning("Error parsing coords file %s: %s", coords_file, exc)
 
@@ -334,7 +343,7 @@ def load_project_frame(path: Path, ortho_path: Path | None = None) -> ProjectFra
                 data: dict[str, Any] = json.loads(gj.read_text(encoding="utf-8"))
                 if epsg is None and "epsg" in data:
                     epsg = int(data["epsg"])
-                if not any(abs(v) > 1e-9 for v in offset_xyz) and "origin_utm" in data:
+                if not coords_offset_found and "origin_utm" in data:
                     orig = data["origin_utm"]
                     offset_xyz = (
                         float(orig[0]),
@@ -478,8 +487,11 @@ def load_reconstruction(path: Path) -> LoadedReconstruction:
         normalizer = float(max(width, height))
         cx = float(cam_d.get("c_x", 0.0)) * normalizer + float(width) * 0.5
         cy = float(cam_d.get("c_y", 0.0)) * normalizer + float(height) * 0.5
-        focal_x = float(cam_d.get("focal_x", cam_d.get("focal", 0.8))) * normalizer
-        focal_y = float(cam_d.get("focal_y", cam_d.get("focal", focal_x / normalizer))) * normalizer
+        focal_x_norm = float(cam_d.get("focal_x", cam_d.get("focal", 0.8)))
+        aspect_ratio = float(cam_d.get("aspect_ratio", 1.0))
+        focal_y_norm = float(cam_d.get("focal_y", focal_x_norm * aspect_ratio))
+        focal_x = focal_x_norm * normalizer
+        focal_y = focal_y_norm * normalizer
         proj_type = str(cam_d.get("projection_type", "perspective")).lower()
         k1 = float(cam_d.get("k1", 0.0))
         k2 = float(cam_d.get("k2", 0.0))
@@ -553,6 +565,11 @@ def load_reconstruction(path: Path) -> LoadedReconstruction:
         cam_id = str(shot_d.get("camera", ""))
         intr_cand = camera_models.get(cam_id)
         if intr_cand is None:
+            logger.warning(
+                "Shot '%s' references missing camera '%s'; using fallback intrinsics",
+                shot_name,
+                cam_id,
+            )
             intr: Intrinsics = next(iter(camera_models.values()), default_intr)
         else:
             intr = intr_cand

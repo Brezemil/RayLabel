@@ -1,15 +1,21 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-"""Shapely adapter: polygon repair, clipping and simplification on NumPy rings."""
+"""Shapely & scikit-image adapter: polygon repair, clipping, overlap checks, and mask contours."""
 
 from __future__ import annotations
 
+import base64
+import io
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 import shapely  # type: ignore[import-untyped]
+from PIL import Image
+from shapely import STRtree  # type: ignore[import-untyped]
 from shapely.geometry import Polygon, box  # type: ignore[import-untyped]
+from skimage.measure import find_contours  # type: ignore[import-untyped]
 
-from raylabel.types import Points2D, as_points2d
+from raylabel.types import Points2D, UInt8Image, as_points2d
 
 BBox = tuple[float, float, float, float]
 """``(xmin, ymin, xmax, ymax)``."""
@@ -159,3 +165,148 @@ def simplify_ring(ring: Points2D, tolerance: float) -> Points2D:
         return pts
     largest = max(parts, key=lambda p: float(p.area))
     return _exterior(largest)
+
+
+def intersection_over_min_area(ring_a: Points2D, ring_b: Points2D) -> float:
+    """Compute Intersection-over-Minimum-Area IoMin = Area(A ∩ B) / min(Area(A), Area(B))."""
+    pts_a = as_points2d(ring_a)
+    pts_b = as_points2d(ring_b)
+    if len(pts_a) < 3 or len(pts_b) < 3:
+        return 0.0
+
+    min_a = np.min(pts_a, axis=0)
+    max_a = np.max(pts_a, axis=0)
+    min_b = np.min(pts_b, axis=0)
+    max_b = np.max(pts_b, axis=0)
+    if max_a[0] <= min_b[0] or max_b[0] <= min_a[0] or max_a[1] <= min_b[1] or max_b[1] <= min_a[1]:
+        return 0.0
+
+    geom_a: Any = Polygon(pts_a)
+    if not geom_a.is_valid:
+        geom_a = shapely.make_valid(geom_a)
+    geom_b: Any = Polygon(pts_b)
+    if not geom_b.is_valid:
+        geom_b = shapely.make_valid(geom_b)
+
+    area_a = float(geom_a.area)
+    area_b = float(geom_b.area)
+    denom = min(area_a, area_b)
+    if denom <= 0.0:
+        return 0.0
+
+    inter_area = float(geom_a.intersection(geom_b).area)
+    return min(1.0, max(0.0, inter_area / denom))
+
+
+def find_cross_split_overlaps(
+    rings_xy: Sequence[Points2D],
+    splits: Sequence[str],
+    max_iomin: float = 0.0,
+) -> list[tuple[int, int, float]]:
+    """Find active (train/val/test) pairs across different splits with IoMin > max_iomin."""
+    active_indices: list[int] = []
+    geoms: list[Any] = []
+    for idx, (ring, split_name) in enumerate(zip(rings_xy, splits, strict=True)):
+        if split_name not in ("train", "val", "test") or len(ring) < 3:
+            continue
+        geom: Any = Polygon(ring)
+        if not geom.is_valid:
+            geom = shapely.make_valid(geom)
+        if geom.is_empty or float(geom.area) <= 0.0:
+            continue
+        active_indices.append(idx)
+        geoms.append(geom)
+
+    if len(geoms) < 2:
+        return []
+
+    tree: Any = STRtree(geoms)
+    left_idxs, right_idxs = tree.query(geoms, predicate="intersects")
+    violations: list[tuple[int, int, float]] = []
+    seen: set[tuple[int, int]] = set()
+    tol = float(max_iomin) + 1e-9
+
+    for pos_a_raw, pos_b_raw in zip(left_idxs, right_idxs, strict=True):
+        pos_a = int(pos_a_raw)
+        pos_b = int(pos_b_raw)
+        if pos_a >= pos_b:
+            continue
+        i = active_indices[pos_a]
+        j = active_indices[pos_b]
+        if splits[i] == splits[j]:
+            continue
+        pair = (i, j)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        geom_a = geoms[pos_a]
+        geom_b = geoms[pos_b]
+        denom = min(float(geom_a.area), float(geom_b.area))
+        if denom <= 0.0:
+            continue
+        inter_area = float(geom_a.intersection(geom_b).area)
+        iomin = min(1.0, max(0.0, inter_area / denom))
+        if iomin > tol:
+            violations.append((i, j, iomin))
+
+    return violations
+
+
+def encode_mask_png_b64(mask: np.ndarray[Any, Any]) -> str:
+    """Encode a 2D boolean/uint8 mask array as Labelme-compatible base64 PNG."""
+    arr = np.asarray(mask)
+    if arr.ndim == 3:
+        arr = arr[:, :, 0]
+    u8 = np.where(arr > 0, np.uint8(255), np.uint8(0))
+    buf = io.BytesIO()
+    Image.fromarray(u8, mode="L").save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def decode_mask_png_b64(mask_b64: str) -> UInt8Image | None:
+    """Decode a Labelme base64 PNG mask string into a 2D uint8 foreground array."""
+    if not mask_b64:
+        return None
+    try:
+        raw = base64.b64decode(mask_b64)
+        with Image.open(io.BytesIO(raw)) as im:
+            gray = im.convert("L")
+            arr = np.asarray(gray, dtype=np.uint8)
+        return np.ascontiguousarray(arr)
+    except Exception:
+        return None
+
+
+def mask_to_exterior_ring(
+    mask_arr: np.ndarray[Any, Any],
+    origin_xy: tuple[float, float],
+    min_area_px: float = 4.0,
+) -> Points2D | None:
+    """Extract the largest exterior polygon ring (N, 2) from a local 2D binary mask."""
+    arr = np.asarray(mask_arr)
+    if arr.ndim == 3:
+        arr = arr[:, :, 0]
+    if arr.ndim != 2 or arr.size == 0:
+        return None
+    padded = np.pad((arr > 0).astype(np.float64), 1, mode="constant", constant_values=0.0)
+    contours = find_contours(padded, level=0.5)
+    best_pts: Points2D | None = None
+    best_area = 0.0
+    ox, oy = float(origin_xy[0]), float(origin_xy[1])
+
+    for cnt in contours:
+        if len(cnt) < 4:
+            continue
+        # cnt columns are (row_pad, col_pad); shift by -0.5 to pixel boundary coordinates
+        xs = cnt[:-1, 1] - 0.5 + ox
+        ys = cnt[:-1, 0] - 0.5 + oy
+        pts = as_points2d(np.column_stack([xs, ys]))
+        repaired = repair_ring(pts)
+        for part in repaired:
+            cand_area = ring_area(part)
+            if cand_area >= min_area_px and cand_area > best_area:
+                simplified = simplify_ring(part, tolerance=0.5)
+                best_pts = simplified if len(simplified) >= 3 else part
+                best_area = cand_area
+
+    return best_pts

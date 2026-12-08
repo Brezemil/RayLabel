@@ -247,11 +247,7 @@ def enable_raylabel_canvas_rendering() -> bool:
             ctx = _orig_render(self, shape=shape, highlighted=highlighted)
             flags = getattr(shape, "flags", None)
             if isinstance(flags, dict):
-                is_candidate = (
-                    bool(flags.get("propagated"))
-                    or bool(flags.get("prelabeled"))
-                    or bool(flags.get("audit_fn_candidate"))
-                )
+                is_candidate = bool(flags.get("propagated"))
                 if is_candidate and not bool(flags.get("accepted")):
                     return dataclasses.replace(cast(Any, ctx), line_style=Qt.PenStyle.DashLine)  # type: ignore[type-var]
             return ctx
@@ -352,16 +348,11 @@ def get_canvas_shapes(window: Any) -> list[Any]:
     return []
 
 
-def extract_polygon_shape(shape: Any) -> PolygonShape | None:
-    """Convert an untyped Labelme Canvas Shape into a RayLabel PolygonShape."""
-    shape_type = str(getattr(shape, "shape_type", "polygon") or "polygon")
-    if shape_type not in ("polygon", "rectangle"):
-        return None
-
+def _extract_shape_pts(shape: Any) -> list[list[float]]:
+    """Extract float [x, y] coordinate pairs from a Labelme Canvas Shape or mock shape."""
     pts_raw: Any = getattr(shape, "points", None)
     if pts_raw is None:
-        return None
-
+        return []
     pts_list: list[list[float]] = []
     for p in cast(list[Any], pts_raw):
         if hasattr(p, "x") and hasattr(p, "y") and callable(p.x):
@@ -372,14 +363,48 @@ def extract_polygon_shape(shape: Any) -> PolygonShape | None:
                 pts_list.append([float(p_item[0]), float(p_item[1])])
             except (IndexError, TypeError, ValueError):
                 continue
+    return pts_list
 
-    if shape_type == "rectangle":
-        if len(pts_list) < 2:
-            return None
-    elif len(pts_list) < 3:
+
+def is_raw_polygon_or_rect(shape: Any) -> bool:
+    """Return True if a live Canvas shape has shape_type 'polygon' or 'rectangle'."""
+    shape_type = str(getattr(shape, "shape_type", "polygon") or "polygon")
+    return shape_type in ("polygon", "rectangle")
+
+
+def extract_polygon_shape(shape: Any) -> PolygonShape | None:
+    """Convert a live Labelme Canvas Shape ('polygon', 'rectangle', or 'mask') into PolygonShape."""
+    shape_type = str(getattr(shape, "shape_type", "polygon") or "polygon")
+    if shape_type not in ("polygon", "rectangle", "mask"):
         return None
 
-    pts = as_points2d(pts_list)
+    pts_list = _extract_shape_pts(shape)
+    if shape_type == "mask":
+        if len(pts_list) < 2:
+            return None
+        mask_raw: Any = getattr(shape, "mask", None)
+        if mask_raw is None:
+            return None
+        from raylabel._typed.shapes import mask_to_exterior_ring
+
+        pts_arr = as_points2d(pts_list)
+        origin_xy = (float(pts_arr[:, 0].min()), float(pts_arr[:, 1].min()))
+        ring = mask_to_exterior_ring(mask_raw, origin_xy=origin_xy)
+        if ring is None or len(ring) < 3:
+            return None
+        pts = ring
+        resolved_st = "polygon"
+    elif shape_type == "rectangle":
+        if len(pts_list) < 2:
+            return None
+        pts = as_points2d(pts_list)
+        resolved_st = "rectangle"
+    else:
+        if len(pts_list) < 3:
+            return None
+        pts = as_points2d(pts_list)
+        resolved_st = "polygon"
+
     label = str(getattr(shape, "label", "") or "")
     group_val = getattr(shape, "group_id", None)
     group_id = int(group_val) if group_val is not None else None
@@ -394,7 +419,7 @@ def extract_polygon_shape(shape: Any) -> PolygonShape | None:
 
     from raylabel.annotation.sidecar import PolygonShape, ShapeType
 
-    st: ShapeType = "rectangle" if shape_type == "rectangle" else "polygon"
+    st: ShapeType = "rectangle" if resolved_st == "rectangle" else "polygon"
     return PolygonShape(
         label=label,
         points=pts,
@@ -405,6 +430,52 @@ def extract_polygon_shape(shape: Any) -> PolygonShape | None:
         source_image=source_image,
         shape_type=st,
     )
+
+
+def serialize_other_canvas_shape(shape: Any) -> dict[str, Any] | None:
+    """Serialize a live non-polygon/non-rectangle Labelme shape ('mask', 'point', etc.) to JSON."""
+    shape_type = str(getattr(shape, "shape_type", "polygon") or "polygon")
+    if shape_type in ("polygon", "rectangle"):
+        return None
+    pts_list = _extract_shape_pts(shape)
+    if not pts_list:
+        return None
+
+    other_data: dict[str, Any] = dict(getattr(shape, "other_data", {}) or {})
+    group_val = getattr(shape, "group_id", None)
+    flags_raw: dict[str, Any] = dict(getattr(shape, "flags", {}) or {})
+    mask_val: Any = getattr(shape, "mask", None)
+    mask_b64: str | None = None
+    if mask_val is not None:
+        if isinstance(mask_val, str):
+            mask_b64 = mask_val
+        else:
+            from raylabel._typed.shapes import encode_mask_png_b64
+
+            mask_b64 = encode_mask_png_b64(mask_val)
+
+    data: dict[str, Any] = dict(other_data)
+    data.update(
+        {
+            "label": str(getattr(shape, "label", "") or ""),
+            "points": pts_list,
+            "group_id": int(group_val) if group_val is not None else None,
+            "description": str(getattr(shape, "description", "") or ""),
+            "shape_type": shape_type,
+            "flags": {str(k): bool(v) for k, v in flags_raw.items()},
+            "mask": mask_b64,
+        }
+    )
+    return data
+
+
+def get_window_image_size(window: Any) -> tuple[int, int]:
+    """Return (width, height) from the active Qt image loaded on window, or (0, 0)."""
+    qimg = getattr(window, "image", None)
+    if qimg is not None and hasattr(qimg, "isNull") and not qimg.isNull():
+        with contextlib.suppress(Exception):
+            return int(qimg.width()), int(qimg.height())
+    return 0, 0
 
 
 def update_canvas_shape_metadata(shape: Any, link_id: str, group_id: int) -> None:
@@ -856,7 +927,7 @@ def setup_file_list_filter_widget(
         combo.addItems(
             [
                 "All Images",
-                "Unconfirmed Propagated / AI",
+                "Unconfirmed Propagated",
                 "Labelled",
                 "Unlabelled",
             ]
