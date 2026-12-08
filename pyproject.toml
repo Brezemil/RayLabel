@@ -8,7 +8,12 @@ version = "0.1.0"
 description = "3D multi-view drone photogrammetry annotation propagation and leakage-free dataset export"
 readme = "README.md"
 requires-python = ">=3.12"
+authors = [{ name = "Emil Brezovsky" }]
 license = { text = "MIT" }
+
+[project.urls]
+Repository = "https://github.com/Brezemil/RayLabel"
+Issues = "https://github.com/Brezemil/RayLabel/issues"
 
 [project.scripts]
 raylabel = "raylabel.cli:app"
