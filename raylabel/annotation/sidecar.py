@@ -1,4 +1,4 @@
-"""Read/merge/write Labelme JSON sidecars.
+"""Read/merge/write Labelme JSON sidecars with single canonical directory resolution.
 
 Coordinate convention: Labelme stores continuous pixel coordinates whose origin is the
 top-left *corner* of the top-left pixel. COLMAP uses the same convention (the centre of
@@ -6,7 +6,7 @@ the top-left pixel is ``(0.5, 0.5)``), so no offset is applied anywhere in RayLa
 
 Propagated shapes carry:
 
-* ``flags["propagated"] = True`` (a boolean, so Labelme's flag UI keeps working),
+* ``flags["propagated"] = True`` (plus ``flags["accepted"] = True`` once verified),
 * ``group_id`` - an int shared by the source shape and all of its propagated copies,
 * ``raylabel`` - extra metadata (``link_id``, ``source_image``); Labelme preserves unknown
   shape keys through its ``other_data`` mechanism.
@@ -26,16 +26,18 @@ from typing import Any, Literal, cast
 
 import numpy as np
 
+from raylabel._typed.shapes import decode_mask_png_b64, mask_to_exterior_ring
 from raylabel.types import Points2D, as_points2d
 
 LABELME_VERSION = "5.5.0"
 JSONDict = dict[str, Any]
 TaskType = Literal["segmentation", "bbox"]
+TaskMode = Literal["auto", "segmentation", "bbox"]
 ShapeType = Literal["polygon", "rectangle"]
 
 
 def ring_to_bbox_points(ring: Points2D) -> Points2D:
-    """Compute 2-point bounding box corners [[xmin, ymin], [xmax, ymax]] from a ring."""
+    """Compute 2-point bounding box corners ``[[xmin, ymin], [xmax, ymax]]`` from a ring."""
     if len(ring) == 0:
         return np.empty((0, 2), dtype=np.float64)
     xmin, ymin = ring.min(axis=0)
@@ -44,7 +46,7 @@ def ring_to_bbox_points(ring: Points2D) -> Points2D:
 
 
 def bbox_to_ring_points(pts: Points2D) -> Points2D:
-    """Convert 2-point bounding box [[x0, y0], [x1, y1]] to 4-point rectangle ring."""
+    """Convert 2-point bounding box ``[[x0, y0], [x1, y1]]`` to a 4-point rectangle ring."""
     if len(pts) == 0:
         return np.empty((0, 2), dtype=np.float64)
     xmin, ymin = pts.min(axis=0)
@@ -87,27 +89,27 @@ class PolygonShape:
         return bool(self.flags.get("accepted", False))
 
     @property
-    def prelabeled(self) -> bool:
-        return bool(self.flags.get("prelabeled", False))
-
-    @property
     def is_candidate(self) -> bool:
-        return (
-            bool(
-                self.propagated
-                or self.flags.get("prelabeled", False)
-                or self.flags.get("audit_fn_candidate", False)
-            )
-            and not self.accepted
-        )
+        """True for propagated shapes awaiting user confirmation."""
+        return bool(self.propagated and not self.accepted)
 
     def ring_points(self) -> Points2D:
         if self.shape_type == "rectangle" or len(self.points) == 2:
             return bbox_to_ring_points(self.points)
         return self.points
 
-    def as_task_type(self, task_type: TaskType) -> PolygonShape:
-        if task_type == "bbox":
+    def as_task_type(self, task_type: TaskMode) -> PolygonShape:
+        effective: TaskType
+        if task_type == "auto":
+            effective = (
+                "bbox"
+                if (self.shape_type == "rectangle" or len(self.points) == 2)
+                else "segmentation"
+            )
+        else:
+            effective = task_type
+
+        if effective == "bbox":
             return PolygonShape(
                 label=self.label,
                 points=ring_to_bbox_points(self.ring_points()),
@@ -203,9 +205,46 @@ class PolygonShape:
         )
 
 
+def mask_dict_to_polygon_shape(data: JSONDict) -> PolygonShape | None:
+    """Convert a Labelme ``mask`` shape dictionary into a polygon ``PolygonShape``."""
+    if data.get("shape_type") != "mask":
+        return None
+    mask_raw = data.get("mask")
+    if not isinstance(mask_raw, str) or not mask_raw:
+        return None
+    pts_raw = data.get("points", [])
+    if not isinstance(pts_raw, list):
+        return None
+    pts_list = cast(list[Any], pts_raw)
+    if len(pts_list) < 2:
+        return None
+    pts = as_points2d(pts_list)
+    origin_xy = (float(np.min(pts[:, 0])), float(np.min(pts[:, 1])))
+    decoded = decode_mask_png_b64(mask_raw)
+    if decoded is None:
+        return None
+    ring = mask_to_exterior_ring(decoded, origin_xy=origin_xy)
+    if ring is None or len(ring) < 3:
+        return None
+
+    meta = cast(JSONDict, data.get("raylabel") or {})
+    flags_raw = cast(dict[str, Any], data.get("flags") or {})
+    group_raw = data.get("group_id")
+    return PolygonShape(
+        label=str(data.get("label", "")),
+        points=ring,
+        group_id=int(group_raw) if group_raw is not None else None,
+        description=str(data.get("description") or ""),
+        flags={str(k): bool(v) for k, v in flags_raw.items()},
+        link_id=cast(str | None, meta.get("link_id")),
+        source_image=cast(str | None, meta.get("source_image")),
+        shape_type="polygon",
+    )
+
+
 @dataclass(slots=True)
 class Sidecar:
-    """In-memory Labelme document. Non-polygon shapes are kept verbatim."""
+    """In-memory Labelme document. Non-polygon/rectangle shapes (e.g. mask, point) are preserved."""
 
     image_path: str
     image_width: int
@@ -214,6 +253,15 @@ class Sidecar:
     other_shapes: list[JSONDict] = field(default_factory=lambda: list[JSONDict]())
     flags: dict[str, bool] = field(default_factory=lambda: dict[str, bool]())
     extra: JSONDict = field(default_factory=lambda: dict[str, Any]())
+
+    def extractable_polygons(self) -> list[PolygonShape]:
+        """Return polygons/rectangles plus exterior rings converted from Labelme ``mask`` shapes."""
+        out = list(self.polygons)
+        for raw in self.other_shapes:
+            converted = mask_dict_to_polygon_shape(raw)
+            if converted is not None:
+                out.append(converted)
+        return out
 
     def to_json(self) -> JSONDict:
         data: JSONDict = dict(self.extra)
@@ -233,6 +281,31 @@ class Sidecar:
 
 LabelmeSidecar = Sidecar
 LabelmeShape = PolygonShape
+
+
+def resolve_annotations_dir(
+    images_dir: Path,
+    annotations_dir: Path | None = None,
+    odm_dir: Path | None = None,
+) -> Path:
+    """Resolve the single canonical Labelme JSON sidecar directory.
+
+    Precedence:
+    1. Explicit ``annotations_dir``
+    2. ``<odm_dir>/annotations`` if that directory already exists
+    3. ``<images_dir.parent>/annotations`` if that directory already exists
+    4. ``images_dir``
+    """
+    if annotations_dir is not None:
+        return Path(annotations_dir)
+    if odm_dir is not None:
+        cand = Path(odm_dir) / "annotations"
+        if cand.is_dir():
+            return cand
+    sibling = Path(images_dir).parent / "annotations"
+    if sibling.is_dir():
+        return sibling
+    return Path(images_dir)
 
 
 def sidecar_path(image_path: Path, annotations_dir: Path | None = None) -> Path:
@@ -302,7 +375,7 @@ def group_id_for_link(link_id: str) -> int:
 
 
 def merge_propagated(sidecar: Sidecar, link_id: str, shapes: list[PolygonShape]) -> int:
-    """Replace previously propagated shapes of ``link_id`` with ``shapes``.
+    """Replace previously unaccepted/unedited propagated shapes of ``link_id`` with ``shapes``.
 
     Manual, edited, or user-accepted shapes are never touched, even if they share the link id.
 
@@ -339,12 +412,16 @@ COMMON_IMAGE_EXTENSIONS: tuple[str, ...] = (
 
 EXCLUDED_JSON_PREFIXES: tuple[str, ...] = (
     "coco_",
+    "instances_",
     "spatial_split",
-    "audit_",
-    "metrics",
-    "eval_",
-    "manifest",
+    "export_",
+    "footprints",
     "summary",
+    "manifest",
+)
+
+EXCLUDED_JSON_NAMES: frozenset[str] = frozenset(
+    {"coco.json", "export_summary.json", "footprints.geojson"}
 )
 
 
@@ -353,21 +430,7 @@ def resolve_view_key(
     json_path: Path,
     sidecar: LabelmeSidecar | None = None,
 ) -> str | None:
-    """Match a sidecar JSON file to a view key in ``views``.
-
-    Checks ``sidecar.image_path``, ``Path(sidecar.image_path).name``,
-    ``json_path.stem`` with common image extensions, case-insensitive stem match
-    against ``views`` keys, and normalized stem match (stripping ``_tile_`` or
-    ``_slice_`` or ``_s<size>_`` tokens).
-
-    Args:
-        views: Mapping of camera view names to View objects.
-        json_path: Path to the sidecar JSON file.
-        sidecar: Optional in-memory LabelmeSidecar object.
-
-    Returns:
-        Matched view key in ``views`` or ``None`` if not found.
-    """
+    """Match a sidecar JSON file to a view key in ``views``."""
     if sidecar is not None and sidecar.image_path:
         if sidecar.image_path in views:
             return sidecar.image_path
@@ -390,7 +453,6 @@ def resolve_view_key(
         if Path(v_key).stem.lower() == stem_lower:
             return v_key
 
-    # Check normalized stem (stripping tile/slice suffixes)
     norm_stem = stem_lower
     if "_tile_" in stem_lower:
         norm_stem = stem_lower.split("_tile_")[0]
@@ -417,174 +479,65 @@ def resolve_sidecar_path(
     images_dir: Path,
     annotations_dir: Path | None = None,
 ) -> Path:
-    """Find the sidecar path for ``image_name`` across ``annotations_dir`` and ``images_dir``.
+    """Resolve the canonical Labelme JSON sidecar path for ``image_name``.
 
-    Prefers the file with the newer ``st_mtime`` if both exist, or whichever exists,
-    defaulting to ``annotations_dir / f"{stem}.json"`` when ``annotations_dir`` is provided,
-    else ``images_dir / f"{stem}.json"``.
-
-    Args:
-        image_name: Image filename or relative path.
-        images_dir: Directory containing imagery.
-        annotations_dir: Optional separate annotations directory.
-
-    Returns:
-        Path to the resolved sidecar JSON file.
+    Always targets the single canonical sidecar directory (``resolve_annotations_dir``).
+    When ``annotations_dir`` is omitted and a legacy sidecar only exists inside
+    ``images_dir``, reads fall back to that file without writing duplicate copies.
     """
     stem = Path(image_name).stem
     json_filename = f"{stem}.json"
-
-    if annotations_dir is not None:
-        ann_path = annotations_dir / json_filename
-        img_path = images_dir / json_filename
-        ann_exists = ann_path.is_file()
-        img_exists = img_path.is_file()
-        if ann_exists and img_exists:
-            try:
-                if img_path.stat().st_mtime > ann_path.stat().st_mtime:
-                    return img_path
-                return ann_path
-            except OSError:
-                return ann_path
-        if ann_exists:
-            return ann_path
-        if img_exists:
-            return img_path
-        return ann_path
-
-    # annotations_dir is None
-    img_path = images_dir / json_filename
-    sibling_ann_dir = images_dir.parent / "annotations"
-    if sibling_ann_dir.is_dir():
-        sib_path = sibling_ann_dir / json_filename
-        sib_exists = sib_path.is_file()
-        img_exists = img_path.is_file()
-        if sib_exists and img_exists:
-            try:
-                if sib_path.stat().st_mtime >= img_path.stat().st_mtime:
-                    return sib_path
-                return img_path
-            except OSError:
-                return sib_path
-        if sib_exists:
-            return sib_path
-        if img_exists:
-            return img_path
-
-    return img_path
+    canonical_dir = resolve_annotations_dir(images_dir, annotations_dir)
+    primary = canonical_dir / json_filename
+    if primary.is_file():
+        return primary
+    if annotations_dir is None:
+        img_fallback = Path(images_dir) / json_filename
+        if img_fallback.is_file():
+            return img_fallback
+    return primary
 
 
 def discover_sidecar_paths(
     images_dir: Path,
     annotations_dir: Path | None = None,
 ) -> list[Path]:
-    """Discover all Labelme sidecar JSON files across images_dir and annotations_dir.
+    """Discover Labelme sidecar JSON files in the canonical sidecar directory.
 
-    Excludes non-sidecar metadata JSONs (starting with coco_, spatial_split,
-    audit_, metrics, eval_, manifest, summary, or named coco.json), deduplicating
-    by filename stem and picking the file with newer modification time when present in both.
-
-    Args:
-        images_dir: Imagery folder path.
-        annotations_dir: Optional annotations folder path.
-
-    Returns:
-        Sorted list of resolved sidecar Paths.
+    Excludes exported dataset/split metadata files and deduplicates by stem in
+    canonical-first order.
     """
+    canonical_dir = resolve_annotations_dir(images_dir, annotations_dir)
     search_dirs: list[Path] = []
-    primary = annotations_dir if annotations_dir is not None else images_dir
-    if primary.is_dir():
-        search_dirs.append(primary)
-
-    if annotations_dir is not None and images_dir.is_dir():
-        if images_dir.resolve() != annotations_dir.resolve():
-            search_dirs.append(images_dir)
-    elif annotations_dir is None:
-        sibling_ann = images_dir.parent / "annotations"
-        if sibling_ann.is_dir() and sibling_ann.resolve() != images_dir.resolve():
-            search_dirs.append(sibling_ann)
+    if canonical_dir.is_dir():
+        search_dirs.append(canonical_dir)
+    if (
+        annotations_dir is None
+        and images_dir.is_dir()
+        and (not canonical_dir.is_dir() or canonical_dir.resolve() != images_dir.resolve())
+    ):
+        search_dirs.append(images_dir)
 
     stem_map: dict[str, Path] = {}
     for sdir in search_dirs:
         for p in sorted(sdir.glob("*.json")):
             if not p.is_file():
                 continue
-            if p.name == "coco.json":
+            if p.name in EXCLUDED_JSON_NAMES:
                 continue
             if any(p.name.startswith(pref) for pref in EXCLUDED_JSON_PREFIXES):
                 continue
-            stem = p.stem
-            if stem not in stem_map:
-                stem_map[stem] = p
-            else:
-                existing = stem_map[stem]
-                try:
-                    if p.stat().st_mtime > existing.stat().st_mtime:
-                        stem_map[stem] = p
-                except OSError:
-                    pass
+            stem_map.setdefault(p.stem, p)
 
     return sorted(stem_map.values())
 
 
-def sync_save_sidecar(
-    sidecar: LabelmeSidecar,
-    primary_path: Path,
-    images_dir: Path | None = None,
-    annotations_dir: Path | None = None,
-) -> None:
-    """Save sidecar to primary_path and mirror to images_dir and annotations_dir if configured.
-
-    Args:
-        sidecar: Labelme sidecar document to write.
-        primary_path: Target primary destination file path.
-        images_dir: Optional image folder to mirror the sidecar to.
-        annotations_dir: Optional annotations folder to mirror the sidecar to.
-    """
-    write_sidecar(primary_path, sidecar)
-    try:
-        primary_parent = primary_path.parent.resolve()
-    except OSError:
-        primary_parent = primary_path.parent
-
-    mirror_dirs: list[Path] = []
-    if images_dir is not None and images_dir.is_dir():
-        mirror_dirs.append(images_dir)
-    if annotations_dir is not None and annotations_dir.is_dir():
-        mirror_dirs.append(annotations_dir)
-
-    # If neither directory was passed explicitly, check for sibling annotations/ or images/
-    if images_dir is None and annotations_dir is None:
-        if primary_parent.name == "images":
-            sib_ann = primary_parent.parent / "annotations"
-            if sib_ann.is_dir():
-                mirror_dirs.append(sib_ann)
-        elif primary_parent.name == "annotations":
-            sib_img = primary_parent.parent / "images"
-            if sib_img.is_dir():
-                mirror_dirs.append(sib_img)
-        elif (primary_parent.parent / "annotations").is_dir():
-            mirror_dirs.append(primary_parent.parent / "annotations")
-
-    seen: set[Path] = {primary_parent}
-    for mdir in mirror_dirs:
-        try:
-            resolved_mdir = mdir.resolve()
-        except OSError:
-            resolved_mdir = mdir
-        if resolved_mdir not in seen:
-            seen.add(resolved_mdir)
-            write_sidecar(mdir / primary_path.name, sidecar)
-
-
 def clear_propagated_shapes(sidecar: Sidecar, only_unedited: bool = False) -> int:
-    """Remove propagated shapes from the sidecar in-place.
+    """Remove unaccepted propagated shapes from the sidecar in-place.
 
     Args:
         sidecar: Sidecar document to modify.
-        only_unedited: If True, only removes propagated shapes that have not been
-            manually edited (flags['edited'] is False or missing). If False,
-            removes all propagated shapes that have not been explicitly accepted.
+        only_unedited: If True, also preserves user-edited propagated shapes.
 
     Returns:
         Number of removed shapes.
@@ -610,20 +563,7 @@ def remove_linked_shapes(
     preserve_accepted_or_edited: bool = False,
     group_id: int | None = None,
 ) -> int:
-    """Remove shapes with matching link_id (or fallback group_id) from the sidecar in-place.
-
-    Args:
-        sidecar: Sidecar document to modify.
-        link_id: The unique propagation link identifier to match.
-        preserve_accepted_or_edited: If True, only removes unaccepted, unedited
-            propagated shapes (preserving manual, accepted, or user-edited shapes).
-            If False, removes all matching shapes.
-        group_id: Optional fallback group_id to match propagated shapes if link_id
-            was not persisted on the source shape.
-
-    Returns:
-        Number of removed shapes.
-    """
+    """Remove shapes with matching link_id (or fallback group_id) from the sidecar in-place."""
     kept: list[PolygonShape] = []
     removed = 0
     for poly in sidecar.polygons:
@@ -651,14 +591,13 @@ ImageStatus = Literal["unconfirmed", "labelled", "unlabelled"]
 def classify_sidecar_status(sidecar: Sidecar | None) -> ImageStatus:
     """Classify the annotation and review status of a sidecar document.
 
-    - "unlabelled": 0 shapes or sidecar is None.
-    - "unconfirmed": Contains at least one candidate shape awaiting review/acceptance
-      (e.g. unaccepted propagated, AI prelabeled, or audit candidate).
-    - "labelled": Contains at least one shape, and all shapes are verified/manual.
+    - "unlabelled": 0 extractable shapes or sidecar is None.
+    - "unconfirmed": Contains at least one unaccepted propagated shape.
+    - "labelled": Contains at least one shape and all shapes are verified/manual.
     """
-    if sidecar is None or not sidecar.polygons:
+    if sidecar is None or (not sidecar.polygons and not sidecar.other_shapes):
         return "unlabelled"
-    has_candidate = any(p.is_candidate for p in sidecar.polygons)
+    has_candidate = any(p.is_candidate for p in sidecar.extractable_polygons())
     if has_candidate:
         return "unconfirmed"
     return "labelled"
@@ -671,15 +610,15 @@ def classify_image_file_status(
 ) -> ImageStatus:
     """Classify image annotation status by inspecting its corresponding sidecar on disk."""
     img_dir = images_dir if images_dir is not None else Path(".")
-    sidecar_path = resolve_sidecar_path(
+    target_path = resolve_sidecar_path(
         image_name,
         images_dir=img_dir,
         annotations_dir=annotations_dir,
     )
-    if not sidecar_path.exists():
+    if not target_path.exists():
         return "unlabelled"
     try:
-        sidecar = load_sidecar(sidecar_path)
+        sidecar = load_sidecar(target_path)
         return classify_sidecar_status(sidecar)
     except Exception:
         return "unlabelled"

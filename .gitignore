@@ -197,7 +197,6 @@ workspace/
 *.jpeg
 *.PNG
 *.png
-!docs/**/*.png
 
 # Photogrammetry & meshes
 *.ply
@@ -206,14 +205,5 @@ workspace/
 *.bin
 *.db
 
-# Model weights & artifacts
+# Local cached weights (kept untracked on disk if present)
 checkpoints/
-runs/
-lightning_logs/
-*.pt
-*.pth
-*.ckpt
-*.safetensors
-
-# Documentation raw scrapes
-docs/knowledge_base/raw/

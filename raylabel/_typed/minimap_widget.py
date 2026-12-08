@@ -12,8 +12,8 @@ import numpy as np
 import shapely  # type: ignore[import-untyped]
 from shapely.geometry import Polygon as ShapelyPolygon  # type: ignore[import-untyped]
 
-from raylabel._typed.eval_viz import load_ortho_backdrop
 from raylabel._typed.labelme_gui import HAS_QT
+from raylabel._typed.raster import load_ortho_backdrop
 from raylabel.types import BoolMask, Points2D, Points3D, as_points2d, as_points3d
 
 if TYPE_CHECKING:
@@ -32,6 +32,26 @@ class ViewFootprintInfo:
     centroid_utm: tuple[float, float]
     polygon_utm: list[tuple[float, float]]
     bounds_utm: tuple[float, float, float, float]  # (xmin, ymin, xmax, ymax)
+
+
+def _point_to_segment_dist(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> float:
+    """Euclidean distance from point (px, py) to segment [(ax, ay), (bx, by)]."""
+    dx = bx - ax
+    dy = by - ay
+    denom = dx * dx + dy * dy
+    if denom <= 1e-12:
+        return float(np.hypot(px - ax, py - ay))
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denom))
+    proj_x = ax + t * dx
+    proj_y = ay + t * dy
+    return float(np.hypot(px - proj_x, py - proj_y))
 
 
 def _extract_polygon_parts(geom: Any) -> list[ShapelyPolygon]:
@@ -214,11 +234,12 @@ if HAS_QT:
             self.annotations_dir = annotations_dir
             self.active_image: str | None = None
             self.zoom_factor: float = 1.0
-            self.pan_offset: QPointF = QPointF(0.0, 0.0)
+            self.pan_offset_utm: tuple[float, float] = (0.0, 0.0)
             self.cycle_layer_index: int = 0  # 0 = none selected, 1..N = overlapping layer index
 
             self._view_footprints: dict[str, ViewFootprintInfo] = {}
             self._shapely_polygons: dict[str, ShapelyPolygon] = {}
+            self._sidecar_cache: dict[str, tuple[int, Any]] = {}
             self._all_overlapping_views: list[tuple[str, float]] = []
             self._overlapping_views: list[tuple[str, float]] = []  # filtered (name, overlap_pct)
             self._filter_mode: str = "All Views"
@@ -235,6 +256,8 @@ if HAS_QT:
 
             self._is_dragging: bool = False
             self._drag_start: QPointF = QPointF(0.0, 0.0)
+            self._press_pos: QPointF | None = None
+            self._drag_distance: float = 0.0
             self._banner_rect: QRectF | None = None
 
             self.setMinimumSize(280, 240)
@@ -300,7 +323,7 @@ if HAS_QT:
 
             self.active_image = resolved
             self.cycle_layer_index = 0
-            self.pan_offset = QPointF(0.0, 0.0)
+            self.pan_offset_utm = (0.0, 0.0)
 
             # Recompute all overlapping views
             self._all_overlapping_views.clear()
@@ -354,7 +377,13 @@ if HAS_QT:
 
                 p = resolve_sidecar_path(name, self.images_dir, self.annotations_dir)
                 if p.is_file():
-                    return load_sidecar(p)
+                    mtime_ns = p.stat().st_mtime_ns
+                    cached = self._sidecar_cache.get(name)
+                    if cached is not None and cached[0] == mtime_ns:
+                        return cached[1]
+                    sc = load_sidecar(p)
+                    self._sidecar_cache[name] = (mtime_ns, sc)
+                    return sc
             except Exception:
                 pass
             return None
@@ -364,13 +393,7 @@ if HAS_QT:
             if sc is None:
                 return False
             for p in getattr(sc, "polygons", []):
-                flags = getattr(p, "flags", {})
-                is_candidate = (
-                    getattr(p, "propagated", False)
-                    or bool(flags.get("prelabeled", False))
-                    or bool(flags.get("audit_fn_candidate", False))
-                )
-                if is_candidate and not getattr(p, "accepted", False):
+                if getattr(p, "propagated", False) and not getattr(p, "accepted", False):
                     return True
             return False
 
@@ -565,11 +588,12 @@ if HAS_QT:
 
         def refresh_filter(self) -> None:
             """Recompute filtered overlapping views when sidecar states change."""
+            self._sidecar_cache.clear()
             self._apply_filter()
             self.update()
 
-        def _get_viewport_bounds(self) -> tuple[float, float, float, float]:
-            """Compute current visible UTM bounding box (xmin, ymin, xmax, ymax) factoring pan and zoom."""
+        def _viewport_center_and_spans(self) -> tuple[float, float, float, float, int, int]:
+            """Return base UTM center (cx, cy), viewport spans (span_w, span_h), and widget dims."""
             if self.active_image is not None and self.active_image in self._view_footprints:
                 fp = self._view_footprints[self.active_image]
                 cx, cy = fp.centroid_utm
@@ -586,11 +610,9 @@ if HAS_QT:
                 cx, cy = 0.0, 0.0
                 half_w, half_h = 50.0, 50.0
 
-            # Apply zoom
             span_w = (half_w * 2.0) / max(self.zoom_factor, 0.05)
             span_h = (half_h * 2.0) / max(self.zoom_factor, 0.05)
 
-            # Maintain aspect ratio of widget
             widget_w = max(self.width(), 10)
             widget_h = max(self.height(), 10)
             widget_aspect = float(widget_w) / float(widget_h)
@@ -601,13 +623,13 @@ if HAS_QT:
             else:
                 span_w = span_h * widget_aspect
 
-            # Convert pan_offset in pixels to UTM coordinates
-            m_per_px_x = span_w / float(widget_w)
-            m_per_px_y = span_h / float(widget_h)
+            return cx, cy, span_w, span_h, widget_w, widget_h
 
-            utm_cx = cx - float(self.pan_offset.x()) * m_per_px_x
-            utm_cy = cy + float(self.pan_offset.y()) * m_per_px_y
-
+        def _get_viewport_bounds(self) -> tuple[float, float, float, float]:
+            """Compute current visible UTM bounding box (xmin, ymin, xmax, ymax) factoring pan and zoom."""
+            cx, cy, span_w, span_h, _, _ = self._viewport_center_and_spans()
+            utm_cx = cx + self.pan_offset_utm[0]
+            utm_cy = cy + self.pan_offset_utm[1]
             return (
                 utm_cx - 0.5 * span_w,
                 utm_cy - 0.5 * span_h,
@@ -869,16 +891,26 @@ if HAS_QT:
                 )
 
         def wheelEvent(self, event: QtGui.QWheelEvent) -> None:  # noqa: N802
-            """Handle mouse wheel: Ctrl+Wheel zooms orthophoto, plain Wheel cycles overlapping camera layers."""
+            """Handle mouse wheel: Ctrl+Wheel cursor-anchored zoom, plain Wheel cycles layers."""
             modifiers = event.modifiers()
             delta = event.angleDelta().y()
 
             if modifiers & Qt.KeyboardModifier.ControlModifier:
-                # Zoom in or out
+                pos = event.position() if hasattr(event, "position") else event.pos()
+                v_before = self._get_viewport_bounds()
+                cursor_x_utm, cursor_y_utm = self._pixel_to_utm(pos.x(), pos.y(), v_before)
+
                 if delta > 0:
                     self.zoom_factor = min(self.zoom_factor * 1.20, 30.0)
                 elif delta < 0:
                     self.zoom_factor = max(self.zoom_factor / 1.20, 0.10)
+
+                v_after = self._get_viewport_bounds()
+                after_x_utm, after_y_utm = self._pixel_to_utm(pos.x(), pos.y(), v_after)
+                self.pan_offset_utm = (
+                    self.pan_offset_utm[0] + (cursor_x_utm - after_x_utm),
+                    self.pan_offset_utm[1] + (cursor_y_utm - after_y_utm),
+                )
                 self.update()
                 event.accept()
             else:
@@ -924,29 +956,69 @@ if HAS_QT:
                         self.image_selected.emit(other_name)
                         return
 
-                # Start dragging (pan)
+                # Start dragging (pan); record click origin for release border hit-test
                 self._is_dragging = True
                 self._drag_start = QPointF(pos.x(), pos.y())
+                self._press_pos = QPointF(pos.x(), pos.y())
+                self._drag_distance = 0.0
             elif btn == Qt.MouseButton.MiddleButton:
                 self._is_dragging = True
                 self._drag_start = QPointF(pos.x(), pos.y())
+                self._press_pos = None
+                self._drag_distance = 0.0
 
         def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
-            """Pan the orthophoto mini-map viewport when dragging."""
+            """Pan the orthophoto mini-map viewport in UTM space when dragging."""
             if self._is_dragging:
                 pos = event.position() if hasattr(event, "position") else event.pos()
                 dx = pos.x() - self._drag_start.x()
                 dy = pos.y() - self._drag_start.y()
                 self._drag_start = QPointF(pos.x(), pos.y())
-                self.pan_offset = QPointF(
-                    self.pan_offset.x() + dx,
-                    self.pan_offset.y() + dy,
+                self._drag_distance += float(np.hypot(dx, dy))
+                _, _, span_w, span_h, widget_w, widget_h = self._viewport_center_and_spans()
+                m_per_px_x = span_w / float(widget_w)
+                m_per_px_y = span_h / float(widget_h)
+                self.pan_offset_utm = (
+                    self.pan_offset_utm[0] - dx * m_per_px_x,
+                    self.pan_offset_utm[1] + dy * m_per_px_y,
                 )
                 self.update()
 
         def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
-            """Stop pan dragging."""
+            """Stop pan dragging; if click without drag, check footprint border click."""
+            was_dragging = self._is_dragging
             self._is_dragging = False
+            btn = event.button()
+            if (
+                was_dragging
+                and btn == Qt.MouseButton.LeftButton
+                and self._press_pos is not None
+                and self._drag_distance < 4.0
+                and self._overlapping_views
+            ):
+                pos = event.position() if hasattr(event, "position") else event.pos()
+                v_bounds = self._get_viewport_bounds()
+                candidates: list[str] = []
+                if 0 < self.cycle_layer_index <= len(self._overlapping_views):
+                    candidates.append(self._overlapping_views[self.cycle_layer_index - 1][0])
+                for other_name, _ in self._overlapping_views:
+                    if other_name not in candidates:
+                        candidates.append(other_name)
+
+                for cand_name in candidates:
+                    fp = self._view_footprints.get(cand_name)
+                    if fp is None or len(fp.polygon_utm) < 3:
+                        continue
+                    pts_px = [self._utm_to_pixel(pt[0], pt[1], v_bounds) for pt in fp.polygon_utm]
+                    n_pts = len(pts_px)
+                    for idx in range(n_pts):
+                        ax, ay = pts_px[idx]
+                        bx, by = pts_px[(idx + 1) % n_pts]
+                        if _point_to_segment_dist(pos.x(), pos.y(), ax, ay, bx, by) <= 6.0:
+                            self.image_selected.emit(cand_name)
+                            self._press_pos = None
+                            return
+            self._press_pos = None
 
         def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:  # noqa: N802
             """Press Enter or Space to switch to highlighted layer."""

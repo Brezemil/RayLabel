@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 
 import numpy as np
@@ -19,16 +18,10 @@ from raylabel._typed.minimap_widget import (
 from raylabel._typed.odm import ProjectFrame
 from raylabel._typed.raster import write_image
 from raylabel.annotation.raycaster import RaycastingEngine
-from raylabel.annotation.sidecar import PolygonShape, Sidecar, write_sidecar
+from raylabel.annotation.sidecar import PolygonShape
 from raylabel.camera import PinholeIntrinsics, View, look_at
-from raylabel.training.consensus_eval import _raycast_shape_to_3d
-from raylabel.training.spatial_split import (
-    ObjectFootprint3D,
-    PartitionZone,
-    SpatialSplitConfig,
-    _verify_post_exclusion_leakage,
-    compute_spatial_split,
-)
+from raylabel.export.grid import SliceSpec
+from raylabel.export.splitter import compute_slice_spatial_split, raycast_polygon_to_utm
 from raylabel.types import Float64Array, Points3D
 
 
@@ -59,7 +52,6 @@ class MockForegroundElevatedScene:
         valid = np.abs(dz) > 1e-6
         idx_valid = np.flatnonzero(valid)
 
-        # First intersect the elevated mound plane
         t_mound = (self.mound_z - origins[idx_valid, 2]) / dz[idx_valid]
         mound_pos = t_mound > 0.0
         pts_mound = origins[idx_valid] + t_mound[:, None] * directions[idx_valid]
@@ -72,7 +64,6 @@ class MockForegroundElevatedScene:
         )
         t[idx_valid[in_mound]] = t_mound[in_mound]
 
-        # Remaining rays fall through to ground plane
         rem = idx_valid[~in_mound]
         if len(rem) > 0:
             t_ground = (self.ground_z - origins[rem, 2]) / dz[rem]
@@ -139,27 +130,16 @@ def _make_oblique_mound_view(name: str = "oblique.png") -> View:
     return View(name=name, R=r, t=t, intrinsics=intr, image_id=1)
 
 
-# ---------------------------------------------------------------------------
-# F9: spatial_split.py Tests
-# ---------------------------------------------------------------------------
-
-
 def test_f9_spatial_split_elevated_mound_corner_graze(tmp_path: Path) -> None:
-    """Verify interior+foreground filtering places bbox centroid on Z=3.0 mound, not Z=0.0."""
-    raw_dir = tmp_path / "images"
-    ann_dir = tmp_path / "annotations"
-    raw_dir.mkdir()
-    ann_dir.mkdir()
-
+    """F9: Interior+foreground filtering places bbox centroid on Z=3.0 mound, not Z=0.0."""
     xs = [0.0, 5.0, 10.0, 15.0]
-    views: dict[str, View] = {}
-    for i, x in enumerate(xs):
-        name = f"drone_{i:03d}.png"
-        views[name] = _make_nadir_view(name, x=x, y=0.0, z=10.0)
-        write_image(raw_dir / name, np.full((256, 256, 3), 64, dtype=np.uint8))
+    views = {
+        f"drone_{i:03d}.png": _make_nadir_view(f"drone_{i:03d}.png", x=x, y=0.0)
+        for i, x in enumerate(xs)
+    }
+    for name in views:
+        write_image(tmp_path / name, np.full((256, 256, 3), 64, dtype=np.uint8))
 
-    # Project corners slightly outside the [-1, 1] x [-1, 1] mound at Z=3.0
-    # so all 4 bbox corners graze onto Z=0.0 ground, while interior hits Z=3.0 mound.
     uv_corners, _ = views["drone_000.png"].project(
         np.array([[-1.15, -1.15, 3.0], [1.15, 1.15, 3.0]], dtype=np.float64)
     )
@@ -174,169 +154,76 @@ def test_f9_spatial_split_elevated_mound_corner_graze(tmp_path: Path) -> None:
         ),
         shape_type="rectangle",
     )
-    write_sidecar(
-        ann_dir / "drone_000.json",
-        Sidecar(image_path="drone_000.png", image_width=256, image_height=256, polygons=[bbox]),
-    )
 
-    scene = MockForegroundElevatedScene(
-        mound_x_range=(-1.0, 1.0),
-        mound_y_range=(-1.0, 1.0),
-        mound_z=3.0,
-        ground_z=0.0,
-    )
+    scene = MockForegroundElevatedScene()
     engine = RaycastingEngine(scene=scene, views=views)
+    full_spec = SliceSpec(0, 0, 256, 256, 256, 256)
+    slice_inputs = [
+        (tmp_path / name, v, full_spec, [bbox] if name == "drone_000.png" else [], ".png")
+        for name, v in views.items()
+    ]
 
-    manifest = compute_spatial_split(
-        SpatialSplitConfig(
-            images_dir=raw_dir,
-            annotations_dir=ann_dir,
-            output_path=tmp_path / "split.json",
-            train_ratio=0.50,
-            val_ratio=0.50,
-            test_ratio=0.0,
-            buffer_m=1.0,
-            engine=engine,
-        )
+    result = compute_slice_spatial_split(
+        engine=engine,
+        slice_inputs=slice_inputs,
+        train_ratio=0.50,
+        val_ratio=0.50,
+        test_ratio=0.0,
+        buffer_m=1.0,
     )
-
-    assert len(manifest.object_footprints) == 1
-    obj = manifest.object_footprints[0]
-    assert obj.centroid_world[2] > 2.0
-    assert abs(obj.centroid_world[2] - 3.0) < 0.1
-    assert manifest.leaked_objects_count == 0
+    assert len(result.objects) == 1
+    assert abs(result.objects[0].centroid_world[2] - 3.0) < 0.1
+    assert result.leaked_objects_count == 0
 
 
 def test_f9_spatial_split_ray_miss_uses_ground_footprint_not_airborne_center(
     tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """When all annotation rays miss, fallback must use ground centroid_world without double UTM shift."""
-    raw_dir = tmp_path / "images"
-    ann_dir = tmp_path / "annotations"
-    raw_dir.mkdir()
-    ann_dir.mkdir()
-
+    """F9: When annotation rays miss, fallback uses ground centroid_world without double UTM shift."""
     xs = [0.0, 5.0, 10.0, 15.0]
-    views: dict[str, View] = {}
-    for i, x in enumerate(xs):
-        name = f"drone_{i:03d}.png"
-        # Cameras fly at Z=50.0 looking at ground Z=0.0
-        views[name] = _make_nadir_view(name, x=x, y=0.0, z=50.0)
-        write_image(raw_dir / name, np.full((256, 256, 3), 64, dtype=np.uint8))
+    views = {
+        f"drone_{i:03d}.png": _make_nadir_view(f"drone_{i:03d}.png", x=x, y=0.0, z=50.0)
+        for i, x in enumerate(xs)
+    }
+    for name in views:
+        write_image(tmp_path / name, np.full((256, 256, 3), 64, dtype=np.uint8))
 
-    # Annotation far off the finite ground patch (y_px ~ 10 -> y_world ~ -59 m, outside [-10, 10])
     miss_poly = PolygonShape(
         label="missed_obj",
         points=np.array([[10.0, 10.0], [30.0, 10.0], [30.0, 20.0], [10.0, 20.0]], dtype=np.float64),
         shape_type="polygon",
     )
-    write_sidecar(
-        ann_dir / "drone_000.json",
-        Sidecar(
-            image_path="drone_000.png", image_width=256, image_height=256, polygons=[miss_poly]
-        ),
-    )
-
-    scene = MockPartialGroundScene(x_bounds=(-30.0, 45.0), y_bounds=(-10.0, 10.0), ground_z=0.0)
+    scene = MockPartialGroundScene(x_bounds=(-45.0, 65.0), y_bounds=(-45.0, 45.0), ground_z=0.0)
     pf = ProjectFrame(offset_xyz=(500000.0, 4000000.0, 100.0))
     engine = RaycastingEngine(scene=scene, views=views, project_frame=pf)
 
-    with caplog.at_level(logging.WARNING):
-        manifest = compute_spatial_split(
-            SpatialSplitConfig(
-                images_dir=raw_dir,
-                annotations_dir=ann_dir,
-                output_path=tmp_path / "split.json",
-                train_ratio=0.50,
-                val_ratio=0.50,
-                test_ratio=0.0,
-                buffer_m=1.0,
-                engine=engine,
-            )
-        )
-
-    assert len(manifest.object_footprints) == 1
-    obj = manifest.object_footprints[0]
-    vf_0 = next(vf for vf in manifest.view_footprints if vf.image_name == "drone_000.png")
-    # Must equal ground footprint centroid in UTM (Z=100.0), NOT airborne view.center (Z=150.0)
-    # and NOT double-shifted (X ~ 1_000_000).
-    assert obj.centroid_world == pytest.approx(vf_0.centroid_world, abs=1e-6)
+    full_spec = SliceSpec(0, 0, 256, 256, 256, 256)
+    slice_inputs = [
+        (tmp_path / name, v, full_spec, [miss_poly] if name == "drone_000.png" else [], ".png")
+        for name, v in views.items()
+    ]
+    result = compute_slice_spatial_split(
+        engine=engine,
+        slice_inputs=slice_inputs,
+        train_ratio=0.50,
+        val_ratio=0.50,
+        test_ratio=0.0,
+        buffer_m=1.0,
+    )
+    assert len(result.objects) == 1
+    obj = result.objects[0]
+    sf0 = next(s for s in result.slices if s.source_image == "drone_000.png")
+    assert obj.centroid_world == pytest.approx(sf0.centroid_world, abs=1e-6)
     assert abs(obj.centroid_world[2] - 100.0) < 1e-6
     assert abs(obj.centroid_world[0] - 500000.0) < 25.0
-    assert any("missed mesh" in rec.message for rec in caplog.records)
 
 
-def test_f9_verify_post_exclusion_leakage_detects_violations() -> None:
-    """Verify _verify_post_exclusion_leakage catches unexcluded cross-split & buffer violations."""
-    obj_a = ObjectFootprint3D(
-        object_id="obj_a",
-        label="car",
-        centroid_world=(1.0, 0.0, 0.0),
-        radius_m=0.5,
-        split="train",
-        views=("v_train.png", "v_val.png"),
-    )
-    obj_b = ObjectFootprint3D(
-        object_id="obj_b",
-        label="car",
-        centroid_world=(2.0, 0.0, 0.0),
-        radius_m=0.5,
-        split="val",
-        views=("v_val.png",),
-    )
-    shape_to_obj = {
-        ("v_train.png", 0): obj_a,
-        ("v_val.png", 0): obj_a,
-        ("v_val.png", 1): obj_b,
-    }
-    view_split_map: dict[str, PartitionZone] = {
-        "v_train.png": "train",
-        "v_val.png": "val",
-    }
-
-    # Without exclusions, obj_a leaks across train/val (and is within buffer_m of obj_b)
-    assert (
-        _verify_post_exclusion_leakage(
-            object_footprints=(obj_a, obj_b),
-            shape_to_obj=shape_to_obj,
-            view_split_map=view_split_map,
-            excluded_shape_indices={},
-            buffer_m=2.0,
-        )
-        == 1
-    )
-
-    # Excluding obj_a from both active splits (or v_val + proximity in v_train) drops leakage to 0
-    assert (
-        _verify_post_exclusion_leakage(
-            object_footprints=(obj_a, obj_b),
-            shape_to_obj=shape_to_obj,
-            view_split_map=view_split_map,
-            excluded_shape_indices={"v_train.png": (0,), "v_val.png": (0,)},
-            buffer_m=2.0,
-        )
-        == 0
-    )
-
-
-# ---------------------------------------------------------------------------
-# F10: consensus_eval.py Tests
-# ---------------------------------------------------------------------------
-
-
-def test_f10_raycast_shape_to_3d_elevated_mound_oblique() -> None:
-    """Verify _raycast_shape_to_3d filters background corner misses on an oblique elevated mound."""
+def test_f10_raycast_polygon_to_utm_oblique_mound() -> None:
+    """F10: raycast_polygon_to_utm filters background corner misses on an oblique elevated mound."""
     view = _make_oblique_mound_view("oblique.png")
-    scene = MockForegroundElevatedScene(
-        mound_x_range=(-1.0, 1.0),
-        mound_y_range=(-1.0, 1.0),
-        mound_z=3.0,
-        ground_z=0.0,
-    )
+    scene = MockForegroundElevatedScene()
     engine = RaycastingEngine(scene=scene, views={"oblique.png": view})
 
-    # Project bbox slightly wider than the mound at Z=3.0 so corners hit Z=0.0 background
     uv_corners, _ = view.project(
         np.array([[-1.15, -1.15, 3.0], [1.15, 1.15, 3.0]], dtype=np.float64)
     )
@@ -351,23 +238,17 @@ def test_f10_raycast_shape_to_3d_elevated_mound_oblique() -> None:
         ),
         shape_type="rectangle",
     )
-
-    centroid, footprint, pts_valid, ok = _raycast_shape_to_3d(engine, view, shape)
-    assert ok is True
+    centroid, rad, pts_stored = raycast_polygon_to_utm(
+        engine, view, shape.ring_points(), (0.0, 0.0, 0.0)
+    )
     assert centroid[2] > 2.5
     assert abs(float(centroid[2]) - 3.0) < 0.1
-    assert len(footprint) >= 3
-    assert len(pts_valid) >= 3
-
-
-# ---------------------------------------------------------------------------
-# F11: minimap_widget.py Tests
-# ---------------------------------------------------------------------------
+    assert rad >= 0.5
+    assert len(pts_stored) >= 3
 
 
 def test_f11_split_feature_raycast_utm_excludes_centroid_from_boundary() -> None:
-    """Verify _split_feature_raycast_utm separates boundary polygon from centroid marker."""
-    # 8-point octagon boundary + 1 center point (9th)
+    """F11: _split_feature_raycast_utm separates boundary polygon from centroid marker."""
     angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
     boundary = np.column_stack([2.0 * np.cos(angles), 2.0 * np.sin(angles), np.full(8, 3.0)])
     center = np.array([[0.0, 0.0, 3.0]], dtype=np.float64)
@@ -385,10 +266,8 @@ def test_f11_split_feature_raycast_utm_excludes_centroid_from_boundary() -> None
 
 
 def test_f11_compute_view_footprint_utm_uses_optical_center_and_repairs_bowtie() -> None:
-    """Verify _compute_view_footprint_utm uses optical center hit for centroid_utm and 16 perimeter samples."""
+    """F11: _compute_view_footprint_utm uses optical center hit for centroid_utm and 16 perimeter samples."""
     view = _make_nadir_view("mound_view.png", x=0.0, y=0.0, z=10.0)
-    # Asymmetric mound around optical center so optical center hits Z=3.0 at (0, 0)
-    # while perimeter hits Z=0.0.
     scene = MockForegroundElevatedScene(
         mound_x_range=(-0.5, 0.5),
         mound_y_range=(-0.5, 0.5),
@@ -406,7 +285,7 @@ def test_f11_compute_view_footprint_utm_uses_optical_center_and_repairs_bowtie()
 
 
 def test_f11_minimap_widget_update_selected_feature_no_bowtie(tmp_path: Path) -> None:
-    """Verify OrthophotoMiniMapWidget.update_selected_feature stores boundary-only UTM polygon."""
+    """F11: OrthophotoMiniMapWidget.update_selected_feature stores boundary-only UTM polygon."""
     if not HAS_QT:
         pytest.skip("Qt not available in this test environment")
 
@@ -417,12 +296,7 @@ def test_f11_minimap_widget_update_selected_feature_no_bowtie(tmp_path: Path) ->
         app = QApplication([])
 
     view = _make_nadir_view("view_0.png", x=0.0, y=0.0, z=10.0)
-    scene = MockForegroundElevatedScene(
-        mound_x_range=(-1.0, 1.0),
-        mound_y_range=(-1.0, 1.0),
-        mound_z=3.0,
-        ground_z=0.0,
-    )
+    scene = MockForegroundElevatedScene()
     pf = ProjectFrame(offset_xyz=(100.0, 200.0, 0.0))
     engine = RaycastingEngine(scene=scene, views={"view_0.png": view}, project_frame=pf)
 

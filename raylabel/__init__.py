@@ -1,4 +1,4 @@
-"""RayLabel: drone photogrammetry, raycast label propagation, slicing and SSL."""
+"""RayLabel: 3D multi-view photogrammetry annotation propagation and leakage-free dataset export."""
 
 import os
 import sys

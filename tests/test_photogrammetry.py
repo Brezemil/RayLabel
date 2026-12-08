@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from raylabel._typed.o3d import MeshScene, poisson_mesh_from_points, save_mesh
+from raylabel._typed.o3d import MeshScene, save_mesh
 from raylabel._typed.odm import (
     ProjectFrame,
     load_project_frame,
@@ -26,8 +26,8 @@ from raylabel.camera import (
     View,
     rodrigues_to_rotmat,
 )
-from raylabel.photogrammetry.sample_data import generate_synthetic_drone_dataset
 from raylabel.types import Float64Array, Points2D, Points3D
+from tests.synthetic_odm import generate_synthetic_drone_dataset
 
 
 def test_o3d_mesh_scene_raycasting(tmp_path: Path) -> None:
@@ -84,23 +84,57 @@ def test_o3d_mesh_scene_raycasting(tmp_path: Path) -> None:
     assert np.allclose(t_hit[:1], t_hit2[:1], atol=1e-4)
 
 
-def test_poisson_mesh_from_points(tmp_path: Path) -> None:
-    """Test Screened Poisson surface reconstruction from 3D points."""
-    pts = np.array(
-        [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [1.0, 1.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.5, 0.5, 0.5],
-        ],
-        dtype=np.float64,
+def test_odm_aspect_ratio_and_utm_zone_regex(tmp_path: Path) -> None:
+    """Verify OpenSfM aspect_ratio, 'UTM zone XXN' parsing, and explicit 0 0 0 coords preservation."""
+    coords_z = tmp_path / "coords_zone.txt"
+    coords_z.write_text("WGS84 UTM zone 33N\n610860 5277713\n", encoding="utf-8")
+    pf_z = load_project_frame(coords_z)
+    assert pf_z.epsg == 32633
+    assert pf_z.offset_xyz == (610860.0, 5277713.0, 0.0)
+
+    # Explicit 0 0 0 in coords.txt must not be clobbered by legacy georef.json
+    explicit_dir = tmp_path / "explicit_zero"
+    (explicit_dir / "odm_georeferencing").mkdir(parents=True)
+    (explicit_dir / "odm_georeferencing" / "coords.txt").write_text(
+        "WGS84 UTM 32N\n0 0 0\n", encoding="utf-8"
     )
-    rgb = np.full((len(pts), 3), 200, dtype=np.uint8)
-    out_mesh = tmp_path / "poisson.ply"
-    res = poisson_mesh_from_points(pts, rgb, out_mesh, depth=6)
-    assert res.exists()
-    assert res.stat().st_size > 0
+    (explicit_dir / "georef.json").write_text(
+        json.dumps({"epsg": 32632, "origin_utm": [500000.0, 5200000.0, 100.0]}),
+        encoding="utf-8",
+    )
+    pf_explicit = load_project_frame(explicit_dir)
+    assert pf_explicit.offset_xyz == (0.0, 0.0, 0.0)
+
+    # OpenSfM camera with aspect_ratio != 1.0 and no explicit focal_y
+    rec_dir = tmp_path / "opensfm_aspect"
+    rec_dir.mkdir(parents=True)
+    rec_json = [
+        {
+            "cameras": {
+                "cam0": {
+                    "projection_type": "perspective",
+                    "width": 1000,
+                    "height": 800,
+                    "focal": 0.9,
+                    "aspect_ratio": 1.25,
+                }
+            },
+            "shots": {
+                "img_0.jpg": {
+                    "camera": "cam0",
+                    "rotation": [0.0, 0.0, 0.0],
+                    "translation": [0.0, 0.0, 0.0],
+                }
+            },
+            "points": {},
+        }
+    ]
+    (rec_dir / "reconstruction.json").write_text(json.dumps(rec_json), encoding="utf-8")
+    rec = load_reconstruction(rec_dir)
+    intr = rec.views["img_0.jpg"].intrinsics
+    assert isinstance(intr, PinholeIntrinsics)
+    assert np.isclose(intr.fx, 900.0)
+    assert np.isclose(intr.fy, 900.0 * 1.25)
 
 
 def test_odm_project_frame_and_paths(tmp_path: Path) -> None:
@@ -297,12 +331,16 @@ def test_generate_synthetic_drone_dataset_odm_layout(tmp_path: Path) -> None:
     assert ann_dir.is_dir()
     assert (workspace / "odm_georeferencing" / "coords.txt").is_file()
 
-    # Verify cleanly constructable via RaycastingEngine.from_odm
+    # Verify cleanly constructable via RaycastingEngine.from_odm and UTM-aligned ortho
     engine = RaycastingEngine.from_odm(workspace)
     assert len(engine.views) == 4
     assert engine.scene is not None
     assert engine.project_frame is not None
     assert engine.project_frame.epsg == 32632
+    assert engine.project_frame.has_offset()
+    gt = read_geotransform(ortho_path)
+    assert np.isclose(gt[0], engine.project_frame.offset_xyz[0] - 35.0, atol=1e-3)
+    assert np.isclose(gt[3], engine.project_frame.offset_xyz[1] + 35.0, atol=1e-3)
 
 
 HELENENSCHACHT_DIR = Path(r"C:\Users\emilb\Documents\GitHub\__data\odm_data_helenenschacht")

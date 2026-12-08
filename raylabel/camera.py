@@ -483,13 +483,18 @@ class View:
         """Alias of :meth:`world_from_cam`."""
         return self.world_from_cam(points)
 
-    def project(self, points: Points3D) -> tuple[Points2D, BoolMask]:
+    def project(
+        self, points: Points3D, *, enforce_fov_domain: bool = True
+    ) -> tuple[Points2D, BoolMask]:
         """Project world points to pixel coordinates."""
-        return _project_points(self.pose, self.intrinsics, points, self.max_radius)
+        limit = self.max_radius if enforce_fov_domain else 10.0
+        return _project_points(self.pose, self.intrinsics, points, limit)
 
-    def project_world(self, points: Points3D) -> tuple[Points2D, BoolMask]:
+    def project_world(
+        self, points: Points3D, *, enforce_fov_domain: bool = True
+    ) -> tuple[Points2D, BoolMask]:
         """Alias of :meth:`project`."""
-        return self.project(points)
+        return self.project(points, enforce_fov_domain=enforce_fov_domain)
 
     def in_image(self, uv: Points2D, margin: float = 0.0) -> BoolMask:
         """Check whether pixel coordinates fall within sensor boundaries."""

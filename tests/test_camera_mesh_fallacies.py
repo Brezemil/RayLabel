@@ -361,3 +361,36 @@ def test_f3_load_largest_subreconstruction_and_camera_dedup(tmp_path: Path) -> N
     assert abs(intr_rb.cx - 1015.0) < 1e-4
     assert abs(intr_rpa.cx - 1000.0) < 1e-4
     assert abs(intr_rpb.cx - 1020.0) < 1e-4
+
+
+def test_project_unbounded_fov_domain_still_enforces_barrel_monotonicity() -> None:
+    """Unbounded projection projects off-frame pinhole vertices for ref_area while still blocking barrel foldover."""
+    pinhole = PinholeIntrinsics(fx=100.0, fy=100.0, cx=50.0, cy=50.0, w=100, h=100)
+    pose = Pose(R=np.eye(3, dtype=np.float64), t=np.zeros(3, dtype=np.float64))
+    view_p = View(name="pin.jpg", R=pose.R, t=pose.t, intrinsics=pinhole)
+    # Normalized radius = 1.5 > 1.25 * sqrt(0.5^2 + 0.5^2) = 0.884
+    far_pt = np.array([[1.5, 0.0, 1.0]], dtype=np.float64)
+    _, ok_bounded = view_p.project(far_pt, enforce_fov_domain=True)
+    uv_unbounded, ok_unbounded = view_p.project(far_pt, enforce_fov_domain=False)
+    assert not bool(ok_bounded[0])
+    assert bool(ok_unbounded[0])
+    assert np.allclose(uv_unbounded[0], [200.0, 50.0], atol=1e-6)
+
+    # Strong negative-k1 barrel lens must STILL reject beyond monotonic turnaround!
+    barrel = OpenCVIntrinsics(
+        fx=300.0,
+        fy=300.0,
+        cx=500.0,
+        cy=500.0,
+        k1=-0.35,
+        k2=0.05,
+        p1=0.0,
+        p2=0.0,
+        width=1000,
+        height=1000,
+    )
+    view_b = View(name="barrel.jpg", R=pose.R, t=pose.t, intrinsics=barrel)
+    _, ok_fold = view_b.project(
+        np.array([[2.0, 0.0, 1.0]], dtype=np.float64), enforce_fov_domain=False
+    )
+    assert not bool(ok_fold[0])

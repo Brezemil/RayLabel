@@ -1,11 +1,9 @@
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
-"""GDAL adapter: windowed raster reads, georeferenced writes, DSM gridding, hole filling."""
+"""GDAL adapter: windowed raster reads, georeferenced writes, and orthophoto backdrop loading."""
 
 from __future__ import annotations
 
 import contextlib
-import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -14,7 +12,7 @@ from typing import Any, Self
 import numpy as np
 from osgeo import gdal, osr  # type: ignore[import-untyped]
 
-from raylabel.types import Float32Array, Float64Array, UInt8Image
+from raylabel.types import Float64Array, UInt8Image
 
 gdal.UseExceptions()
 
@@ -211,62 +209,6 @@ class GeoTiffWriter:
         return self.path
 
 
-def grid_points(
-    xyz: Float64Array,
-    grid: GeoGrid,
-    out_path: Path,
-    radius: float,
-    nodata: float = -9999.0,
-    max_points: int = 12,
-) -> Path:
-    """Interpolate scattered ``(N, 3)`` points onto ``grid`` with ``gdal.Grid`` (IDW, nearest-N).
-
-    Points are written to a temporary CSV that GDAL reads through its CSV driver.
-    """
-    fd, csv_name = tempfile.mkstemp(suffix=".csv")
-    os.close(fd)
-    csv_path = Path(csv_name)
-    try:
-        with csv_path.open("w", encoding="ascii") as fh:
-            fh.write("X,Y,Z\n")
-            np.savetxt(fh, xyz, delimiter=",", fmt="%.4f")
-        src: Any = gdal.OpenEx(
-            str(csv_path),
-            gdal.OF_VECTOR,
-            open_options=["X_POSSIBLE_NAMES=X", "Y_POSSIBLE_NAMES=Y", "Z_POSSIBLE_NAMES=Z"],
-        )
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        x1 = grid.x0 + grid.width * grid.res
-        y1 = grid.y0 - grid.height * grid.res
-        opts: Any = gdal.GridOptions(
-            format="GTiff",
-            outputType=gdal.GDT_Float32,
-            width=grid.width,
-            height=grid.height,
-            outputBounds=[grid.x0, grid.y0, x1, y1],
-            outputSRS=f"EPSG:{grid.epsg}",
-            algorithm=(
-                f"invdistnn:power=2.0:radius={radius}:max_points={max_points}"
-                f":min_points=1:nodata={nodata}"
-            ),
-            zfield="Z",
-            creationOptions=["TILED=YES", "COMPRESS=DEFLATE"],
-        )
-        ds: Any = gdal.Grid(str(out_path), src, options=opts)
-        ds.GetRasterBand(1).SetNoDataValue(nodata)
-        ds.FlushCache()
-        ds = None
-        src = None
-    finally:
-        csv_path.unlink(missing_ok=True)
-    return out_path
-
-
-def read_band_f32(path: Path) -> Float32Array:
-    ds: Any = gdal.Open(str(path), gdal.GA_ReadOnly)
-    return np.asarray(ds.GetRasterBand(1).ReadAsArray(), dtype=np.float32)
-
-
 def read_geotransform(path: Path) -> tuple[float, float, float, float, float, float]:
     """Read 6-element GDAL geotransform tuple (x0, res_x, rot_x, y0, rot_y, res_y)."""
     ds: Any = gdal.Open(str(path), gdal.GA_ReadOnly)
@@ -316,3 +258,35 @@ def write_rgba_cog(
     writer = GeoTiffWriter(path, grid=grid, bands=4, dtype="uint8")
     writer.write_block(0, 0, rgba)
     return writer.finalize(cog=True)
+
+
+def load_ortho_backdrop(
+    ortho_path: Path | None,
+    max_dim: int = 2048,
+) -> tuple[UInt8Image, tuple[float, float, float, float]] | None:
+    """Load an orthophoto raster as a downsampled RGB array and extent (xmin, xmax, ymin, ymax)."""
+    if ortho_path is None or not ortho_path.exists():
+        return None
+    try:
+        gt = read_geotransform(ortho_path)
+        with RasterReader(ortho_path) as reader:
+            w, h = reader.width, reader.height
+            if w <= 0 or h <= 0:
+                return None
+            step = max(1, max(w // max_dim, h // max_dim))
+            rgb = reader.read_rgb(0, 0, w, h)
+            if step > 1:
+                rgb = np.ascontiguousarray(rgb[::step, ::step])
+
+        x0, dx, _rx, y0, _ry, dy = gt
+        xmin = float(x0)
+        xmax = float(x0 + float(w) * dx)
+        ymin = float(y0 - float(h) * abs(dy))
+        ymax = float(y0)
+        if xmin > xmax:
+            xmin, xmax = xmax, xmin
+        if ymin > ymax:
+            ymin, ymax = ymax, ymin
+        return rgb, (xmin, xmax, ymin, ymax)
+    except Exception:
+        return None
