@@ -1,42 +1,37 @@
 ---
 name: raylabel-dev-checklist
 description: >-
-  Verification checklist and architectural patterns for adding or modifying CLI commands,
-  spatial-split consumers, sidecar I/O, and DINOv3 backbones in RayLabel.
+  Verification checklist and architectural patterns for modifying RayLabel's CLI commands,
+  3D raycast propagation, canonical Labelme sidecars, GUI widgets, or slice-direct 3D dataset export.
 ---
 
 # RayLabel Development & Invariant Checklist
 
-Use this skill when modifying or extending RayLabel's photogrammetry, annotation propagation, spatial splitting, active learning, or evaluation pipelines.
+Use this skill when modifying or extending RayLabel's photogrammetry loading, 3D raycast annotation propagation, Labelme GUI integration, or slice-direct 3D dataset export pipelines.
 
-## 1. Spatial Split & Leakage Prevention
-- Never parse `spatial_split.json` with raw `json.loads(...)` key lookups.
-- Always load the manifest via `load_spatial_split(split_file)` from `raylabel.training.spatial_split`.
-- Use `manifest.images_for_split(split)` or `manifest.active_images(split)` to filter views, and always filter out polygon indices listed in `manifest.excluded_shape_indices`.
+## 1. Unified 3D Spatial Export & Leakage Prevention (`raylabel/export/`)
+- Always use `compute_slice_grid`, `validate_raw_uav_images`, and `clip_polygons_to_slice` from `raylabel.export.grid` and `compute_slice_spatial_split` / `export_dataset` from `raylabel.export`.
+- Guard raw UAV perspective inputs via `validate_raw_uav_images(images_dir)` (`is_derived_geo_raster`) so orthophotos and DSMs/DEMs never enter exported image tiles.
+- Enforce both cross-split ground footprint isolation (`IoMin <= max_footprint_overlap`) and 3D annotated object isolation (`link_id` + `object_cluster_eps_m`), diverting conflicting, buffer-zone, and off-mesh (`< 3` hits) slices into `images/buffer/`.
+- Respect `--verified-only` default (`True`): only export manual shapes (`not p.is_candidate`) and explicitly accepted propagated shapes (`flags.accepted == True`).
 
-## 2. Sidecar Discovery & Dual-Folder Syncing
-- Use `resolve_view_key`, `resolve_sidecar_path`, `discover_sidecar_paths`, and `sync_save_sidecar` from `raylabel.annotation.sidecar`.
-- Ensure both `"polygon"` ($\ge 3$ vertices) and `"rectangle"` ($2$ corner vertices) shapes are handled when `--task-type bbox` is active.
+## 2. Single Canonical Sidecar Resolution (`raylabel/annotation/sidecar.py`)
+- Always use `resolve_annotations_dir`, `resolve_sidecar_path`, `discover_sidecar_paths`, `load_sidecar`, and `write_sidecar` instead of duplicating path lookup or writing dual-folder mirrors.
+- Respect `TaskMode = Literal["auto", "segmentation", "bbox"]` during annotation/propagation (`auto` preserves `"rectangle"` vs `"polygon"` per shape) and `TaskType = Literal["segmentation", "bbox"]` during dataset export.
+- Preserve non-polygon/non-rectangle Labelme items (`mask`, `point`, `line`, `circle`, `linestrip`) in `sidecar.other_shapes` and extract exterior contours from `mask` shapes via `Sidecar.extractable_polygons()`.
 
-## 3. Raw-UAV Perspective Imagery Guard
-- Always call `is_derived_geo_raster(path)` from `raylabel.slicing.slicer` (or `validate_raw_uav_images`) before training, slicing, prelabeling, auditing, or evaluating.
-
-## 4. ODM Project Resolution & Modular CLI Architecture (`raylabel/cli/`)
+## 3. ODM Project Resolution & Three-Command CLI (`raylabel/cli/`)
 - Always resolve ODM project directories via `resolve_odm_paths`, `load_reconstruction`, and `ProjectFrame` from `raylabel._typed.odm`.
-- Keep Open3D raycasting in ODM's local offset frame and apply `engine.project_frame` (`to_utm_xyz`, `to_utm_vec3`, `to_utm_bounds_xy`) in `float64` when exporting map-space footprints, GeoJSONs, and orthophoto backdrops.
-- Place CLI commands in their respective domain module under `raylabel/cli/` (`photogrammetry.py`, `annotation.py`, `training.py`, `evaluation.py`) using the shared `app` and `console` from `raylabel/cli/_common.py`.
-- Re-export any new command function in `raylabel/cli/__init__.py` (`__all__`) to maintain backward compatibility.
-- Whenever adding or modifying CLI commands or flags, update both the Quick Reference tables at the top of `README.md` and the `[tasks]` table in `pixi.toml`.
+- Keep Open3D/Embree raycasting in ODM's local offset frame and apply `engine.project_frame` (`to_utm_xyz`, `to_utm_vec3`, `to_utm_bounds_xy`) in `float64` when exporting UTM footprints, GeoJSONs, and orthophoto backdrops.
+- Keep all CLI surface strictly limited to the three commands (`annotate`, `propagate`, `export`) across `raylabel/cli/` (`_common.py`, `annotation.py`, `export.py`, `__init__.py`), and update both `README.md` and `pixi.toml` `[tasks]` if flags change.
 
-## 5. Labelme GUI Dock, Toolbar & Shortcut Invariants (`raylabel/_typed/labelme_gui.py`)
-- Register any custom `QDockWidget` (`toggleViewAction()`) in Labelme's `&View` menu (`window._menus.view`) and re-capture `window._default_state = window.saveState()` after adding docks/toolbars so `View -> Reset Layout` preserves them.
-- Keep RayLabel toolbar actions on a dedicated secondary toolbar row (`window.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)`) with compact `iconText` labels and group destructive operations under the `Delete / Clear ▾` `QToolButton` (`InstantPopup`) to prevent `...` toolbar overflow.
-- Never bind single-key shortcuts `A` or `D` to custom actions (Labelme reserves `A`/`D` for Previous/Next Image); use `V` and `Shift+V` for candidate shape verification and `R` for on-demand single-shape oblique rectification (`Rectify (R)`).
-- Keep the oblique rectification mode selector (`combo_raylabel_rectify_mode`: `none`, `depth`, `depth+patch`) synchronized with `engine.config.rectify_mode`, defaulting to `"none"` so rectification is always optional and toggleable.
-- Ensure all auto-verification paths (including `audit-labels --auto-correct`) set `flags["accepted"] = True` and preserve `p.accepted` shapes during `prelabel`.
+## 4. Labelme GUI, Mini-Map & DLL Hygiene (`raylabel/_typed/labelme_gui.py`, `raylabel/_typed/minimap_widget.py`, `raylabel/annotation/app.py`)
+- Register custom `QDockWidget` actions in `window._menus.view` and re-capture `window._default_state = window.saveState()` after setup.
+- Keep RayLabel actions on a dedicated secondary toolbar row (`addToolBarBreak`) with `Delete / Clear ▾` (`InstantPopup`) and the `combo_raylabel_rectify_mode` selector (`none`, `depth`, `depth+patch`).
+- Keep `A` and `D` unbound for Previous/Next Image; bind `P` (propagate), `V` / `Shift+V` (accept selected / all), and `R` (rectify selected). Invoke Labelme's `_matches_file_search(image_path=...)` by keyword.
+- Preserve `flags["propagated"] = True` alongside `flags["accepted"] = True` on verification, and diff per-shape vertex snapshots by `id(shape)` in `_on_shape_action`.
+- Do not add `opencv` to Windows `pixi.toml` dependencies (`qt6-main` collides with PyPI `PySide6`); use `skimage.measure.find_contours` inside `raylabel/_typed/shapes.py`.
 
-## 6. Pre-Commit Validation
-1. Verify zero `# type: ignore` comments exist outside `raylabel/_typed/`.
-2. Run `pixi run lint-check` (Ruff lint & format).
-3. Run `pixi run typecheck` (Pyright strict mode).
-4. Run `pixi run test` (Pytest suite).
+## 5. Pre-Commit Validation
+1. Verify zero `# type: ignore` comments and zero untyped third-party imports (`open3d`, `labelme`, `PySide6`, `osgeo`, `shapely`, `matplotlib`, `skimage`) exist outside `raylabel/_typed/`.
+2. Run `pixi run check` (`lint-check`, `typecheck`, `test`) — zero errors permitted.
