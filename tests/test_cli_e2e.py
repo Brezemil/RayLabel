@@ -12,14 +12,22 @@ from raylabel.cli import app
 from tests.synthetic_odm import generate_synthetic_drone_dataset
 
 runner = CliRunner()
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_CLI_ENV = {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160"}
+
+
+def _plain_output(text: str) -> str:
+    """Strip Rich/ANSI escape sequences and collapse line wrapping for assertions."""
+    return " ".join(_ANSI_CSI_RE.sub("", text).split())
 
 
 def test_cli_exposes_only_three_commands() -> None:
     """CLI top-level help exposes strictly annotate, propagate, and export."""
-    res = runner.invoke(app, ["--help"])
+    res = runner.invoke(app, ["--help"], env=_CLI_ENV)
     assert res.exit_code == 0
+    out = _plain_output(res.output)
     for cmd in ("annotate", "propagate", "export"):
-        assert re.search(rf"\b{cmd}\b", res.output)
+        assert re.search(rf"\b{cmd}\b", out)
     for removed in (
         "train-ssl",
         "train-model",
@@ -32,18 +40,18 @@ def test_cli_exposes_only_three_commands() -> None:
         "fetch-sample",
         "gpu-info",
     ):
-        assert removed not in res.output
+        assert removed not in out
 
 
 def test_cli_annotate_headless_and_missing_args(tmp_path: Path) -> None:
     """Test annotate validation errors and headless execution with --odm-dir."""
-    res_fail = runner.invoke(app, ["annotate", "--headless"])
+    res_fail = runner.invoke(app, ["annotate", "--headless"], env=_CLI_ENV)
     assert res_fail.exit_code != 0
-    assert "Provide --odm-dir or explicit --images-dir" in res_fail.output
+    assert "Provide --odm-dir or explicit --images-dir" in _plain_output(res_fail.output)
 
     survey = tmp_path / "survey_ann"
     generate_synthetic_drone_dataset(survey, num_images=3, image_size=128)
-    res_ok = runner.invoke(app, ["annotate", "--odm-dir", str(survey), "--headless"])
+    res_ok = runner.invoke(app, ["annotate", "--odm-dir", str(survey), "--headless"], env=_CLI_ENV)
     assert res_ok.exit_code == 0, res_ok.output
 
 
@@ -67,9 +75,10 @@ def test_cli_propagate_and_export_e2e(tmp_path: Path) -> None:
             "--min-visible-ratio",
             "0.25",
         ],
+        env=_CLI_ENV,
     )
     assert res_prop.exit_code == 0, res_prop.output
-    assert "Propagated Shapes" in res_prop.output
+    assert "Propagated Shapes" in _plain_output(res_prop.output)
     assert len(list(ann_dir.glob("*.json"))) >= 3
 
     # 2. Export verified-only (manual + accepted) vs include-unverified with --format all and pad mode
@@ -92,6 +101,7 @@ def test_cli_propagate_and_export_e2e(tmp_path: Path) -> None:
             "pad",
             "--include-unverified",
         ],
+        env=_CLI_ENV,
     )
     assert res_exp_pad.exit_code == 0, res_exp_pad.output
     assert (out_pad / "annotations" / "instances_train.json").is_file()
@@ -120,6 +130,7 @@ def test_cli_propagate_and_export_e2e(tmp_path: Path) -> None:
             "--output-dir",
             str(tmp_path / "export_bad"),
         ],
+        env=_CLI_ENV,
     )
     assert res_bad.exit_code != 0
-    assert "raw UAV" in res_bad.output
+    assert "raw UAV" in _plain_output(res_bad.output)

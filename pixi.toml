@@ -24,6 +24,9 @@ pytest = ">=8"
 ruff = ">=0.6"
 pyright = ">=1.1.390"
 
+[target.linux-64.dependencies]
+pyside6 = ">=6.8"
+
 [pypi-dependencies]
 raylabel = { path = ".", editable = true }
 labelme = ">=7.0"
