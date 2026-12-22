@@ -19,7 +19,7 @@ from raylabel.annotation.raycaster import (
     propagate_dataset,
 )
 from raylabel.annotation.sidecar import TaskMode
-from raylabel.cli._common import app, console, resolve_cli_odm_inputs
+from raylabel.cli._common import app, console, parse_xyz_offset, resolve_cli_odm_inputs
 
 
 @app.command("annotate")
@@ -27,9 +27,10 @@ def annotate(
     odm_dir: Annotated[
         Path | None,
         typer.Option(
+            "--project-dir",
             "--odm-dir",
             "-d",
-            help="Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho).",
+            help="Path to ODM or Agisoft Metashape project directory (auto-resolves images, mesh, reconstruction, and ortho).",
         ),
     ] = None,
     images_dir: Annotated[
@@ -45,7 +46,7 @@ def annotate(
         typer.Option(
             "--mesh",
             "-m",
-            help="Path to 3D surface mesh (.ply).",
+            help="Path to 3D surface mesh (.ply / .obj).",
         ),
     ] = None,
     reconstruction: Annotated[
@@ -54,7 +55,7 @@ def annotate(
             "--reconstruction",
             "--colmap-dir",
             "-c",
-            help="Path to OpenSfM reconstruction.json or ODM directory.",
+            help="Path to OpenSfM reconstruction.json, Agisoft Metashape .xml, or project directory.",
         ),
     ] = None,
     annotations_dir: Annotated[
@@ -95,6 +96,20 @@ def annotate(
             help="Oblique/sideways view rectification mode: 'none', 'depth', or 'depth+patch'.",
         ),
     ] = "none",
+    crs: Annotated[
+        str | None,
+        typer.Option(
+            "--crs",
+            help="Optional explicit projected CRS override (e.g., EPSG:32633) for Metashape XML exports.",
+        ),
+    ] = None,
+    mesh_offset: Annotated[
+        str | None,
+        typer.Option(
+            "--mesh-offset",
+            help="Optional mesh shift offset 'ox,oy,oz' in meters (e.g., Metashape Shift X/Y/Z).",
+        ),
+    ] = None,
 ) -> None:
     """Launch Labelme GUI with real-time 3D raycast annotation propagation."""
     res_images, res_mesh, res_rec, res_ann, res_ortho = resolve_cli_odm_inputs(
@@ -106,6 +121,7 @@ def annotate(
         ortho,
         require_existing_ortho=True,
     )
+    offset_xyz = parse_xyz_offset(mesh_offset)
 
     if not is_gui_available() and not headless:
         console.print(
@@ -124,6 +140,8 @@ def annotate(
         odm_dir=odm_dir,
         ortho_path=res_ortho,
         rectify_mode=rectify_mode,
+        crs=crs,
+        mesh_offset_xyz=offset_xyz,
     )
     exit_code = launch_annotator(config)
     if exit_code != 0:
@@ -136,9 +154,10 @@ def propagate(
     odm_dir: Annotated[
         Path | None,
         typer.Option(
+            "--project-dir",
             "--odm-dir",
             "-d",
-            help="Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho).",
+            help="Path to ODM or Agisoft Metashape project directory (auto-resolves images, mesh, reconstruction, and ortho).",
         ),
     ] = None,
     images_dir: Annotated[
@@ -154,7 +173,7 @@ def propagate(
         typer.Option(
             "--mesh",
             "-m",
-            help="Path to 3D surface mesh (.ply).",
+            help="Path to 3D surface mesh (.ply / .obj).",
         ),
     ] = None,
     reconstruction: Annotated[
@@ -163,7 +182,7 @@ def propagate(
             "--reconstruction",
             "--colmap-dir",
             "-c",
-            help="Path to OpenSfM reconstruction.json or ODM directory.",
+            help="Path to OpenSfM reconstruction.json, Agisoft Metashape .xml, or project directory.",
         ),
     ] = None,
     annotations_dir: Annotated[
@@ -218,6 +237,20 @@ def propagate(
             help="Oblique/sideways view rectification mode: 'none', 'depth', or 'depth+patch'.",
         ),
     ] = "none",
+    crs: Annotated[
+        str | None,
+        typer.Option(
+            "--crs",
+            help="Optional explicit projected CRS override (e.g., EPSG:32633) for Metashape XML exports.",
+        ),
+    ] = None,
+    mesh_offset: Annotated[
+        str | None,
+        typer.Option(
+            "--mesh-offset",
+            help="Optional mesh shift offset 'ox,oy,oz' in meters (e.g., Metashape Shift X/Y/Z).",
+        ),
+    ] = None,
 ) -> None:
     """Propagate manual 2D annotations (polygons, rectangles, AI-Masks) across camera views via 3D raycasting."""
     res_images, res_mesh, res_rec, res_ann, res_ortho = resolve_cli_odm_inputs(
@@ -229,10 +262,17 @@ def propagate(
         ortho_path,
         require_existing_ortho=False,
     )
+    offset_xyz = parse_xyz_offset(mesh_offset)
 
     console.print(f"[bold]Propagating annotations across views in {res_images}...[/bold]")
     scene = MeshScene(res_mesh)
-    rec = load_reconstruction(res_rec)
+    rec = load_reconstruction(
+        res_rec,
+        ortho_path=res_ortho,
+        images_dir=res_images,
+        crs=crs,
+        mesh_offset_xyz=offset_xyz,
+    )
     config = PropagationConfig(
         densify_step_px=densify_step,
         simplify_tol_px=simplify_tol,

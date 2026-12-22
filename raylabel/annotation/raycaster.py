@@ -117,8 +117,12 @@ class RaycastingEngine:
         config: PropagationConfig | None = None,
         *,
         reconstruction_path: Path | None = None,
+        ortho_path: Path | None = None,
+        images_dir: Path | None = None,
+        crs: str | None = None,
+        mesh_offset_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
     ) -> RaycastingEngine:
-        """Instantiate RaycastingEngine from mesh and reconstruction directories."""
+        """Instantiate RaycastingEngine from mesh and ODM/Metashape reconstruction paths."""
         import importlib
 
         o3d_mod = importlib.import_module("raylabel._typed.o3d")
@@ -135,7 +139,13 @@ class RaycastingEngine:
         if rec_target is None:
             raise ValueError("Either 'reconstruction_path' or 'colmap_dir' must be provided.")
 
-        recon = load_reconstruction(rec_target)
+        recon = load_reconstruction(
+            rec_target,
+            ortho_path=ortho_path,
+            images_dir=images_dir,
+            crs=crs,
+            mesh_offset_xyz=mesh_offset_xyz,
+        )
         return cls(
             scene=scene,
             views=recon.views,
@@ -151,14 +161,28 @@ class RaycastingEngine:
         *,
         mesh_path: Path | None = None,
         reconstruction_path: Path | None = None,
+        ortho_path: Path | None = None,
+        images_dir: Path | None = None,
+        crs: str | None = None,
+        mesh_offset_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
     ) -> RaycastingEngine:
-        """Instantiate RaycastingEngine from an ODM project directory."""
+        """Instantiate RaycastingEngine from an ODM or Agisoft Metashape project directory."""
         paths = resolve_odm_paths(
             odm_dir,
+            images_dir=images_dir,
             mesh_path=mesh_path,
             reconstruction_path=reconstruction_path,
+            ortho_path=ortho_path,
         )
-        return cls.from_files(paths.mesh_path, paths.reconstruction_path, config=config)
+        return cls.from_files(
+            paths.mesh_path,
+            paths.reconstruction_path,
+            config=config,
+            ortho_path=paths.ortho_path,
+            images_dir=paths.images_dir,
+            crs=crs,
+            mesh_offset_xyz=mesh_offset_xyz,
+        )
 
     def raycast_pixels(self, view: View, uv: Points2D) -> tuple[Points3D, BoolMask]:
         """Cast world-space rays through pixel coordinates and intersect against mesh."""

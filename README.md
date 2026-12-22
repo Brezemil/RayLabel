@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Type Checked: Pyright Strict](https://img.shields.io/badge/pyright-strict-green.svg)](https://github.com/microsoft/pyright)
 
-**RayLabel** is a focused 3D multi-view photogrammetry labelling, raycast propagation, and leakage-free dataset export engine built around **OpenDroneMap (ODM)** reconstructions. Annotate a roof, defect, or ground feature once in any raw UAV camera image (or georeferenced orthophoto) using polygons, rectangles, or Labelme's built-in **Create AI-Polygon** / **Create AI-Mask** tools, propagate it across all overlapping unoccluded drone views in 3D via Open3D mesh raycasting, verify candidate projections in an interactive GUI with an orthophoto mini-map, and export sliced or full-frame datasets cleanly partitioned in 3D UTM coordinates to **COCO**, **YOLO**, and **Labelme**.
+**RayLabel** is a focused 3D multi-view photogrammetry labelling, raycast propagation, and leakage-free dataset export engine built around **OpenDroneMap (ODM)** and **Agisoft Metashape** reconstructions. Annotate a roof, defect, or ground feature once in any raw UAV camera image (or georeferenced orthophoto) using polygons, rectangles, or Labelme's built-in **Create AI-Polygon** / **Create AI-Mask** tools, propagate it across all overlapping unoccluded drone views in 3D via Open3D mesh raycasting, verify candidate projections in an interactive GUI with an orthophoto mini-map, and export sliced or full-frame datasets cleanly partitioned in 3D UTM coordinates to **COCO**, **YOLO**, and **Labelme**.
 
 ---
 
@@ -71,15 +71,17 @@ pixi run raylabel annotate --odm-dir data/odm_survey --task-type auto --rectify-
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--odm-dir` | `-d` | `Path \| None` | `None` | ODM project directory resolving images, mesh, reconstruction, coords, and ortho. |
+| `--project-dir` / `--odm-dir` | `-d` | `Path \| None` | `None` | ODM or Agisoft Metashape project directory resolving images, mesh, reconstruction, and ortho. |
 | `--images-dir` | `-i` | `Path \| None` | `None` | Explicit directory of raw perspective UAV images. |
-| `--mesh` | `-m` | `Path \| None` | `None` | Explicit path to 3D triangular surface mesh (`.ply`). |
-| `--reconstruction` / `--colmap-dir` | `-c` | `Path \| None` | `None` | Explicit path to `opensfm/reconstruction.json` or parent directory. |
+| `--mesh` | `-m` | `Path \| None` | `None` | Explicit path to 3D triangular surface mesh (`.ply` / `.obj`; `.obj` parsed in `float64`). |
+| `--reconstruction` / `--colmap-dir` | `-c` | `Path \| None` | `None` | Explicit path to `opensfm/reconstruction.json`, Metashape `.xml`, or parent directory. |
 | `--annotations-dir` | `-a` | `Path \| None` | `None` | Canonical directory for Labelme JSON sidecars (auto-resolved if omitted). |
 | `--headless` / `--gui` | | `bool` | `--gui` (`False`) | Run headless batch propagation instead of launching the GUI window. |
 | `--task-type` | `-t` | `auto \| segmentation \| bbox` | `auto` | Output geometry mode: preserve source (`auto`), coerce polygons (`segmentation`), or rectangles (`bbox`). |
 | `--ortho` | | `Path \| None` | `None` | Explicit georeferenced GeoTIFF orthophoto (`odm_orthophoto.tif`). |
 | `--rectify-mode` | `-r` | `none \| depth \| depth+patch` | `none` | Oblique/sideways foreground depth-core and ZNCC/gradient rectification mode. |
+| `--crs` | | `str \| None` | `None` | Optional explicit projected CRS override (e.g., `EPSG:32633`) for Metashape XML exports. |
+| `--mesh-offset` | | `str \| None` | `None` | Optional mesh shift offset `ox,oy,oz` in meters (e.g., Metashape Shift X/Y/Z). |
 
 ---
 
@@ -93,10 +95,10 @@ pixi run raylabel propagate --odm-dir data/odm_survey --task-type auto --rectify
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--odm-dir` | `-d` | `Path \| None` | `None` | ODM project directory resolving images, mesh, reconstruction, coords, and ortho. |
+| `--project-dir` / `--odm-dir` | `-d` | `Path \| None` | `None` | ODM or Agisoft Metashape project directory resolving images, mesh, reconstruction, and ortho. |
 | `--images-dir` | `-i` | `Path \| None` | `None` | Explicit directory of raw perspective UAV images. |
-| `--mesh` | `-m` | `Path \| None` | `None` | Explicit path to 3D triangular surface mesh (`.ply`). |
-| `--reconstruction` / `--colmap-dir` | `-c` | `Path \| None` | `None` | Explicit path to `opensfm/reconstruction.json` or parent directory. |
+| `--mesh` | `-m` | `Path \| None` | `None` | Explicit path to 3D triangular surface mesh (`.ply` / `.obj`; `.obj` parsed in `float64`). |
+| `--reconstruction` / `--colmap-dir` | `-c` | `Path \| None` | `None` | Explicit path to `opensfm/reconstruction.json`, Metashape `.xml`, or parent directory. |
 | `--annotations-dir` | `-a` | `Path \| None` | `None` | Canonical directory for Labelme JSON sidecars (auto-resolved if omitted). |
 | `--ortho` | | `Path \| None` | `None` | Optional orthophoto whose `.json` sidecar annotations are cast onto the mesh and propagated. |
 | `--densify-step` | | `float` | `10.0` | Maximum pixel step when densifying polygon/box edges over 3D terrain relief. |
@@ -104,6 +106,8 @@ pixi run raylabel propagate --odm-dir data/odm_survey --task-type auto --rectify
 | `--min-visible-ratio` | | `float` | `0.30` | Minimum unoccluded visible area fraction required to keep a propagated shape. |
 | `--task-type` | `-t` | `auto \| segmentation \| bbox` | `auto` | Propagated shape type (`auto`, `segmentation`, or `bbox`). |
 | `--rectify-mode` | `-r` | `none \| depth \| depth+patch` | `none` | Optional oblique view foreground rectification mode. |
+| `--crs` | | `str \| None` | `None` | Optional explicit projected CRS override (e.g., `EPSG:32633`) for Metashape XML exports. |
+| `--mesh-offset` | | `str \| None` | `None` | Optional mesh shift offset `ox,oy,oz` in meters (e.g., Metashape Shift X/Y/Z). |
 
 ---
 
@@ -117,10 +121,12 @@ pixi run raylabel export --odm-dir data/odm_survey -o data/export -f all -s 1024
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--odm-dir` | `-d` | `Path \| None` | `None` | ODM project directory resolving images, mesh, reconstruction, coords, and ortho. |
+| `--project-dir` / `--odm-dir` | `-d` | `Path \| None` | `None` | ODM or Agisoft Metashape project directory resolving images, mesh, reconstruction, and ortho. |
 | `--images-dir` | `-i` | `Path \| None` | `None` | Explicit directory of raw perspective UAV images. |
-| `--mesh` | `-m` | `Path \| None` | `None` | Explicit path to 3D surface mesh (`.ply`). |
-| `--reconstruction` / `--colmap-dir` | `-c` | `Path \| None` | `None` | Explicit path to `opensfm/reconstruction.json` or parent directory. |
+| `--mesh` | `-m` | `Path \| None` | `None` | Explicit path to 3D surface mesh (`.ply` / `.obj`; `.obj` parsed in `float64`). |
+| `--reconstruction` / `--colmap-dir` | `-c` | `Path \| None` | `None` | Explicit path to `opensfm/reconstruction.json`, Metashape `.xml`, or parent directory. |
+| `--crs` | | `str \| None` | `None` | Optional explicit projected CRS override (e.g., `EPSG:32633`) for Metashape XML exports. |
+| `--mesh-offset` | | `str \| None` | `None` | Optional mesh shift offset `ox,oy,oz` in meters (e.g., Metashape Shift X/Y/Z). |
 | `--annotations-dir` | `-a` | `Path \| None` | `None` | Canonical directory for Labelme JSON sidecars (auto-resolved if omitted). |
 | `--ortho` | | `Path \| None` | `None` | Optional orthophoto backdrop used for `splits_map.png` and CRS metadata. |
 | `--output-dir` | `-o` | `Path` | `data/export` | Destination directory for exported splits, labels, GeoJSON, and map PNG. |
