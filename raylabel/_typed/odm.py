@@ -176,7 +176,22 @@ def resolve_odm_paths(
     elif (base / "mesh.ply").is_file():
         res_mesh = base / "mesh.ply"
     else:
-        res_mesh = base / "odm_meshing" / "odm_mesh.ply"
+        mesh_cands = (
+            sorted(
+                p for p in base.iterdir() if p.is_file() and p.suffix.lower() in {".obj", ".ply"}
+            )
+            if base.is_dir()
+            else []
+        )
+        if len(mesh_cands) == 1:
+            res_mesh = mesh_cands[0]
+        elif len(mesh_cands) > 1:
+            names = ", ".join(p.name for p in mesh_cands)
+            raise ValueError(
+                f"Multiple mesh files found in {base}: {names}. Specify one explicitly with --mesh."
+            )
+        else:
+            res_mesh = base / "odm_meshing" / "odm_mesh.ply"
 
     if reconstruction_path is not None:
         res_rec = Path(reconstruction_path).resolve()
@@ -189,7 +204,21 @@ def resolve_odm_paths(
     elif (base / "0" / "reconstruction.json").is_file():
         res_rec = base / "0" / "reconstruction.json"
     else:
-        res_rec = base / "opensfm" / "reconstruction.json"
+        xml_cands = (
+            sorted(p for p in base.iterdir() if p.is_file() and p.suffix.lower() == ".xml")
+            if base.is_dir()
+            else []
+        )
+        if len(xml_cands) == 1:
+            res_rec = xml_cands[0]
+        elif len(xml_cands) > 1:
+            names = ", ".join(p.name for p in xml_cands)
+            raise ValueError(
+                f"Multiple Metashape XML files found in {base}: {names}. "
+                "Specify one explicitly with --reconstruction."
+            )
+        else:
+            res_rec = base / "opensfm" / "reconstruction.json"
 
     if ortho_path is not None:
         res_ortho: Path | None = Path(ortho_path).resolve()
@@ -198,7 +227,27 @@ def resolve_odm_paths(
     elif (base / "ortho.tif").is_file():
         res_ortho = base / "ortho.tif"
     else:
-        res_ortho = None
+        tif_cands = (
+            sorted(
+                p
+                for p in base.iterdir()
+                if p.is_file()
+                and p.suffix.lower() in {".tif", ".tiff"}
+                and not any(tok in p.stem.lower() for tok in ("dsm", "dem", "dtm"))
+            )
+            if base.is_dir()
+            else []
+        )
+        if len(tif_cands) == 1:
+            res_ortho = tif_cands[0]
+        else:
+            if len(tif_cands) > 1:
+                logger.warning(
+                    "Multiple GeoTIFF candidates found in %s (%s); specify one explicitly with --ortho.",
+                    base,
+                    ", ".join(p.name for p in tif_cands),
+                )
+            res_ortho = None
 
     if (base / "odm_georeferencing" / "coords.txt").is_file():
         res_coords: Path | None = base / "odm_georeferencing" / "coords.txt"
@@ -412,23 +461,44 @@ class LoadedReconstruction:
     project_frame: ProjectFrame = field(default_factory=ProjectFrame)
 
 
-def load_reconstruction(path: Path) -> LoadedReconstruction:
-    """Load an OpenDroneMap (ODM) / OpenSfM reconstruction dataset.
-
-    Parses OpenSfM `reconstruction.json` to extract calibrated camera intrinsics
-    (pinhole, simple_radial, brown/opencv, fisheye), rigid camera poses (R, t),
-    and 3D sparse point cloud points. Also discovers and attaches the project frame.
+def load_reconstruction(
+    path: Path,
+    *,
+    ortho_path: Path | None = None,
+    images_dir: Path | None = None,
+    crs: str | None = None,
+    mesh_offset_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> LoadedReconstruction:
+    """Load an ODM/OpenSfM ``reconstruction.json`` or Agisoft Metashape ``.xml`` export.
 
     Args:
-        path: Path to `reconstruction.json` file or an ODM project/opensfm directory.
+        path: Path to OpenSfM ``reconstruction.json``, Metashape ``.xml``, or project directory.
+        ortho_path: Optional GeoTIFF orthophoto used for CRS fallback on Metashape exports.
+        images_dir: Optional images directory used to match extensionless Metashape labels.
+        crs: Optional explicit CRS override (e.g., ``"EPSG:32633"``).
+        mesh_offset_xyz: Optional mesh shift ``(ox, oy, oz)`` subtracted from world camera poses.
 
     Returns:
         Populated LoadedReconstruction instance.
 
     Raises:
-        FileNotFoundError: If no reconstruction.json file can be located.
+        FileNotFoundError: If no supported reconstruction file can be located.
+        ValueError: If multiple ambiguous Metashape XML files exist in ``path``.
     """
     p = Path(path).resolve()
+    if p.is_file() and p.suffix.lower() == ".xml":
+        from raylabel._typed.metashape import load_metashape_reconstruction
+        from raylabel._typed.raster import read_raster_crs
+
+        return load_metashape_reconstruction(
+            p,
+            ortho_path=ortho_path,
+            images_dir=images_dir,
+            crs_override=crs,
+            mesh_offset_xyz=mesh_offset_xyz,
+            read_raster_crs_fn=read_raster_crs,
+        )
+
     rec_file: Path | None = None
     if p.is_file() and p.suffix.lower() == ".json":
         rec_file = p
@@ -440,13 +510,35 @@ def load_reconstruction(path: Path) -> LoadedReconstruction:
         rec_file = p / "sparse" / "0" / "reconstruction.json"
     elif (p / "0" / "reconstruction.json").is_file():
         rec_file = p / "0" / "reconstruction.json"
-    elif (p.parent / "reconstruction.json").is_file():
+    elif p.is_dir():
+        xml_cands = sorted(
+            cand for cand in p.iterdir() if cand.is_file() and cand.suffix.lower() == ".xml"
+        )
+        if len(xml_cands) == 1:
+            from raylabel._typed.metashape import load_metashape_reconstruction
+            from raylabel._typed.raster import read_raster_crs
+
+            return load_metashape_reconstruction(
+                xml_cands[0],
+                ortho_path=ortho_path,
+                images_dir=images_dir,
+                crs_override=crs,
+                mesh_offset_xyz=mesh_offset_xyz,
+                read_raster_crs_fn=read_raster_crs,
+            )
+        if len(xml_cands) > 1:
+            names = ", ".join(cand.name for cand in xml_cands)
+            raise ValueError(
+                f"Multiple Metashape XML files found in {p}: {names}. "
+                "Specify one explicitly with --reconstruction."
+            )
+    if rec_file is None and (p.parent / "reconstruction.json").is_file():
         rec_file = p.parent / "reconstruction.json"
-    elif (p.parent / "opensfm" / "reconstruction.json").is_file():
+    elif rec_file is None and (p.parent / "opensfm" / "reconstruction.json").is_file():
         rec_file = p.parent / "opensfm" / "reconstruction.json"
 
     if rec_file is None or not rec_file.is_file():
-        raise FileNotFoundError(f"No reconstruction.json found in {path}")
+        raise FileNotFoundError(f"No reconstruction.json or Metashape .xml found in {path}")
 
     raw = json.loads(rec_file.read_text(encoding="utf-8"))
     rec_data: dict[str, Any]
@@ -828,6 +920,8 @@ def save_synthetic_reconstruction(
     return rec_file
 
 
+resolve_project_paths = resolve_odm_paths
+
 __all__ = [
     "LoadedReconstruction",
     "ODMProjectPaths",
@@ -835,5 +929,6 @@ __all__ = [
     "load_project_frame",
     "load_reconstruction",
     "resolve_odm_paths",
+    "resolve_project_paths",
     "save_synthetic_reconstruction",
 ]

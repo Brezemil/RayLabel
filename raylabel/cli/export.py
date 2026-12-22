@@ -9,7 +9,7 @@ import typer
 from rich.table import Table
 
 from raylabel.annotation.sidecar import TaskType
-from raylabel.cli._common import app, console, resolve_cli_odm_inputs
+from raylabel.cli._common import app, console, parse_xyz_offset, resolve_cli_odm_inputs
 from raylabel.export import (
     BoundaryMode,
     ExportConfig,
@@ -47,9 +47,10 @@ def export_cmd(
     odm_dir: Annotated[
         Path | None,
         typer.Option(
+            "--project-dir",
             "--odm-dir",
             "-d",
-            help="Path to ODM project directory (auto-resolves images, mesh, reconstruction, and ortho).",
+            help="Path to ODM or Agisoft Metashape project directory (auto-resolves images, mesh, reconstruction, and ortho).",
         ),
     ] = None,
     images_dir: Annotated[
@@ -65,7 +66,7 @@ def export_cmd(
         typer.Option(
             "--mesh",
             "-m",
-            help="Path to 3D surface mesh (.ply).",
+            help="Path to 3D surface mesh (.ply / .obj).",
         ),
     ] = None,
     reconstruction: Annotated[
@@ -74,7 +75,7 @@ def export_cmd(
             "--reconstruction",
             "--colmap-dir",
             "-c",
-            help="Path to OpenSfM reconstruction.json or ODM directory.",
+            help="Path to OpenSfM reconstruction.json, Agisoft Metashape .xml, or project directory.",
         ),
     ] = None,
     annotations_dir: Annotated[
@@ -201,6 +202,20 @@ def export_cmd(
             help="Optional JPEG quality (1-100); defaults to lossless PNG.",
         ),
     ] = None,
+    crs: Annotated[
+        str | None,
+        typer.Option(
+            "--crs",
+            help="Optional explicit projected CRS override (e.g., EPSG:32633) for Metashape XML exports.",
+        ),
+    ] = None,
+    mesh_offset: Annotated[
+        str | None,
+        typer.Option(
+            "--mesh-offset",
+            help="Optional mesh shift offset 'ox,oy,oz' in meters (e.g., Metashape Shift X/Y/Z).",
+        ),
+    ] = None,
 ) -> None:
     """Slice raw UAV views, split cleanly in 3D UTM space, and export COCO / YOLO / Labelme."""
     res_images, res_mesh, res_rec, res_ann, res_ortho = resolve_cli_odm_inputs(
@@ -212,6 +227,7 @@ def export_cmd(
         ortho,
         require_existing_ortho=True,
     )
+    offset_xyz = parse_xyz_offset(mesh_offset)
 
     formats_tuple = _parse_export_formats(fmt)
     eff_slice_size = None if full_frame else slice_size
@@ -237,6 +253,8 @@ def export_cmd(
         object_cluster_eps_m=object_cluster_eps_m,
         verified_only=verified_only,
         jpeg_quality=jpeg_quality,
+        crs=crs,
+        mesh_offset_xyz=offset_xyz,
     )
 
     try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import typer
@@ -17,6 +18,29 @@ app = typer.Typer(
 )
 
 console = Console()
+
+
+def parse_xyz_offset(raw: str | None) -> tuple[float, float, float]:
+    """Parse optional comma-separated ``ox,oy,oz`` mesh shift offset in meters."""
+    if raw is None or not raw.strip():
+        return (0.0, 0.0, 0.0)
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 3:
+        raise typer.BadParameter(
+            f"Expected 3 comma-separated floats (ox,oy,oz), got '{raw}'.",
+            param_hint="--mesh-offset",
+        )
+    try:
+        ox, oy, oz = (float(p) for p in parts)
+    except ValueError as exc:
+        raise typer.BadParameter(
+            f"Invalid float in --mesh-offset '{raw}'.", param_hint="--mesh-offset"
+        ) from exc
+    if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(oz)):
+        raise typer.BadParameter(
+            f"--mesh-offset values must be finite, got '{raw}'.", param_hint="--mesh-offset"
+        )
+    return (ox, oy, oz)
 
 
 def resolve_cli_odm_inputs(

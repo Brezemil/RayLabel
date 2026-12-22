@@ -84,6 +84,8 @@ class AnnotateConfig:
     reconstruction_path: Path | None = None
     ortho_path: Path | None = None
     rectify_mode: RectifyMode = "none"
+    crs: str | None = None
+    mesh_offset_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def __post_init__(self) -> None:
         if self.odm_dir is not None:
@@ -98,6 +100,7 @@ class AnnotateConfig:
                     if self.reconstruction_path is not None
                     else self.colmap_dir
                 ),
+                ortho_path=self.ortho_path,
                 annotations_dir=self.annotations_dir,
             )
             if self.images_dir is None:
@@ -1000,6 +1003,10 @@ def launch_annotator(config: AnnotateConfig) -> int:
         mesh_path=config.mesh_path,
         colmap_dir=config.colmap_dir,
         config=prop_config,
+        ortho_path=config.ortho_path,
+        images_dir=config.images_dir,
+        crs=config.crs,
+        mesh_offset_xyz=config.mesh_offset_xyz,
     )
     return launch_app(
         engine=engine,

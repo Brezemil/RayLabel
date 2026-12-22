@@ -78,6 +78,8 @@ class ExportConfig:
     min_area_px: float = 16.0
     jpeg_quality: int | None = None
     skip_empty_alpha: bool = True
+    crs: str | None = None
+    mesh_offset_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0)
     engine: RaycastingEngine | None = None
 
     def __post_init__(self) -> None:
@@ -202,7 +204,13 @@ def export_dataset(config: ExportConfig) -> ExportSummary:
         engine = config.engine
     else:
         scene = MeshScene(config.mesh_path)
-        rec = load_reconstruction(config.reconstruction_path)
+        rec = load_reconstruction(
+            config.reconstruction_path,
+            ortho_path=config.ortho_path,
+            images_dir=config.images_dir,
+            crs=config.crs,
+            mesh_offset_xyz=config.mesh_offset_xyz,
+        )
         engine = RaycastingEngine(
             scene=scene,
             views=rec.views,
